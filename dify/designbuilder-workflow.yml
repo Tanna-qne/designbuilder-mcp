@@ -211,19 +211,19 @@ workflow:
         desc: 新建模型填量體;分析既有模型填 .dsb 路徑
         variables:
         - variable: mode
-          label: 做什麼
+          label: 【必填】做什麼
           type: select
           required: true
           options:
           - 新建模型
           - 分析既有模型
         - variable: location
-          label: 地點(DB 地點編號或英文城市名,例如 6541 或 Chicago O'Hare)
+          label: 【新建必填】地點:DB 地點編號或英文城市名,例如 6541 或 Chicago O'Hare(既有模型選填,填了會換地點)
           type: text-input
           required: false
           max_length: 64
         - variable: building_type
-          label: 建築類型
+          label: 【必填】建築類型
           type: select
           required: true
           options:
@@ -231,7 +231,7 @@ workflow:
           - 住宅
           - 半空調
         - variable: hvac
-          label: 空調系統(效率與燃料來自 DB 範本;不選 = 沿用模型設定)
+          label: 【選填】空調系統(效率與燃料來自 DB 範本;不選 = 沿用模型設定)
           type: select
           required: false
           options:
@@ -244,19 +244,19 @@ workflow:
           - PTHP 壁掛熱泵(全電,無新風)
           - 暖氣片＋燃氣鍋爐(無冷氣,自然通風)
         - variable: run_measures
-          label: 跑節能措施與回本(多 5–10 分鐘)
+          label: 【必填】跑節能措施與回本(多 5–10 分鐘)
           type: select
           required: true
           options:
           - 是
           - 否
         - variable: name
-          label: 模型名稱(英文、數字、底線;新建用)
+          label: 【選填】模型名稱(英文、數字、底線;不填自動命名)
           type: text-input
           required: false
           max_length: 48
         - variable: shape
-          label: 量體(新建用)
+          label: 【選填】量體(不選 = 矩形)
           type: select
           required: false
           options:
@@ -267,113 +267,113 @@ workflow:
           - courtyard
           - podium_tower
         - variable: width
-          label: 東西寬 m(裙樓加塔樓時為裙樓)
+          label: 【新建必填】東西寬 m(裙樓加塔樓時為裙樓)
           type: number
           required: false
         - variable: depth
-          label: 南北深 m(裙樓加塔樓時為裙樓)
+          label: 【新建必填】南北深 m(裙樓加塔樓時為裙樓)
           type: number
           required: false
         - variable: stories
-          label: 層數(裙樓加塔樓時為裙樓層數)
+          label: 【新建必填】層數(裙樓加塔樓時為裙樓層數)
           type: number
           required: false
         - variable: uses
-          label: 各層用途,例如「1:大廳; 2-:辦公」(沒寫到的樓層用辦公)
+          label: 【選填】各層用途,例如「1:大廳; 2-:辦公」(不填全部辦公)
           type: text-input
           required: false
           max_length: 200
         - variable: floor_height
-          label: 樓高 m(預設 3.6)
+          label: 【選填】樓高 m(預設 3.6)
           type: number
           required: false
         - variable: wwr
-          label: 窗牆比(0–1,預設 0.4)
+          label: 【選填】窗牆比 0–1(預設 0.4)
           type: number
           required: false
         - variable: rotation
-          label: 朝向:從正北順時針轉幾度(預設 0 = 長邊朝南北;90 = 長邊朝東西)
+          label: 【選填】朝向:從正北順時針轉幾度(預設 0 = 長邊朝南北;90 = 長邊朝東西)
           type: number
           required: false
         - variable: wwr_north
-          label: 北面窗牆比 0–1(不填用上面的窗牆比)
+          label: 【選填】北面窗牆比 0–1(不填用上面的窗牆比)
           type: number
           required: false
         - variable: wwr_east
-          label: 東面窗牆比 0–1(不填用上面的窗牆比)
+          label: 【選填】東面窗牆比 0–1(不填用上面的窗牆比)
           type: number
           required: false
         - variable: wwr_south
-          label: 南面窗牆比 0–1(不填用上面的窗牆比)
+          label: 【選填】南面窗牆比 0–1(不填用上面的窗牆比)
           type: number
           required: false
         - variable: wwr_west
-          label: 西面窗牆比 0–1(不填用上面的窗牆比)
+          label: 【選填】西面窗牆比 0–1(不填用上面的窗牆比)
           type: number
           required: false
         - variable: wall_u
-          label: 外牆 U 值 W/m²K(有實際數據才填;不填用 ASHRAE 基準)
+          label: 【選填】外牆 U 值 W/m²K(有實際數據才填;不填用 ASHRAE 基準)
           type: number
           required: false
         - variable: roof_u
-          label: 屋頂 U 值 W/m²K(不填用 ASHRAE 基準)
+          label: 【選填】屋頂 U 值 W/m²K(不填用 ASHRAE 基準)
           type: number
           required: false
         - variable: floor_u
-          label: 外挑樓板 U 值 W/m²K(不填用 ASHRAE 基準)
+          label: 【選填】外挑樓板 U 值 W/m²K(不填用 ASHRAE 基準)
           type: number
           required: false
         - variable: window_u
-          label: 外窗 U 值 W/m²K(不填用 ASHRAE 基準)
+          label: 【選填】外窗 U 值 W/m²K(不填用 ASHRAE 基準)
           type: number
           required: false
         - variable: window_shgc
-          label: 外窗 SHGC 日射得熱係數 0–1(不填用 ASHRAE 基準)
+          label: 【選填】外窗 SHGC 日射得熱係數 0–1(不填用 ASHRAE 基準)
           type: number
           required: false
         - variable: notch_width
-          label: L / U 形挖掉的寬 m
+          label: 【選 L / U 才填】挖掉的寬 m
           type: number
           required: false
         - variable: notch_depth
-          label: L / U 形挖掉的深 m
+          label: 【選 L / U 才填】挖掉的深 m
           type: number
           required: false
         - variable: stem_width
-          label: T 形直翼寬 m
+          label: 【選 T 才填】直翼寬 m
           type: number
           required: false
         - variable: bar_depth
-          label: T 形橫翼深 m
+          label: 【選 T 才填】橫翼深 m
           type: number
           required: false
         - variable: court_width
-          label: 回字形天井寬 m
+          label: 【選回字才填】天井寬 m
           type: number
           required: false
         - variable: court_depth
-          label: 回字形天井深 m
+          label: 【選回字才填】天井深 m
           type: number
           required: false
         - variable: tower_width
-          label: 塔樓寬 m
+          label: 【選裙樓加塔樓才填】塔樓寬 m
           type: number
           required: false
         - variable: tower_depth
-          label: 塔樓深 m
+          label: 【選裙樓加塔樓才填】塔樓深 m
           type: number
           required: false
         - variable: tower_stories
-          label: 塔樓層數
+          label: 【選裙樓加塔樓才填】塔樓層數
           type: number
           required: false
         - variable: dsb_path
-          label: 既有模型路徑(.dsb,要在 MCP 允許的資料夾裡)
+          label: 【既有模型必填】模型路徑(.dsb,要在 MCP 允許的資料夾裡)
           type: text-input
           required: false
           max_length: 256
         - variable: apply_constructions
-          label: 既有模型也換成 ASHRAE 基準構造
+          label: 【選填】既有模型也換成 ASHRAE 基準構造(填了外殼 U 值時要選「是」)
           type: select
           required: false
           options:

@@ -2,9 +2,28 @@
 
 讓 AI 助理（透過 MCP）或 Dify 表單直接操作 **DesignBuilder 2025.1**：由參數建模、套用途與作息、套構造與空調、換地點、跑 EnergyPlus 年度模擬、讀逐時結果，再寫成白話報告。DesignBuilder 仍然是建模工具，這個專案只是把重複的步驟自動化，模型（`.dsb`）可以隨時用 DB 打開精修。
 
-*English summary: an MCP server and HTTP service that drive DesignBuilder 2025.1 headlessly (parametric massing, activities, schedules, ASHRAE 90.1-2019 baseline constructions, simple HVAC, locations, annual simulation, hourly results), plus a Dify workflow on top. Technical details, findings and limitations: [docs/designbuilder-integration.md](docs/designbuilder-integration.md).*
-
 > 這不是 DesignBuilder 官方專案。需要一台裝好 DesignBuilder 2025.1（含有效授權）的 Windows 電腦。
+> *Not an official DesignBuilder project. Requires Windows and a licensed DesignBuilder 2025.1.*
+
+## In English
+
+An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the background, and an HTTP service with a Dify workflow on top for non-technical users. It works through DesignBuilder's own `/process=` command line ([db-process](https://github.com/DesignBuilderSoftware/db-process)) and a small C# script that runs inside DesignBuilder at its scripting hooks ([DbMcpBridge.cs](DbMcpBridge.cs)). DesignBuilder stays the modelling tool: every model is a normal `.dsb` that can be opened and refined by hand.
+
+**What it does**
+- Builds models from parameters: rectangle, L, U, T, courtyard, podium with tower; perimeter and core zones; rotation and window-to-wall ratio per facade; a zoning plan page.
+- Applies DesignBuilder's ASHRAE 90.1 / 62.1-2019 activity templates by use, library schedules, ASHRAE 90.1-2019 Appendix G baseline constructions for the climate zone (or measured U-values and SHGC), one of seven simple-HVAC templates, and a library location with its weather file.
+- Runs the annual EnergyPlus simulation, converts ideal loads to electricity and gas with the HVAC template's seasonal efficiencies, and exports hourly results per zone to CSV.
+- Reads every value it writes back from the model and flags mismatches. All numbers come from DesignBuilder's library or the simulation.
+- With [building-energy-toolchain](https://github.com/Tanna-qne/building-energy-toolchain): eight retrofit measures with savings and simple payback.
+
+**Quick start**
+1. `uv venv .venv --python 3.12` and `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
+2. For parametric modelling, create a second environment from `requirements-modeler.txt` and set `DBMCP_MODELER_PYTHON` to its `python.exe`.
+3. Register the server with your MCP client, using the base Python 3.12 (packages load from `.venv`): `claude mcp add designbuilder -- <python.exe> <path>\server.py`.
+4. Install `DbMcpBridge.cs` once in a model through Script Manager, and pass that model as `template_dsb` on the first `db_build_model` call.
+5. Optional: `python http_server.py --port 8765` and import a workflow from [dify/](dify/) ([setup guide in Chinese](dify/README.md)).
+
+**More:** [docs/designbuilder-integration.md](docs/designbuilder-integration.md) lists every tool, the problems found while automating DesignBuilder and how each was handled, known limitations, and the questions sent to DesignBuilder with their answers. The rest of this README is in Chinese.
 
 ## 能做什麼
 
@@ -61,7 +80,7 @@ claude mcp add designbuilder -- "C:\Path\To\Python312\python.exe" "C:\Path\To\de
 
 ## Dify 表單應用
 
-`http_server.py` 把同一套工具開成 HTTP 服務，配合 Dify 工作流（[基本版](dify/designbuilder-workflow-basic.yml) 10 個欄位、[完整版](dify/designbuilder-workflow.yml) 34 個欄位）：在 Dify 填表，DB 電腦建模、模擬，DeepSeek 寫白話報告。設定步驟（通道、token、匯入）見 [dify/README.md](dify/README.md)。
+`http_server.py` 把同一套工具開成 HTTP 服務，配合 Dify 工作流 [dify/designbuilder-workflow.yml](dify/designbuilder-workflow.yml)（必填只有幾項，其他欄位都標了【選填】，不填就用預設值）：在 Dify 填表，DB 電腦建模、模擬，DeepSeek 寫白話報告。設定步驟（通道、token、匯入）見 [dify/README.md](dify/README.md)。
 
 ## 使用時要知道的事
 
