@@ -819,6 +819,9 @@ workflow:
                hvac.detailed 為 true 時說明:模型用 DB 的詳細空調,風機、水泵、冷熱源都由 EnergyPlus 直接模擬,並寫出接了幾個熱區。
             4. 節能措施:JSON 有 measures 時用表格(措施、判讀、省能 %、每年省、投資、回本;依 JSON 的順序),並寫出投資與能源價格是假設值(measures.cost_note)。
                JSON 沒有 measures 時,這一節只寫一句「這次沒有算節能措施」,不要畫表格,結論也不要提最值得做的措施。
+               說明各措施做了什麼時,有 applied 就用 applied(這次實際改了什麼,例如空調效率從多少改成多少),
+               what 只是通用說明,和 applied 不同時以 applied 為準。不要比較或推論措施之間的關係
+               (例如「一起做的效果低於分別加總」),只陳述 JSON 裡的數字與判讀。
             5. simulation.district_loads 為 true 時說明:空調是理想負載,供暖 / 供冷數字是建築需要的冷熱量,不是設備實際耗能;
                simulation.by_fuel_kWh 的 District Heating 是供暖加熱水,District Cooling 是製冷,不要另外解釋兩者的差異。
                尖峰用電(peak_electricity_kW)是模擬裡的電力,不含理想負載的冷暖;delivered 裡供暖或製冷用電時,

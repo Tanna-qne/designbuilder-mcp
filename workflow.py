@@ -213,7 +213,11 @@ def _measures(sim: Path):
         if r["case"] not in MEASURES:
             continue
         level, _, label, why = verdict(r)
-        out.append({"measure": MEASURES[r["case"]][0], "what": MEASURES[r["case"]][1], "verdict": label, "why": why,
+        # what 是措施的通用說明; applied 是這次實際改了什麼(scan2 寫在 results.csv 的 error 欄, 成功時是說明),
+        # 例如理想負載的空調效率從多少改成多少
+        applied = (r.get("error") or "").strip() if str(r.get("success")) == "True" else ""
+        out.append({"measure": MEASURES[r["case"]][0], "what": MEASURES[r["case"]][1], "applied": applied,
+                    "verdict": label, "why": why,
                     "saving_pct": num(r["saving_pct"]), "saving_per_year": num(r["saving_cost"]),
                     "investment": num(r["capex_cost"]), "payback_years": num(r["payback_years"]), "level": level})
     order = {"good": 0, "ok": 1, "info": 2, "bad": 3, "skip": 4}
