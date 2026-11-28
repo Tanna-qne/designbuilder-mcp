@@ -167,13 +167,23 @@ Every problem below came up while building and testing the tools on DesignBuilde
 
 ## Questions for DesignBuilder
 
+DesignBuilder Product Support answered the first version of these questions (reply received 2026-11-28); their answers are summarised under each question. Questions 6–9 were added later and have not been answered yet.
+
 1. Is `/process=` the recommended way to automate DesignBuilder, or is there a scripting or plugin API that would be more robust?
+   - **Answer:** yes, `/process=` is the supported route for external automation. DesignBuilder provides [db-process](https://github.com/DesignBuilderSoftware/db-process) (used here) and [db-batch](https://github.com/DesignBuilderSoftware/db-batch), a wrapper that batch-runs `.dsb` files and gathers the results. The scripting and plugin APIs run inside DesignBuilder at hook points and complement `/process=` rather than replace it, which is how the bridge script is used here.
 2. Is there a supported way to make DesignBuilder exit when a process chain completes, or an official signal that a simulation or calculation has finished?
+   - **Answer:** DesignBuilder does not always close at the end of a chain in current versions. db-batch blocks until the DesignBuilder process has closed, so its return is the completion signal. *Follow-up here: evaluate db-batch as a replacement for the diagnostics-log detection in problem 2.*
 3. Can simulation results stored in the `.dsb` be exported (for example to CSV or SQL) from the command line?
+   - **Answer:** db-batch stores the results of each run in a folder that accompanies the model, so they can be read without opening the `.dsb`. *Follow-up here: check whether this covers heating and cooling design results.*
 4. For heating and cooling design, daylighting and CFD run through `/process=`, how can completion be detected, and can the results be exported?
+   - Covered by the db-batch answers above; not answered separately.
 5. Can dialogs be suppressed during automated runs, or written to a log instead?
+   - **Answer:** most dialogs are suppressed during `/process=` runs, and the rest should only need confirming once. DesignBuilder asked to be told which dialog keeps interrupting runs.
 6. Is there a supported way to load a template's values through the API (problem 4), to import a dsbXML file from a script without the crash in problem 9, and to install a script in a model without the user interface?
 7. Is `Table.GetUniqueId()` expected to return 0 (problem 8)?
 8. Are the lighting schedules of the ASHRAE 90.1 activity templates intentional (problem 16)?
 9. Is there a supported way to load a detailed HVAC template from a script, so that its zone groups are connected to the model's zones as *Load HVAC template* does? `Building.ImportHvacSystem` loads a template's system with no zones connected, and `HvacZoneGroup` has no method to add zones.
 10. Is it acceptable to call the bundled `energyplusapi.dll` directly, as described above, on a machine with a valid DesignBuilder licence? Is there anything in the licence terms we should be aware of?
+    - **Answer:** yes; `energyplusapi.dll` is the standard EnergyPlus API library under EnergyPlus's open-source licence. The copy follows DesignBuilder's EnergyPlus version, and DesignBuilder 2026.1 moves to EnergyPlus 25.1, so an update can change the results basis or break the wrapper. *To do on upgrade: re-run the tests here (meter names, IDF transitions, the engine adapter).*
+
+On the administrator prompt (problem 1), DesignBuilder confirmed that it came from the machine's compatibility setting ("Run this program as an administrator"), not from command-line processing. DesignBuilder also said it is developing a built-in AI modelling assistant and a generic connector for external AI agents; both are in internal testing, with no release date yet.
