@@ -61,7 +61,7 @@ claude mcp add designbuilder -- "C:\Path\To\Python312\python.exe" "C:\Path\To\de
 
 ## Dify 表單應用
 
-`http_server.py` 把同一套工具開成 HTTP 服務，配合 [dify/designbuilder-workflow.yml](dify/designbuilder-workflow.yml)：在 Dify 填表，DB 電腦建模、模擬，DeepSeek 寫白話報告。設定步驟（通道、token、匯入）見 [dify/README.md](dify/README.md)。
+`http_server.py` 把同一套工具開成 HTTP 服務，配合 Dify 工作流（[基本版](dify/designbuilder-workflow-basic.yml) 10 個欄位、[完整版](dify/designbuilder-workflow.yml) 34 個欄位）：在 Dify 填表，DB 電腦建模、模擬，DeepSeek 寫白話報告。設定步驟（通道、token、匯入）見 [dify/README.md](dify/README.md)。
 
 ## 使用時要知道的事
 

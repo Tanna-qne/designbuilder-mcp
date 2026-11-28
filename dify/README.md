@@ -49,8 +49,17 @@ cloudflared tunnel --url http://127.0.0.1:8765
 
 ## 3. 在 Dify 匯入工作流
 
+有兩個工作流,可以都匯入:
+
+| 檔案 | 欄位 | 適合 |
+|---|---|---|
+| `dify/designbuilder-workflow-basic.yml`(基本版) | 10 個:做什麼、地點、建築類型、空調系統、節能措施、寬、深、層數、各層用途、模型路徑 | 一般使用;矩形量體,其他用預設值(ASHRAE 基準外殼、窗牆比 40%、正南北) |
+| `dify/designbuilder-workflow.yml`(完整版) | 34 個:再加上 L / U / T / 回字 / 裙樓加塔樓、層高、朝向、各立面窗牆比、外殼 U 值與 SHGC | 有實際項目數據、要比較方案時 |
+
+基本版由完整版產生(`python dify/make_basic.py`),兩者的報告提示詞相同。
+
 1. Dify → 外掛(Plugins)→ 安裝 **DeepSeek** 模型供應商,填你的 DeepSeek API key。
-2. 工作室 → 匯入 DSL 檔 → 選 `dify/designbuilder-workflow.yml`。
+2. 工作室 → 匯入 DSL 檔 → 選上面其中一個檔。
 3. 打開工作流 → 右上角「環境變數」:
    - `DBMCP_URL`:通道網址,例如 `https://xxxx.trycloudflare.com`(不要加 `/api`)
    - `DBMCP_TOKEN`:`_http_token.txt` 的內容
