@@ -806,12 +806,16 @@ workflow:
             4. 節能措施:JSON 有 measures 時用表格(措施、判讀、省能 %、每年省、投資、回本;依 JSON 的順序),並寫出投資與能源價格是假設值(measures.cost_note)。
                JSON 沒有 measures 時,這一節只寫一句「這次沒有算節能措施」,不要畫表格,結論也不要提最值得做的措施。
             5. simulation.district_loads 為 true 時說明:空調是理想負載,供暖 / 供冷數字是建築需要的冷熱量,不是設備實際耗能;
-               尖峰用電只含電力(照明、設備等),不含區域供暖 / 供冷。
+               simulation.by_fuel_kWh 的 District Heating 是供暖加熱水,District Cooling 是製冷,不要另外解釋兩者的差異。
+               尖峰用電(peak_electricity_kW)是模擬裡的電力,不含理想負載的冷暖;delivered 裡供暖或製冷用電時,
+               要寫明「實際尖峰還要加上空調用電,會比這個數字高」。
             6. constructions.user_values 有內容時,說明哪些部位用了填寫的實際數據、其餘部位用 ASHRAE 基準。
                constructions.glazing 是玻璃範本的名稱,名稱裡的窗牆比區間(例如「30% to 40% of Wall」)只是範本分檔,不是這棟建築的窗牆比;
                只寫玻璃的 U 值,不要把那個區間寫成建築條件。
             7. 不達標時數、尖峰時間等只陳述數字,不要解釋原因(例如不要說「供暖能力不足」);理想負載下設備容量不是限制。
             8. warnings 有內容時放在注意事項。不要用「作為 AI」之類的話,不要寫開場白,不要輸出思考過程。
+            9. 報告是給業主看的:不要寫 JSON 的欄位名稱(例如 rotation_deg、wwr_by_facade_simulated、hvac.detailed、
+               district_loads、user_values),改用白話,例如「朝向:正南北」「模擬實際的窗牆比和指定的一樣」。
         - id: user
           role: user
           text: '{{#result.data#}}'
