@@ -716,6 +716,7 @@ workflow:
         code_language: python3
         code: |
           import json
+          import re
 
           def main(status_json: str) -> dict:
               try:
@@ -723,9 +724,22 @@ workflow:
               except Exception:
                   return {"ok": "false", "error": "等太久還沒完成,或伺服器沒有回應;可稍後用工作編號再查", "data": ""}
               if d.get("status") != "done":
-                  return {"ok": "false", "error": d.get("error") or f"工作狀態:{d.get('status')}", "data": ""}
+                  err = d.get("error") or f"工作狀態:{d.get('status')}"
+                  err = re.sub(r"[A-Za-z]:[\\/][^\s\"'|]*[\\/]", "", err)  # 錯誤訊息裡的資料夾也拿掉,只留檔名
+                  return {"ok": "false", "error": err, "data": ""}
               r = d.get("result") or {}
               r.pop("steps", None)
+
+              # 發佈給別人用時不能露出 DB 電腦上的資料夾(含使用者名稱):路徑只留檔名
+              def short(v):
+                  if isinstance(v, dict):
+                      return {k: short(x) for k, x in v.items()}
+                  if isinstance(v, list):
+                      return [short(x) for x in v]
+                  if isinstance(v, str) and len(v) > 3 and v[1:3] in (":\\", ":/"):
+                      return v.replace("/", "\\").rstrip("\\").split("\\")[-1]
+                  return v
+              r = short(r)
               return {"ok": "true", "error": "", "data": json.dumps(r, ensure_ascii=False, indent=1)}
         variables:
         - variable: status_json
@@ -800,7 +814,7 @@ workflow:
                和 model.wwr_by_facade 不同時兩個都列)、各層用途、地點與氣候區、
                構造基準、空調系統 hvac)→ 全年用能與分項(表格;有 delivered 時
                列出每項的燃料、冷熱需求、效率、實際用量)→ 依燃料合計(電、天然氣)→ 尖峰用電與溫度不達標時數 →
-               節能措施 → 模型與檔案位置 → 注意事項。
+               節能措施 → 模型與檔案(只寫檔名,並說明檔案都在執行模擬的 DB 電腦上)→ 注意事項。
                有 delivered 時在注意事項寫出 delivered.method(換算方式,不含風機與水泵)。
                hvac.detailed 為 true 時說明:模型用 DB 的詳細空調,風機、水泵、冷熱源都由 EnergyPlus 直接模擬,並寫出接了幾個熱區。
             4. 節能措施:JSON 有 measures 時用表格(措施、判讀、省能 %、每年省、投資、回本;依 JSON 的順序),並寫出投資與能源價格是假設值(measures.cost_note)。
