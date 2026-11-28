@@ -75,4 +75,4 @@ claude mcp add designbuilder -- "C:\Path\To\Python312\python.exe" "C:\Path\To\de
 
 ## 授權與致謝
 
-建立在 DesignBuilder 官方的 [db-process](https://github.com/DesignBuilderSoftware/db-process)、Ladybug Tools 的 [dragonfly](https://github.com/ladybug-tools/dragonfly-core) 與 [honeybee-designbuilder](https://github.com/ladybug-tools/honeybee-designbuilder)、[Model Context Protocol](https://modelcontextprotocol.io) 之上。DesignBuilder 範本庫的資料屬於 DesignBuilder Software，這個倉庫不包含任何範本資料，全部在執行時從你本機的 DB 讀取。
+程式碼以 [MIT 授權](LICENSE) 釋出。建立在 DesignBuilder 官方的 [db-process](https://github.com/DesignBuilderSoftware/db-process)、Ladybug Tools 的 [dragonfly](https://github.com/ladybug-tools/dragonfly-core) 與 [honeybee-designbuilder](https://github.com/ladybug-tools/honeybee-designbuilder)、[Model Context Protocol](https://modelcontextprotocol.io) 之上。DesignBuilder 範本庫的資料屬於 DesignBuilder Software，這個倉庫不包含任何範本資料，全部在執行時從你本機的 DB 讀取。
