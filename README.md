@@ -10,7 +10,7 @@
 An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the background, and an HTTP service with a Dify workflow on top for non-technical users. It works through DesignBuilder's own `/process=` command line ([db-process](https://github.com/DesignBuilderSoftware/db-process)) and a small C# script that runs inside DesignBuilder at its scripting hooks ([DbMcpBridge.cs](DbMcpBridge.cs)). DesignBuilder stays the modelling tool: every model is a normal `.dsb` that can be opened and refined by hand.
 
 **What it does**
-- Builds models from parameters: rectangle, L, U, T, courtyard, podium with tower; perimeter and core zones; rotation and window-to-wall ratio per facade; a zoning plan page.
+- Builds models from parameters: rectangle, L, U, T, courtyard, podium with tower; perimeter and core zones; rotation and window-to-wall ratio per facade; a zoning plan page ([example](docs/images/example-plan-U.svg)).
 - Applies DesignBuilder's ASHRAE 90.1 / 62.1-2019 activity templates by use, library schedules, ASHRAE 90.1-2019 Appendix G baseline constructions for the climate zone (or measured U-values and SHGC), one of seven simple-HVAC templates, and a library location with its weather file.
 - Runs the annual EnergyPlus simulation, converts ideal loads to electricity and gas with the HVAC template's seasonal efficiencies, and exports hourly results per zone to CSV.
 - Reads every value it writes back from the model and flags mismatches. All numbers come from DesignBuilder's library or the simulation.
@@ -40,6 +40,21 @@ An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the backgr
 | 其他 | `db_status`、`db_inspect`、`db_zones`、`db_calculate`、`db_open`、`db_update_bridge`、`db_create_model` | 檢查授權、讀模型、列熱區、打開模型、更新模型裡的腳本 |
 
 所有數值都來自 DB 的範本庫或 EnergyPlus 的模擬結果；工具每次寫入後都會讀回核對，對不上就在結果裡標出來。
+
+### 範例
+
+`db_build_model` 附的分區圖：U 形量體（60 × 40 m、4 層），每層切 4.5 m 周邊區加核心區，同一層同朝向的周邊區會編號。圖的上方是北。
+
+![U 形量體標準層的分區圖](docs/images/example-plan-U.svg)
+
+Dify 表單實際跑一次（芝加哥 O'Hare、30 × 20 m、3 層、1 樓大廳、2–3 樓辦公、VRF 全電空調，約 11 分鐘）的結果：
+
+| | 數值 |
+|---|---:|
+| 建築需要的冷熱量（EnergyPlus 理想負載） | 316,079 kWh，188.8 kWh/m²·年 |
+| 實際用能（用 VRF 範本的季節效率換算：供暖 2.5、供冷 3.0；熱水用天然氣 0.85） | 189,194 kWh，113.0 kWh/m²·年 |
+| 其中電 / 天然氣 | 171,626 / 17,568 kWh |
+| 用電量最大的兩項 | 供暖 67,026 kWh（35.4%）、照明 61,280 kWh（32.4%） |
 
 ## 安裝
 
