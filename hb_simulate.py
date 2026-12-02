@@ -4,7 +4,8 @@
         [--zones 模型_zones.json] [--program 2019::MidriseApartment::Apartment] [--energyplus energyplus.exe 的路徑]
 
 有空調的熱區(ifc_import 會給理想空調)套同一個 honeybee 用途範本(人員、照明、設備、作息), 其餘用 honeybee 預設構造;
-設計日取氣象檔旁的 .ddy。結果用 eplus_summary 整理成摘要(summary.md)。
+設計日取氣象檔旁的 .ddy。結果用 eplus_summary 整理成摘要(summary.md); 有 --zones 時另用 hb_report 寫設計報告
+(report.md / report.html, 重點用規則產生; 要 AI 寫結論再單獨跑 hb_report.py)。
 EnergyPlus 路徑沒給時找環境變數 ENERGYPLUS_EXE, 再找 %LOCALAPPDATA%/Programs 底下的 EnergyPlus。
 原型限制: 構造、空調都是預設值(理想空調 = 只算冷熱需求), 數字用來比較方案, 不是最終設計值。
 """
@@ -27,6 +28,7 @@ from honeybee_energy.simulation.parameter import SimulationParameter  # noqa: E4
 
 sys.path.insert(0, str(HERE))
 from eplus_summary import summarize, to_markdown  # noqa: E402
+from hb_report import write_report  # noqa: E402
 
 
 def find_energyplus(given=None):
@@ -105,8 +107,10 @@ def main():
         raise SystemExit(f"EnergyPlus 失敗(代碼 {r.returncode}):\n" + "\n".join(severe[:10] or r.stdout.splitlines()[-10:]))
     s = summarize(out / "eplustbl.htm")
     (out / "summary.md").write_text(to_markdown(s, f"{model.display_name} 模擬結果摘要"), encoding="utf-8")
+    report = write_report(out, zinfo, offline=True)["report_html"] if a.zones else None
     print(json.dumps({"energyplus": str(ep), "conditioned_rooms": len(conditioned), "rooms": len(model.rooms),
-                      "programs": used, "severe_errors": len(severe), "summary": str(out / "summary.md")},
+                      "programs": used, "severe_errors": len(severe), "summary": str(out / "summary.md"),
+                      "report": report},
                      ensure_ascii=False, indent=1))
 
 
