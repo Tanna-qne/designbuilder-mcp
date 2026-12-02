@@ -47,11 +47,12 @@ KIND_DEFAULT = {  # honeybee 預設構造集裡的對應構造
     "roof": ("roof_ceiling_set", "exterior_construction"),
     "ground_floor": ("floor_set", "ground_construction"),
     "interior_floor": ("floor_set", "interior_construction"),
+    "door": ("door_set", "exterior_construction"),
 }
 KIND_EN = {"exterior_wall": "Ext Wall", "interior_wall": "Int Wall", "roof": "Roof", "ground_floor": "Ground Floor",
-           "interior_floor": "Int Floor", "window": "Window"}
+           "interior_floor": "Int Floor", "window": "Window", "door": "Door"}
 KIND_LABEL = {"exterior_wall": "外牆", "interior_wall": "內牆", "roof": "屋頂", "ground_floor": "地面樓板",
-              "interior_floor": "樓層間樓板", "window": "窗"}
+              "interior_floor": "樓層間樓板", "window": "窗", "door": "外門"}
 
 
 def _pset_value(el, key):
@@ -165,6 +166,9 @@ def read_elements(f):
         else:
             continue  # LANDING 等
         add(s, kind, "ThermalTransmittance")
+    for d in f.by_type("IfcDoor"):
+        if _is_external(d) is not False:
+            add(d, "door", "ThermalTransmittance")  # 哪些真的是外門由 ifc_import 放上外牆的結果決定
     for w in f.by_type("IfcWindow"):
         if _is_external(w) is not False:
             add(w, "window", "ThermalTransmittance")
@@ -295,7 +299,7 @@ class ConstructionBuilder:
         return res
 
 
-def apply(hb_model, elements, wall_of_face):
+def apply(hb_model, elements, wall_of_face, placed_doors=None):
     """把構造放進 honeybee 模型。wall_of_face(face) → IfcWall 的 GlobalId 或 None(外牆逐面對應)。
 
     回傳給熱區表/報告用的摘要 {種類: {...}}。
@@ -318,7 +322,9 @@ def apply(hb_model, elements, wall_of_face):
     summary = {}
     cset = ConstructionSet("IFC Construction Set")
     chosen = {}
-    for kind in ("exterior_wall", "interior_wall", "roof", "ground_floor", "interior_floor"):
+    if placed_doors is not None:  # 只算真的放上外牆的門(沒標內外的室內門不算)
+        groups["door"] = [d for d in groups.get("door", []) if d["guid"] in placed_doors]
+    for kind in ("exterior_wall", "interior_wall", "roof", "ground_floor", "interior_floor", "door"):
         rep = _representative(groups.get(kind, []))
         con, source = builder.opaque(rep)
         chosen[kind] = con
@@ -337,6 +343,7 @@ def apply(hb_model, elements, wall_of_face):
     if win is not None:
         cset.aperture_set.window_construction = win
         cset.aperture_set.operable_construction = win
+        cset.aperture_set.skylight_construction = win  # 天窗通常沒有自己的資料, 用窗的
     wdef = builder.generic.aperture_set.window_construction
     summary["window"] = {"label": KIND_LABEL["window"], "source": win_source or "honeybee 預設",
                          "construction": (win or wdef).identifier, "u_value": round((win or wdef).u_factor, 3),

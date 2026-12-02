@@ -6,12 +6,13 @@
 1. 每個 IfcSpace 一個熱區: 取房間幾何的底面當平面輪廓, 高度 = 體積 / 面積(斜屋頂的閣樓也能保住體積)。
 2. 房間輪廓是牆的內側, 相鄰房間之間隔著牆厚; 把輪廓拉到牆的中心線(IfcWall 的 Axis), 相鄰房間才接得起來,
    外牆也算到中心線(能耗模型的一般做法)。沒有牆中心線時改成往外推半個牆厚。
-3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何)。
+3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何); 放不上牆的當天窗放到正下方房間的屋頂。
+   外門(IfcDoor)照樣放上外牆, 玻璃門/拉門/陽台門當窗; 室內門不處理(兩側都是室內, 對能耗影響小)。
 4. 用 dragonfly 算相鄰面、地面與屋頂, 轉成 honeybee 模型; 之後可直接用 EnergyPlus / OpenStudio 模擬,
    或加 --dsbxml 另寫一份給 DesignBuilder 匯入。
 5. 構造從 IFC 的 U 值或材料層來(ifc_constructions.py), 外牆逐面對應到所在的 IfcWall; 沒資料的用 honeybee 預設。
 
-限制: 牆一律垂直、屋頂一律平頂(用等體積高度); 曲面牆會被折線近似; 門不處理(對全年能耗影響小)。
+限制: 牆一律垂直、屋頂一律平頂(用等體積高度); 曲面牆會被折線近似。
 """
 import html
 import json
@@ -223,15 +224,27 @@ def _wall_of_face(face, axes):
     return best
 
 
-def read_windows(f, settings):
+GLASS_DOOR = re.compile(r"(?i)glass|glas|glazed|verglast|sliding|schiebe|terrass|patio|french|玻璃|落地")
+
+
+def read_openings(f, settings):
+    """IfcWindow 與 IfcDoor → 開口清單。門的名稱或型號像玻璃門/拉門/陽台門的, 算窗(透光、熱傳都像窗)。"""
     out = []
-    for w in f.by_type("IfcWindow"):
+    for el in list(f.by_type("IfcWindow")) + list(f.by_type("IfcDoor")):
         try:
-            v, _ = _mesh(settings, w)
+            v, _ = _mesh(settings, el)
         except Exception:
             continue
-        out.append({"name": w.Name or w.GlobalId, "verts": v,
-                    "z0": float(v[:, 2].min()), "z1": float(v[:, 2].max())})
+        kind = "window"
+        if el.is_a("IfcDoor"):
+            t = ifc_element.get_type(el)
+            glazing = next((p.get("GlazingAreaFraction") for p in ifc_element.get_psets(el).values()
+                            if isinstance(p.get("GlazingAreaFraction"), (int, float))), None)
+            glass = (glazing is not None and glazing >= 0.5) or \
+                GLASS_DOOR.search(f"{el.Name or ''} {t.Name if t else ''}") is not None
+            kind = "glass_door" if glass else "door"
+        out.append({"name": el.Name or el.GlobalId, "guid": el.GlobalId, "kind": kind, "verts": v,
+                    "external": _is_external(el), "z0": float(v[:, 2].min()), "z1": float(v[:, 2].max())})
     return out
 
 
@@ -338,9 +351,10 @@ def build(ifc_path, name=None):
         lower.set_top_exposed_by_story_above(upper)
     stories[-1].set_top_exposed(True)
 
-    placed, lost = _place_windows(read_windows(f, settings), stories, RectangularWindows, Point2D)
+    openings = _place_windows(read_openings(f, settings), stories, RectangularWindows, Point2D)
+    lost = openings["lost"]
     if lost:
-        notes.append(f"{len(lost)} 扇窗找不到所在的外牆, 沒放進模型: {', '.join(lost[:8])}"
+        notes.append(f"{len(lost)} 個窗或外門找不到所在的外牆或屋頂, 沒放進模型: {', '.join(lost[:8])}"
                      + (" ..." if len(lost) > 8 else ""))
 
     bldg = Building(name, stories)
@@ -348,7 +362,8 @@ def build(ifc_path, name=None):
         "Building", use_multiplier=False, solve_ceiling_adjacencies=True, tolerance=TOL)[0]
     # 構造: IFC 的 U 值 / 材料層 → 構造集, 外牆逐面對應到所在的 IfcWall
     from ifc_constructions import apply as apply_constructions, read_elements
-    constructions = apply_constructions(hb, read_elements(f), lambda face: _wall_of_face(face, axes))
+    constructions = apply_constructions(hb, read_elements(f), lambda face: _wall_of_face(face, axes),
+                                        placed_doors=set(openings["doors"]))
     report = hb.check_all(raise_exception=False, detailed=False)
     if report:
         notes.append("模型檢查有問題(模擬可能失敗): " + " / ".join(l for l in report.splitlines() if l.strip())[:600])
@@ -365,58 +380,97 @@ def build(ifc_path, name=None):
         zones.append({"name": sp["name"], "identifier": room.identifier, "level": info["level"] + 1,
                       "conditioned": conditioned, "ifc_area_m2": round(sp["area"], 2),
                       "model_area_m2": round(room.floor_area, 2), "volume_m3": round(room.volume, 1),
-                      "windows": len(room.apertures),
+                      "windows": len(room.apertures), "doors": len(room.doors),
                       "window_m2": round(sum(a.area for a in room.apertures), 2)})
     info = {"name": name, "ifc": str(ifc_path), "schema": f.schema, "levels": len(stories),
-            "zones": zones, "windows_in_ifc": len(f.by_type("IfcWindow")), "windows_placed": placed,
+            "zones": zones, "windows_in_ifc": len(f.by_type("IfcWindow")),
+            "windows_placed": openings["windows"] + openings["skylights"], "skylights_placed": openings["skylights"],
+            "glass_doors_placed": openings["glass_doors"],
+            "doors_in_ifc": len(f.by_type("IfcDoor")), "exterior_doors_placed": len(openings["doors"]),
             "skipped_spaces": [{"name": s["name"], "why": s["skip"]} for s in skipped],
             "wall_axes": len(axes), "constructions": constructions, "notes": notes}
     return hb, stories, info
 
 
-def _place_windows(windows, stories, RectangularWindows, Point2D):
-    """每扇窗找最近的外牆(在同一層), 依幾何算出沿牆的起點、寬、窗台高、高。"""
+def _place_windows(openings, stories, RectangularWindows, Point2D):
+    """窗與外門找最近的外牆(在同一層), 依幾何算出沿牆的起點、寬、窗台高、高; 放不上牆的窗試著當天窗放到屋頂。
+
+    回傳 {"windows": 放上牆的窗數, "glass_doors": 玻璃門數(當窗放), "doors": [放上的外門 GlobalId],
+          "skylights": 天窗數, "lost": [名稱]}。
+    """
+    from dragonfly.skylightparameter import DetailedSkylights
     from honeybee.boundarycondition import Outdoors
+    from ladybug_geometry.geometry2d import Polygon2D
     per_seg = defaultdict(list)
-    lost = []
-    for w in windows:
+    per_roof = defaultdict(list)
+    result = {"windows": 0, "glass_doors": 0, "doors": [], "skylights": 0, "lost": []}
+    for w in openings:
+        if w["kind"] != "window" and w["external"] is False:
+            continue  # 室內門
         story = next((s for s in reversed(stories) if w["z0"] >= s.floor_height - LEVEL_TOL), None)
-        if story is None:
-            lost.append(w["name"])
-            continue
-        c = Point(w["verts"][:, 0].mean(), w["verts"][:, 1].mean())
+        xy = w["verts"][:, :2]
+        c = Point(xy[:, 0].mean(), xy[:, 1].mean())
         best = None
-        for room in story.room_2ds:
+        for room in (story.room_2ds if story else []):
             for k, (seg, bc) in enumerate(zip(room.floor_segments_2d, room.boundary_conditions)):
                 if not isinstance(bc, Outdoors):
                     continue
                 d = LineString([(seg.p1.x, seg.p1.y), (seg.p2.x, seg.p2.y)]).distance(c)
-                if d < PULL_DIST and (best is None or d < best[0]):
-                    best = (d, room, k, seg)
-        if best is None:
-            lost.append(w["name"])
-            continue
-        _, room, k, seg = best
-        u = np.array([seg.v.x, seg.v.y]) / seg.length
-        t = (w["verts"][:, :2] - np.array([seg.p1.x, seg.p1.y])) @ u
-        t0, t1 = max(float(t.min()), 0.05), min(float(t.max()), seg.length - 0.05)
-        sill = max(w["z0"] - room.floor_height, 0.05)
-        head = min(w["z1"] - room.floor_height, room.floor_to_ceiling_height - 0.05)
-        if t1 - t0 < 0.1 or head - sill < 0.1:
-            lost.append(w["name"])
-            continue
-        per_seg[(room.identifier, k)].append((Point2D(t0, sill), t1 - t0, head - sill))
-    placed = 0
+                if d >= PULL_DIST or (best is not None and d >= best[0]):
+                    continue
+                u = np.array([seg.v.x, seg.v.y]) / seg.length
+                along = np.ptp(xy @ u)
+                across = np.ptp(xy @ np.array([-u[1], u[0]]))
+                if w["kind"] != "window" and along <= across:
+                    continue  # 門要順著這面牆; 牆角附近垂直於外牆的室內門不算
+                best = (d, room, k, seg)
+        if best is not None:
+            _, room, k, seg = best
+            u = np.array([seg.v.x, seg.v.y]) / seg.length
+            t = (xy - np.array([seg.p1.x, seg.p1.y])) @ u
+            t0, t1 = max(float(t.min()), 0.05), min(float(t.max()), seg.length - 0.05)
+            sill = max(w["z0"] - room.floor_height, 0.05)
+            head = min(w["z1"] - room.floor_height, room.floor_to_ceiling_height - 0.05)
+            if t1 - t0 >= 0.1 and head - sill >= 0.1:
+                per_seg[(room.identifier, k)].append((Point2D(t0, sill), t1 - t0, head - sill, w["kind"] == "door"))
+                if w["kind"] == "door":
+                    result["doors"].append(w["guid"])
+                elif w["kind"] == "glass_door":
+                    result["glass_doors"] += 1
+                else:
+                    result["windows"] += 1
+                continue
+        if w["kind"] == "window":
+            # 天窗: 放到它正下方、屋頂外露的最高那間房的屋頂上
+            host = None
+            for st in stories:
+                for room in st.room_2ds:
+                    if room.is_top_exposed and room.floor_height <= w["z0"] + LEVEL_TOL and \
+                            Polygon([(p.x, p.y) for p in room.floor_geometry.boundary]).contains(c):
+                        if host is None or room.floor_height > host.floor_height:
+                            host = room
+            if host is not None:
+                inner = Polygon([(p.x, p.y) for p in host.floor_geometry.boundary]).buffer(-0.05)
+                sky = Polygon(xy).convex_hull.intersection(inner)
+                if sky.geom_type == "Polygon" and sky.area > 0.01:
+                    pts = list(sky.exterior.coords)[:-1]
+                    per_roof[host.identifier].append(Polygon2D([Point2D(x, y) for x, y in pts]))
+                    result["skylights"] += 1
+                    continue
+        if w["kind"] == "window" or w["external"]:
+            result["lost"].append(w["name"])
     for story in stories:
         for room in story.room_2ds:
             wps = list(room.window_parameters)
             for k in range(len(wps)):
                 ws = per_seg.get((room.identifier, k))
                 if ws:
-                    wps[k] = RectangularWindows([o for o, _, _ in ws], [w for _, w, _ in ws], [h for _, _, h in ws])
-                    placed += len(ws)
+                    wps[k] = RectangularWindows([o for o, _, _, _ in ws], [w for _, w, _, _ in ws],
+                                                [h for _, _, h, _ in ws], [d for _, _, _, d in ws])
             room.window_parameters = wps
-    return placed, lost
+            if room.identifier in per_roof:
+                room.skylight_parameters = DetailedSkylights(per_roof[room.identifier])
+    return result
 
 
 def plan_html(info, stories):
@@ -467,7 +521,7 @@ def plan_html(info, stories):
 <style>body{{font-family:system-ui,sans-serif;margin:16px;color:#222}}table{{border-collapse:collapse}}
 td,th{{border:1px solid #ccc;padding:3px 8px}}h2{{font-size:15px;margin:18px 0 4px}}</style>
 <h1 style="font-size:18px">{html.escape(info['name'])}:{info['levels']} 層,{len(info['zones'])} 個熱區,
-窗 {info['windows_placed']}/{info['windows_in_ifc']} 扇</h1>
+窗 {info['windows_placed']}/{info['windows_in_ifc']} 扇(天窗 {info['skylights_placed']})、外門 {info['exterior_doors_placed']} 扇、玻璃門 {info['glass_doors_placed']} 扇(當窗)</h1>
 <p>藍色 = 有空調的熱區,灰色 = 不開空調(閣樓等);藍色粗線 = 窗。房間邊界已拉到牆中心線,所以模型面積比 IFC 的淨面積大。圖的上方是北。</p>
 {'<h2>要注意</h2><ul>' + notes + '</ul>' if notes else ''}{''.join(parts)}
 <h2>熱區表</h2><table><tr><th>熱區</th><th>樓層</th><th>空調</th><th>IFC 淨面積</th><th>模型面積</th>
