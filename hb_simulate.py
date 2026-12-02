@@ -1,7 +1,7 @@
 """honeybee 模型(HBJSON)→ EnergyPlus 直接模擬, 不需要 DesignBuilder。用 tools/modeler 的 venv 執行:
 
     tools/modeler/.venv/Scripts/python.exe tools/designbuilder_mcp/hb_simulate.py 模型.hbjson 氣象.epw 輸出資料夾 \
-        [--program 2019::MidriseApartment::Apartment] [--energyplus energyplus.exe 的路徑]
+        [--zones 模型_zones.json] [--program 2019::MidriseApartment::Apartment] [--energyplus energyplus.exe 的路徑]
 
 有空調的熱區(ifc_import 會給理想空調)套同一個 honeybee 用途範本(人員、照明、設備、作息), 其餘用 honeybee 預設構造;
 設計日取氣象檔旁的 .ddy。結果用 eplus_summary 整理成摘要(summary.md)。
@@ -46,17 +46,36 @@ def main():
     ap.add_argument("hbjson")
     ap.add_argument("epw")
     ap.add_argument("out_dir")
-    ap.add_argument("--program", default="2019::MidriseApartment::Apartment")
+    ap.add_argument("--zones", help="room_uses.py 判斷過用途的 zones.json: 每個熱區照自己的用途套範本, 無空調的拿掉空調")
+    ap.add_argument("--program", default="2019::MidriseApartment::Apartment", help="沒有 --zones 時所有有空調熱區用這個範本")
     ap.add_argument("--energyplus")
     a = ap.parse_args()
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     model = Model.from_dict(json.loads(Path(a.hbjson).read_text(encoding="utf-8")))
-    program = program_type_by_identifier(a.program)
-    # 有空調 = ifc_import 給了理想空調的熱區(is_conditioned 要有用途範本的設定溫度才會是 True, 這時還沒套)
+    by_room = {}
+    if a.zones:
+        zinfo = json.loads(Path(a.zones).read_text(encoding="utf-8"))
+        by_room = {z["identifier"]: z for z in zinfo["zones"] if z.get("use")}
+    programs, used = {}, {}
+    for r in model.rooms:
+        z = by_room.get(r.identifier)
+        if z is not None:  # 照判斷的用途: 無空調拿掉空調, 其他確保有理想空調
+            if not z.get("program"):
+                r.properties.energy.hvac = None
+                continue
+            if r.properties.energy.hvac is None:
+                r.properties.energy.add_default_ideal_air()
+            pid = z["program"]
+        elif r.properties.energy.hvac is not None:  # 有空調 = ifc_import 給了理想空調的熱區
+            pid = a.program
+        else:
+            continue
+        if pid not in programs:
+            programs[pid] = program_type_by_identifier(pid)
+        r.properties.energy.program_type = programs[pid]
+        used[pid] = used.get(pid, 0) + 1
     conditioned = [r for r in model.rooms if r.properties.energy.hvac is not None]
-    for r in conditioned:
-        r.properties.energy.program_type = program
 
     sp = SimulationParameter()
     sp.output.add_zone_energy_use()
@@ -85,7 +104,7 @@ def main():
     s = summarize(out / "eplustbl.htm")
     (out / "summary.md").write_text(to_markdown(s, f"{model.display_name} 模擬結果摘要"), encoding="utf-8")
     print(json.dumps({"energyplus": str(ep), "conditioned_rooms": len(conditioned), "rooms": len(model.rooms),
-                      "program": a.program, "severe_errors": len(severe), "summary": str(out / "summary.md")},
+                      "programs": used, "severe_errors": len(severe), "summary": str(out / "summary.md")},
                      ensure_ascii=False, indent=1))
 
 

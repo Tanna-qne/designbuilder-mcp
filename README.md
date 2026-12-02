@@ -15,7 +15,7 @@ An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the backgr
 - Runs the annual EnergyPlus simulation, converts ideal loads to electricity and gas with the HVAC template's seasonal efficiencies, and exports hourly results per zone to CSV.
 - Reads every value it writes back from the model and flags mismatches. All numbers come from DesignBuilder's library or the simulation.
 - With [building-energy-toolchain](https://github.com/Tanna-qne/building-energy-toolchain): eight retrofit measures with savings and simple payback.
-- Prototype, no DesignBuilder needed: `ifc_import.py` turns an IFC (BIM) model into a honeybee energy model (one zone per IfcSpace, boundaries moved to wall centrelines, windows placed from the IFC), and `hb_simulate.py` runs it directly in EnergyPlus.
+- Prototype, no DesignBuilder needed: `ifc_import.py` turns an IFC (BIM) model into a honeybee energy model (one zone per IfcSpace, boundaries moved to wall centrelines, windows placed from the IFC), `room_uses.py` assigns a use to each zone (by the AI client itself, an LLM API, or keyword rules, with manual overrides), and `hb_simulate.py` runs it directly in EnergyPlus.
 
 **Quick start**
 1. `uv venv .venv --python 3.12` and `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
@@ -63,11 +63,17 @@ Dify 表單實際跑一次（芝加哥 O'Hare、30 × 20 m、3 層、1 樓大廳
 
 ```
 tools/modeler/.venv/Scripts/python.exe ifc_import.py 模型.ifc 輸出資料夾 [--dsbxml]
-tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾
+python room_uses.py 輸出資料夾/模型_zones.json [--prompt | --uses-file uses.json | --offline] [--set "熱區=用途"]
+tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾 --zones 輸出資料夾/模型_zones.json
 ```
 
 - `ifc_import.py`：每個房間（IfcSpace）一個熱區；房間邊界整條平移到牆中心線（只平移不轉動，牆不會歪），重疊的部分讓給大房間；窗照 IFC 的位置與尺寸放到外牆上；名稱像屋頂、閣樓的空間不開空調。輸出 honeybee 模型（HBJSON）、各層平面圖網頁、熱區表；加 `--dsbxml` 另寫一份給 DB 匯入。
-- `hb_simulate.py`：有空調的熱區套同一個 honeybee 用途範本，直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要。
+- `room_uses.py`：判斷每個熱區的用途（與 DB 流程同一份 25 種用途，另加「無空調」）。房間名稱可以是任何語言或縮寫；先看全部名稱推斷建築類型，再逐間歸類（例如住宅裡的廚房、浴室算住宅，不是營業廚房、公廁）。判斷來源依序：
+  - **人工指定** `--set "3 Bad=廁所"`：一直保留，重新判斷也不會洗掉。
+  - **正在對話的 AI**（不需要 API 金鑰）：`--prompt` 印出提示詞，AI 依提示詞寫出回答存成 JSON，再用 `--uses-file` 套用。
+  - **大模型 API**：設了 `DBMCP_LLM_API_KEY`（或 `DEEPSEEK_API_KEY`）時自動呼叫；OpenAI 相容介面，網址與模型用 `DBMCP_LLM_BASE_URL`、`DBMCP_LLM_MODEL` 改。送出去的只有房間名稱、樓層、面積、窗數。
+  - **關鍵字規則**（中、英、德文）：沒有上面三種、或 API 失敗時自動補上；`--offline` 只用這個。
+- `hb_simulate.py`：每個熱區照判斷的用途套 honeybee 2019 用途範本（無空調的拿掉空調；沒給 `--zones` 時全部套同一個範本），直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要。
 - 實測：buildingSMART 的 Duplex（21 區、24 扇窗放進 22 扇，另 2 扇是天窗）與 KIT 的 FZK-Haus（7 區、11 扇窗全放進）都能從 IFC 一路跑出全年能耗。
 - 限制：牆一律垂直、屋頂一律平頂（等體積高度）；跨兩層的空間（樓梯間、挑空）先算在下面那層；天窗與門還沒處理；構造與空調是預設值，數字用來比較方案。IFC 裡要有房間（IfcSpace）。
 
