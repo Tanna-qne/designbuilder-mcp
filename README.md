@@ -15,6 +15,7 @@ An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the backgr
 - Runs the annual EnergyPlus simulation, converts ideal loads to electricity and gas with the HVAC template's seasonal efficiencies, and exports hourly results per zone to CSV.
 - Reads every value it writes back from the model and flags mismatches. All numbers come from DesignBuilder's library or the simulation.
 - With [building-energy-toolchain](https://github.com/Tanna-qne/building-energy-toolchain): eight retrofit measures with savings and simple payback.
+- Prototype, no DesignBuilder needed: `ifc_import.py` turns an IFC (BIM) model into a honeybee energy model (one zone per IfcSpace, boundaries moved to wall centrelines, windows placed from the IFC), and `hb_simulate.py` runs it directly in EnergyPlus.
 
 **Quick start**
 1. `uv venv .venv --python 3.12` and `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
@@ -55,6 +56,20 @@ Dify 表單實際跑一次（芝加哥 O'Hare、30 × 20 m、3 層、1 樓大廳
 | 實際用能（用 VRF 範本的季節效率換算：供暖 2.5、供冷 3.0；熱水用天然氣 0.85） | 189,194 kWh，113.0 kWh/m²·年 |
 | 其中電 / 天然氣 | 171,626 / 17,568 kWh |
 | 用電量最大的兩項 | 供暖 67,026 kWh（35.4%）、照明 61,280 kWh（32.4%） |
+
+### IFC 匯入（原型，不需要 DesignBuilder）
+
+建築師的 BIM 模型（IFC）→ 能耗模型 → EnergyPlus 結果，整條不經過 DB：
+
+```
+tools/modeler/.venv/Scripts/python.exe ifc_import.py 模型.ifc 輸出資料夾 [--dsbxml]
+tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾
+```
+
+- `ifc_import.py`：每個房間（IfcSpace）一個熱區；房間邊界整條平移到牆中心線（只平移不轉動，牆不會歪），重疊的部分讓給大房間；窗照 IFC 的位置與尺寸放到外牆上；名稱像屋頂、閣樓的空間不開空調。輸出 honeybee 模型（HBJSON）、各層平面圖網頁、熱區表；加 `--dsbxml` 另寫一份給 DB 匯入。
+- `hb_simulate.py`：有空調的熱區套同一個 honeybee 用途範本，直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要。
+- 實測：buildingSMART 的 Duplex（21 區、24 扇窗放進 22 扇，另 2 扇是天窗）與 KIT 的 FZK-Haus（7 區、11 扇窗全放進）都能從 IFC 一路跑出全年能耗。
+- 限制：牆一律垂直、屋頂一律平頂（等體積高度）；跨兩層的空間（樓梯間、挑空）先算在下面那層；天窗與門還沒處理；構造與空調是預設值，數字用來比較方案。IFC 裡要有房間（IfcSpace）。
 
 ## 安裝
 

@@ -1,0 +1,467 @@
+"""IFC(BIM 模型)→ honeybee 能耗模型(HBJSON)、各層平面圖(HTML)、可選的 DesignBuilder dsbXML。用 tools/modeler 的 venv 執行:
+
+    tools/modeler/.venv/Scripts/python.exe tools/designbuilder_mcp/ifc_import.py 模型.ifc 輸出資料夾 [--dsbxml]
+
+做法(原型):
+1. 每個 IfcSpace 一個熱區: 取房間幾何的底面當平面輪廓, 高度 = 體積 / 面積(斜屋頂的閣樓也能保住體積)。
+2. 房間輪廓是牆的內側, 相鄰房間之間隔著牆厚; 把輪廓拉到牆的中心線(IfcWall 的 Axis), 相鄰房間才接得起來,
+   外牆也算到中心線(能耗模型的一般做法)。沒有牆中心線時改成往外推半個牆厚。
+3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何)。
+4. 用 dragonfly 算相鄰面、地面與屋頂, 轉成 honeybee 模型; 之後可直接用 EnergyPlus / OpenStudio 模擬,
+   或加 --dsbxml 另寫一份給 DesignBuilder 匯入。
+
+限制: 牆一律垂直、屋頂一律平頂(用等體積高度); 曲面牆會被折線近似; 門不處理(對全年能耗影響小)。
+"""
+import html
+import json
+import math
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_home = os.environ.get("DBMCP_MODELER_HOME") or (
+    HERE.parent / "modeler" / "home" if (HERE.parent / "modeler").exists() else HERE / ".modeler_home")
+os.environ["HOME"] = os.environ["APPDATA"] = str(_home)
+
+import ifcopenshell  # noqa: E402
+import ifcopenshell.geom  # noqa: E402
+import ifcopenshell.util.element as ifc_element  # noqa: E402
+import numpy as np  # noqa: E402
+from shapely.geometry import LineString, Point, Polygon  # noqa: E402
+from shapely.ops import unary_union  # noqa: E402
+
+TOL = 0.01          # 模型容差 m
+LEVEL_TOL = 0.3     # 底面高差在這之內的房間算同一層
+PULL_DIST = 0.6     # 窗離外牆中心線最遠多少還算在這面牆上(m)
+MIN_AREA = 1.0      # 小於這個面積的房間略過(管道間、IFC 雜訊)
+SHORT_EDGE = 0.3    # 比這短的牆段併掉(多半是牆厚造成的小凹口)
+
+
+def _settings():
+    s = ifcopenshell.geom.settings()
+    s.set("use-world-coords", True)
+    return s
+
+
+def _mesh(settings, product):
+    """→ (頂點 N×3, 三角形 M×3), 世界座標、公尺。"""
+    shape = ifcopenshell.geom.create_shape(settings, product)
+    v = np.array(shape.geometry.verts, dtype=float).reshape(-1, 3)
+    f = np.array(shape.geometry.faces, dtype=int).reshape(-1, 3)
+    return v, f
+
+
+def _volume(v, f):
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    return abs(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
+
+
+def _footprint(v, f):
+    """房間的平面輪廓: 所有朝下且在最低處的三角形聯集起來。"""
+    zmin = v[:, 2].min()
+    tris = []
+    for t in f:
+        p = v[t]
+        if np.all(np.abs(p[:, 2] - zmin) < 0.02):
+            poly = Polygon(p[:, :2])
+            if poly.area > 1e-6:
+                tris.append(poly.buffer(1e-4))
+    if not tris:
+        return None
+    shape = unary_union(tris).buffer(-1e-4)
+    if shape.geom_type == "MultiPolygon":  # 取最大的一塊(房間底面偶爾被柱子切開)
+        shape = max(shape.geoms, key=lambda g: g.area)
+    return shape.simplify(0.005)
+
+
+def _snap_edges(coords, axes, maxd):
+    """房間輪廓的每條邊平行移到最近的牆中心線上(只平移不轉動, 牆才不會歪), 再用相鄰兩邊的交點當新角點。
+
+    coords: 逆時針或順時針的頂點(不重複首點); axes: shapely LineString 的牆中心線。
+    一條邊找得到「平行、距離 < maxd、投影有重疊」的牆中心線才移; 找不到的(開放空間的虛擬邊界)不動。
+    """
+    n = len(coords)
+    P = [np.array(c, dtype=float) for c in coords]
+    lines = []  # 每條邊: (線上一點, 單位方向)
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        d = b - a
+        L = np.linalg.norm(d)
+        if L < 1e-6:
+            lines.append((a, np.array([1.0, 0.0])))
+            continue
+        u = d / L
+        nrm = np.array([-u[1], u[0]])
+        best = None
+        for ax in axes:
+            (x1, y1), (x2, y2) = ax.coords[0], ax.coords[-1]
+            q1, q2 = np.array([x1, y1]), np.array([x2, y2])
+            v = q2 - q1
+            lv = np.linalg.norm(v)
+            if lv < 1e-6 or abs(abs(np.dot(u, v / lv)) - 1) > 1e-3:  # 不平行(容許約 2.5°)
+                continue
+            off = float(np.dot(q1 - a, nrm))  # 牆中心線在邊的法線方向上距離多遠
+            if abs(off) > maxd:
+                continue
+            t1, t2 = sorted((float(np.dot(q1 - a, u)), float(np.dot(q2 - a, u))))
+            overlap = min(t2, L) - max(t1, 0)
+            if overlap < min(0.3, L * 0.3):  # 投影要重疊到一定長度, 不然是別段的牆
+                continue
+            if best is None or abs(off) < abs(best):
+                best = off
+        lines.append((a + nrm * best if best is not None else a, u))
+    out = []
+    for i in range(n):
+        (p1, u1), (p2, u2) = lines[i - 1], lines[i]
+        cross = u1[0] * u2[1] - u1[1] * u2[0]
+        if abs(cross) < 1e-6:  # 相鄰兩邊平行(共線): 用移過去的原頂點
+            out.append(tuple(p2 + u2 * float(np.dot(P[i] - p2, u2))))
+            continue
+        t = ((p2[0] - p1[0]) * u2[1] - (p2[1] - p1[1]) * u2[0]) / cross
+        out.append(tuple(p1 + u1 * t))
+    return out
+
+
+def _space_name(sp):
+    num, long = (sp.Name or "").strip(), (sp.LongName or "").strip()
+    return f"{num} {long}".strip() if long and long != num else (num or long or sp.GlobalId)
+
+
+def read_spaces(f, settings):
+    out = []
+    for sp in f.by_type("IfcSpace"):
+        try:
+            v, tri = _mesh(settings, sp)
+        except Exception as e:  # 沒有幾何的房間
+            out.append({"name": _space_name(sp), "skip": f"讀不到幾何: {e}"})
+            continue
+        fp = _footprint(v, tri)
+        if fp is None or fp.area < MIN_AREA:
+            out.append({"name": _space_name(sp), "skip": "面積太小或沒有底面"})
+            continue
+        z0, z1 = float(v[:, 2].min()), float(v[:, 2].max())
+        vol = _volume(v, tri)
+        # 等體積高度; 幾何沒封閉時體積會算錯(實測有算出 16 m 的走廊), 這時用最高點
+        h = vol / fp.area if vol > 0 else 0
+        if not 0.5 < h <= (z1 - z0) * 1.02:
+            h = z1 - z0
+        out.append({"name": _space_name(sp), "guid": sp.GlobalId, "long_name": (sp.LongName or "").strip(),
+                    "z": z0, "top": z1, "height": h, "max_height": z1 - z0, "area": fp.area, "polygon": fp})
+    return out
+
+
+def read_wall_axes(f):
+    """IfcWall 的中心線(Axis 表示法), 世界座標的 2D 線段 + 牆厚。"""
+    import ifcopenshell.util.placement as place
+    axes = []
+    for w in f.by_type("IfcWall"):
+        rep = next((r for r in (w.Representation.Representations if w.Representation else [])
+                    if r.RepresentationIdentifier == "Axis"), None)
+        if rep is None:
+            continue
+        m = place.get_local_placement(w.ObjectPlacement)
+        for item in rep.Items:
+            pts = []
+            if item.is_a("IfcPolyline"):
+                pts = [p.Coordinates for p in item.Points]
+            elif item.is_a("IfcTrimmedCurve") and item.BasisCurve.is_a("IfcLine"):
+                continue  # 直線的修剪曲線少見, 原型先略過
+            elif item.is_a("IfcIndexedPolyCurve"):
+                pts = list(item.Points.CoordList)
+            if len(pts) < 2:
+                continue
+            world = [(m @ np.array([p[0], p[1], 0.0, 1.0]))[:2] for p in pts]
+            for a, b in zip(world, world[1:]):
+                axes.append({"line": LineString([a, b]), "elev": float(m[2, 3]), "thick": _wall_thickness(w)})
+    return axes
+
+
+def _wall_thickness(w):
+    mat = ifc_element.get_material(w)
+    if mat is not None:
+        layers = getattr(mat, "ForLayerSet", mat)
+        if layers.is_a("IfcMaterialLayerSet"):
+            return float(sum(l.LayerThickness for l in layers.MaterialLayers))
+    return None
+
+
+def read_windows(f, settings):
+    out = []
+    for w in f.by_type("IfcWindow"):
+        try:
+            v, _ = _mesh(settings, w)
+        except Exception:
+            continue
+        out.append({"name": w.Name or w.GlobalId, "verts": v,
+                    "z0": float(v[:, 2].min()), "z1": float(v[:, 2].max())})
+    return out
+
+
+UNCONDITIONED = re.compile(r"(?i)\b(roof|attic|dach|plenum|void|shaft)\b|閣樓|屋頂|管道")
+
+
+def _levels(spaces):
+    """把房間依底面高度分層: → [(樓層底高, [房間])], 由低到高。"""
+    levels = []
+    for sp in sorted(spaces, key=lambda s: s["z"]):
+        if levels and sp["z"] - levels[-1][0] < LEVEL_TOL:
+            levels[-1][1].append(sp)
+        else:
+            levels.append((sp["z"], [sp]))
+    return levels
+
+
+def _ident(name, used):
+    base = re.sub(r"[^A-Za-z0-9_\-]+", "_", name).strip("_") or "Room"
+    ident, i = base, 1
+    while ident in used:
+        i += 1
+        ident = f"{base}_{i}"
+    used.add(ident)
+    return ident
+
+
+def build(ifc_path, name=None):
+    from dragonfly.building import Building
+    from dragonfly.model import Model
+    from dragonfly.room2d import Room2D
+    from dragonfly.story import Story
+    from dragonfly.windowparameter import RectangularWindows
+    from ladybug_geometry.geometry2d import LineSegment2D, Point2D
+    from ladybug_geometry.geometry3d import Face3D, Point3D
+
+    f = ifcopenshell.open(str(ifc_path))
+    settings = _settings()
+    name = name or re.sub(r"[^A-Za-z0-9_\-]+", "_", Path(ifc_path).stem)
+    spaces = read_spaces(f, settings)
+    skipped = [s for s in spaces if "skip" in s]
+    spaces = [s for s in spaces if "skip" not in s]
+    if not spaces:
+        raise ValueError("IFC 裡沒有可用的房間(IfcSpace); 原型目前需要建築師在模型裡放房間")
+    axes = read_wall_axes(f)
+    thick = [a["thick"] for a in axes if a["thick"]]
+    half = (max(thick) / 2) if thick else 0.15
+    notes = []
+    levels = _levels(spaces)
+    used, stories, room_info = set(), [], {}
+    for i, (z, members) in enumerate(levels):
+        ftf = (levels[i + 1][0] - z) if i + 1 < len(levels) else max(s["height"] for s in members)
+        level_axes = [a for a in axes if z - LEVEL_TOL <= a["elev"] < z + ftf - LEVEL_TOL]
+        segs = [LineSegment2D.from_end_points(Point2D(*a["line"].coords[0]), Point2D(*a["line"].coords[1]))
+                for a in level_axes]
+        # 拉的距離 = 這層最厚的牆厚再多一點: 有些軟體(ArchiCAD)的牆中心線其實是參考線, 在牆的一面而不在中間
+        lt = [a["thick"] for a in level_axes if a["thick"]]
+        pull = min((max(lt) if lt else 2 * half) + 0.05, 0.6)
+        rooms = []
+        taken = []  # 已放好的房間; 拉到牆中心線後若和別的房間重疊, 重疊的部分讓給先放的(較大的)房間
+        for sp in sorted(members, key=lambda s: -s["area"]):
+            poly = sp["polygon"]
+            if not segs:  # 沒有牆中心線: 輪廓往外推半個牆厚, 相鄰房間才接得上
+                poly = poly.buffer(half, join_style=2)
+            pts = list(poly.exterior.coords)[:-1]
+            if segs:
+                pts = _snap_edges(pts, [a["line"] for a in level_axes], pull)
+            poly = Polygon(pts)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if taken:
+                poly = poly.difference(unary_union(taken))
+                if poly.geom_type == "MultiPolygon":
+                    poly = max(poly.geoms, key=lambda g: g.area)
+                poly = poly.simplify(0.005)
+            if poly.is_empty or poly.area < MIN_AREA:
+                notes.append(f"{sp['name']} 和別的房間幾乎完全重疊, 略過")
+                continue
+            taken.append(poly)
+            pts = list(poly.exterior.coords)[:-1]
+            face = Face3D([Point3D(x, y, z) for x, y in pts])
+            if face.normal.z < 0:
+                face = face.flip()
+            # 房間一律做到上一層樓板(樓板與吊頂空間算進房間); 最上層照自己的高度
+            h = ftf if i + 1 < len(levels) else sp["height"]
+            if i + 1 < len(levels) and sp["max_height"] > ftf + LEVEL_TOL:
+                notes.append(f"{sp['name']} 跨了 {sp['max_height']:.1f} m 高(超過樓高 {ftf:.1f} m),"
+                             f"原型先只算在 {i + 1} 層")
+            ident = _ident(sp["name"], used)
+            room = Room2D(ident, face, h, tolerance=TOL)
+            # 讓出重疊部分後常留下很短的邊或共線點; 留著的話轉成 honeybee 時會掉面, 房間就不封閉
+            room = room.remove_colinear_vertices(TOL).remove_short_segments(SHORT_EDGE)
+            room.display_name = sp["name"]
+            rooms.append(room)
+            room_info[ident] = {"space": sp, "level": i}
+        story = Story(f"L{i + 1:02d}", rooms, floor_to_floor_height=ftf, floor_height=z)
+        story.display_name = f"L{i + 1:02d}"
+        story.intersect_room_2d_adjacency(TOL)
+        story.solve_room_2d_adjacency(TOL, intersect=False)
+        stories.append(story)
+    stories[0].set_ground_contact(True)
+    for lower, upper in zip(stories, stories[1:]):
+        upper.set_ground_contact(False)
+        lower.set_top_exposed_by_story_above(upper)
+    stories[-1].set_top_exposed(True)
+
+    placed, lost = _place_windows(read_windows(f, settings), stories, RectangularWindows, Point2D)
+    if lost:
+        notes.append(f"{len(lost)} 扇窗找不到所在的外牆, 沒放進模型: {', '.join(lost[:8])}"
+                     + (" ..." if len(lost) > 8 else ""))
+
+    bldg = Building(name, stories)
+    hb = Model(name, [bldg], units="Meters", tolerance=TOL, angle_tolerance=1.0).to_honeybee(
+        "Building", use_multiplier=False, solve_ceiling_adjacencies=True, tolerance=TOL)[0]
+    report = hb.check_all(raise_exception=False, detailed=False)
+    if report:
+        notes.append("模型檢查有問題(模擬可能失敗): " + " / ".join(l for l in report.splitlines() if l.strip())[:600])
+    zones = []
+    for room in hb.rooms:
+        info = room_info.get(room.identifier)
+        if info is None:
+            continue
+        sp = info["space"]
+        conditioned = not UNCONDITIONED.search(sp["name"])
+        room.story = f"L{info['level'] + 1:02d}"
+        if conditioned:
+            room.properties.energy.add_default_ideal_air()
+        zones.append({"name": sp["name"], "identifier": room.identifier, "level": info["level"] + 1,
+                      "conditioned": conditioned, "ifc_area_m2": round(sp["area"], 2),
+                      "model_area_m2": round(room.floor_area, 2), "volume_m3": round(room.volume, 1),
+                      "windows": len(room.apertures),
+                      "window_m2": round(sum(a.area for a in room.apertures), 2)})
+    info = {"name": name, "ifc": str(ifc_path), "schema": f.schema, "levels": len(stories),
+            "zones": zones, "windows_in_ifc": len(f.by_type("IfcWindow")), "windows_placed": placed,
+            "skipped_spaces": [{"name": s["name"], "why": s["skip"]} for s in skipped],
+            "wall_axes": len(axes), "notes": notes}
+    return hb, stories, info
+
+
+def _place_windows(windows, stories, RectangularWindows, Point2D):
+    """每扇窗找最近的外牆(在同一層), 依幾何算出沿牆的起點、寬、窗台高、高。"""
+    from honeybee.boundarycondition import Outdoors
+    per_seg = defaultdict(list)
+    lost = []
+    for w in windows:
+        story = next((s for s in reversed(stories) if w["z0"] >= s.floor_height - LEVEL_TOL), None)
+        if story is None:
+            lost.append(w["name"])
+            continue
+        c = Point(w["verts"][:, 0].mean(), w["verts"][:, 1].mean())
+        best = None
+        for room in story.room_2ds:
+            for k, (seg, bc) in enumerate(zip(room.floor_segments_2d, room.boundary_conditions)):
+                if not isinstance(bc, Outdoors):
+                    continue
+                d = LineString([(seg.p1.x, seg.p1.y), (seg.p2.x, seg.p2.y)]).distance(c)
+                if d < PULL_DIST and (best is None or d < best[0]):
+                    best = (d, room, k, seg)
+        if best is None:
+            lost.append(w["name"])
+            continue
+        _, room, k, seg = best
+        u = np.array([seg.v.x, seg.v.y]) / seg.length
+        t = (w["verts"][:, :2] - np.array([seg.p1.x, seg.p1.y])) @ u
+        t0, t1 = max(float(t.min()), 0.05), min(float(t.max()), seg.length - 0.05)
+        sill = max(w["z0"] - room.floor_height, 0.05)
+        head = min(w["z1"] - room.floor_height, room.floor_to_ceiling_height - 0.05)
+        if t1 - t0 < 0.1 or head - sill < 0.1:
+            lost.append(w["name"])
+            continue
+        per_seg[(room.identifier, k)].append((Point2D(t0, sill), t1 - t0, head - sill))
+    placed = 0
+    for story in stories:
+        for room in story.room_2ds:
+            wps = list(room.window_parameters)
+            for k in range(len(wps)):
+                ws = per_seg.get((room.identifier, k))
+                if ws:
+                    wps[k] = RectangularWindows([o for o, _, _ in ws], [w for _, w, _ in ws], [h for _, _, h in ws])
+                    placed += len(ws)
+            room.window_parameters = wps
+    return placed, lost
+
+
+def plan_html(info, stories):
+    """各層平面圖(SVG): 熱區輪廓、名稱、面積, 窗畫成藍色粗線; 讓人先看過再模擬。"""
+    pts = [(p.x, p.y) for s in stories for r in s.room_2ds for p in r.floor_geometry.boundary]
+    minx, miny = min(x for x, _ in pts), min(y for _, y in pts)
+    maxx, maxy = max(x for x, _ in pts), max(y for _, y in pts)
+    scale = min(560 / max(maxx - minx, 1), 420 / max(maxy - miny, 1))
+    w, h = (maxx - minx) * scale + 40, (maxy - miny) * scale + 40
+
+    def xy(x, y):
+        return f"{(x - minx) * scale + 20:.1f},{(maxy - y) * scale + 20:.1f}"
+
+    by_id = {z["identifier"]: z for z in info["zones"]}
+    parts = []
+    for s in stories:
+        svg = [f'<svg viewBox="0 0 {w:.0f} {h:.0f}" width="{w:.0f}" height="{h:.0f}">']
+        for r in s.room_2ds:
+            z = by_id.get(r.identifier, {})
+            fill = "#4e79a7" if z.get("conditioned", True) else "#bbbbbb"
+            d = "M " + " L ".join(xy(p.x, p.y) for p in r.floor_geometry.boundary) + " Z"
+            svg.append(f'<path d="{d}" fill="{fill}" fill-opacity="0.3" stroke="#333" stroke-width="1"/>')
+            for seg, wp in zip(r.floor_segments_2d, r.window_parameters):
+                if wp is None:
+                    continue
+                u = (seg.v.x / seg.length, seg.v.y / seg.length)
+                for o, ww in zip(wp.origins, wp.widths):
+                    a = (seg.p1.x + u[0] * o.x, seg.p1.y + u[1] * o.x)
+                    b = (a[0] + u[0] * ww, a[1] + u[1] * ww)
+                    svg.append(f'<path d="M {xy(*a)} L {xy(*b)}" stroke="#1f77ff" stroke-width="4"/>')
+            c = r.floor_geometry.pole_of_inaccessibility(0.05)
+            cx, cy = xy(c.x, c.y).split(",")
+            svg.append(f'<text x="{cx}" y="{cy}" text-anchor="middle" font-size="10">'
+                       f'{html.escape(r.display_name)}</text>')
+            svg.append(f'<text x="{cx}" y="{float(cy) + 12:.1f}" text-anchor="middle" font-size="9" fill="#555">'
+                       f'{r.floor_area:.1f} m²</text>')
+        svg.append(f'<text x="{w - 30:.0f}" y="18" font-size="12">N ↑</text></svg>')
+        parts.append(f"<h2>{s.display_name}(樓板高 {s.floor_height:.2f} m,樓高 {s.floor_to_floor_height:.2f} m)</h2>"
+                     + "".join(svg))
+    rows = "".join(
+        f"<tr><td>{html.escape(z['name'])}</td><td>L{z['level']:02d}</td><td>{'是' if z['conditioned'] else '否'}</td>"
+        f"<td style='text-align:right'>{z['ifc_area_m2']:.1f}</td><td style='text-align:right'>{z['model_area_m2']:.1f}</td>"
+        f"<td style='text-align:right'>{z['volume_m3']:.0f}</td><td style='text-align:right'>{z['windows']}</td>"
+        f"<td style='text-align:right'>{z['window_m2']:.1f}</td></tr>" for z in info["zones"])
+    notes = "".join(f"<li>{html.escape(n)}</li>" for n in info["notes"] +
+                    [f"略過房間 {s['name']}:{s['why']}" for s in info["skipped_spaces"]])
+    return f"""<!doctype html><meta charset="utf-8"><title>{html.escape(info['name'])} IFC 匯入</title>
+<style>body{{font-family:system-ui,sans-serif;margin:16px;color:#222}}table{{border-collapse:collapse}}
+td,th{{border:1px solid #ccc;padding:3px 8px}}h2{{font-size:15px;margin:18px 0 4px}}</style>
+<h1 style="font-size:18px">{html.escape(info['name'])}:{info['levels']} 層,{len(info['zones'])} 個熱區,
+窗 {info['windows_placed']}/{info['windows_in_ifc']} 扇</h1>
+<p>藍色 = 有空調的熱區,灰色 = 不開空調(閣樓等);藍色粗線 = 窗。房間邊界已拉到牆中心線,所以模型面積比 IFC 的淨面積大。圖的上方是北。</p>
+{'<h2>要注意</h2><ul>' + notes + '</ul>' if notes else ''}{''.join(parts)}
+<h2>熱區表</h2><table><tr><th>熱區</th><th>樓層</th><th>空調</th><th>IFC 淨面積</th><th>模型面積</th>
+<th>體積 m³</th><th>窗數</th><th>窗面積 m²</th></tr>{rows}</table>"""
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="IFC → honeybee 能耗模型")
+    ap.add_argument("ifc")
+    ap.add_argument("out_dir")
+    ap.add_argument("--name")
+    ap.add_argument("--dsbxml", action="store_true", help="另寫一份 DesignBuilder 可匯入的 dsbXML")
+    a = ap.parse_args()
+    out = Path(a.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    hb, stories, info = build(a.ifc, a.name)
+    hbjson = out / f"{info['name']}.hbjson"
+    hbjson.write_text(json.dumps(hb.to_dict()), encoding="utf-8")
+    plans = out / f"{info['name']}_分區圖.html"
+    plans.write_text(plan_html(info, stories), encoding="utf-8")
+    info["hbjson"], info["plans"] = str(hbjson), str(plans)
+    if a.dsbxml:
+        from honeybee_designbuilder.writer import model_to_dsbxml_file
+        xml = out / f"{info['name']}.xml"
+        model_to_dsbxml_file(hb, str(xml))
+        info["dsbxml"] = str(xml)
+    (out / f"{info['name']}_zones.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps({k: v for k, v in info.items() if k != "zones"} | {"zone_count": len(info["zones"])},
+                     ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()

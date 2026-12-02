@@ -1,0 +1,94 @@
+"""honeybee 模型(HBJSON)→ EnergyPlus 直接模擬, 不需要 DesignBuilder。用 tools/modeler 的 venv 執行:
+
+    tools/modeler/.venv/Scripts/python.exe tools/designbuilder_mcp/hb_simulate.py 模型.hbjson 氣象.epw 輸出資料夾 \
+        [--program 2019::MidriseApartment::Apartment] [--energyplus energyplus.exe 的路徑]
+
+有空調的熱區(ifc_import 會給理想空調)套同一個 honeybee 用途範本(人員、照明、設備、作息), 其餘用 honeybee 預設構造;
+設計日取氣象檔旁的 .ddy。結果用 eplus_summary 整理成摘要(summary.md)。
+EnergyPlus 路徑沒給時找環境變數 ENERGYPLUS_EXE, 再找 %LOCALAPPDATA%/Programs 底下的 EnergyPlus。
+原型限制: 構造、空調都是預設值(理想空調 = 只算冷熱需求), 數字用來比較方案, 不是最終設計值。
+"""
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_home = os.environ.get("DBMCP_MODELER_HOME") or (
+    HERE.parent / "modeler" / "home" if (HERE.parent / "modeler").exists() else HERE / ".modeler_home")
+os.environ["HOME"] = os.environ["APPDATA"] = str(_home)
+
+from honeybee.model import Model  # noqa: E402
+from honeybee_energy.lib.programtypes import program_type_by_identifier  # noqa: E402
+from honeybee_energy.simulation.parameter import SimulationParameter  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+from eplus_summary import summarize, to_markdown  # noqa: E402
+
+
+def find_energyplus(given=None):
+    cands = [given, os.environ.get("ENERGYPLUS_EXE")]
+    local = os.path.expandvars(r"%LOCALAPPDATA%\Programs")
+    cands += sorted(glob.glob(os.path.join(local, "EnergyPlus*", "**", "energyplus.exe"), recursive=True), reverse=True)
+    cands += sorted(glob.glob(r"C:\EnergyPlusV*\energyplus.exe"), reverse=True)
+    for c in cands:
+        if c and Path(c).is_file():
+            return Path(c)
+    raise SystemExit("找不到 energyplus.exe; 用 --energyplus 指定路徑")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("hbjson")
+    ap.add_argument("epw")
+    ap.add_argument("out_dir")
+    ap.add_argument("--program", default="2019::MidriseApartment::Apartment")
+    ap.add_argument("--energyplus")
+    a = ap.parse_args()
+    out = Path(a.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    model = Model.from_dict(json.loads(Path(a.hbjson).read_text(encoding="utf-8")))
+    program = program_type_by_identifier(a.program)
+    # 有空調 = ifc_import 給了理想空調的熱區(is_conditioned 要有用途範本的設定溫度才會是 True, 這時還沒套)
+    conditioned = [r for r in model.rooms if r.properties.energy.hvac is not None]
+    for r in conditioned:
+        r.properties.energy.program_type = program
+
+    sp = SimulationParameter()
+    sp.output.add_zone_energy_use()
+    sp.output.add_summary_report("AllSummary")
+    ddy = Path(a.epw).with_suffix(".ddy")
+    if ddy.is_file():
+        sp.sizing_parameter.add_from_ddy_996_004(str(ddy))
+    idf = sp.to_idf() + "\n\n" + model.to.idf(model)
+    # ExpandObjects(展開理想空調範本)讀不了非 ASCII 字元(實測德文 Küche 就失敗); 名稱只出現在註解與顯示名稱,
+    # 轉成最接近的 ASCII(ü → u), 其他字(中文等)換成 ?
+    idf = "".join(c if c.isascii() else
+                  (unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode("ascii") or "?") for c in idf)
+    (out / "in.idf").write_text(idf, encoding="ascii")
+
+    ep = find_energyplus(a.energyplus)
+    for old in ("eplustbl.htm", "eplusout.err"):  # 失敗時不要讀到上一次的結果
+        (out / old).unlink(missing_ok=True)
+    # -x: 先展開 honeybee 理想空調寫成的 HVACTemplate 物件
+    r = subprocess.run([str(ep), "-x", "-w", str(Path(a.epw).resolve()), "-d", str(out.resolve()), str((out / "in.idf").resolve())],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    err = out / "eplusout.err"
+    severe = [l.strip() for l in err.read_text(errors="replace").splitlines() if "** Severe" in l or "**  Fatal" in l] \
+        if err.is_file() else []
+    if r.returncode != 0 or not (out / "eplustbl.htm").is_file():
+        raise SystemExit(f"EnergyPlus 失敗(代碼 {r.returncode}):\n" + "\n".join(severe[:10] or r.stdout.splitlines()[-10:]))
+    s = summarize(out / "eplustbl.htm")
+    (out / "summary.md").write_text(to_markdown(s, f"{model.display_name} 模擬結果摘要"), encoding="utf-8")
+    print(json.dumps({"energyplus": str(ep), "conditioned_rooms": len(conditioned), "rooms": len(model.rooms),
+                      "program": a.program, "severe_errors": len(severe), "summary": str(out / "summary.md")},
+                     ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()
