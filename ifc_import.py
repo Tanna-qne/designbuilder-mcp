@@ -3,7 +3,9 @@
     tools/modeler/.venv/Scripts/python.exe tools/designbuilder_mcp/ifc_import.py 模型.ifc 輸出資料夾 [--dsbxml]
 
 做法(原型):
-1. 每個 IfcSpace 一個熱區: 取房間幾何的底面當平面輪廓, 高度 = 體積 / 面積(斜屋頂的閣樓也能保住體積)。
+1. 每個 IfcSpace 一個熱區: 取房間幾何的底面當平面輪廓, 高度 = 體積 / 面積。
+   斜屋頂(傾斜 5 度以上)下的房間照 IFC 屋頂底面切出斜的頂; 跨兩層以上的空間(樓梯間、挑空)
+   在每層各一段, 上下段之間是空氣邊界, 算同一個熱區。
 2. 房間輪廓是牆的內側, 相鄰房間之間隔著牆厚; 把輪廓拉到牆的中心線(IfcWall 的 Axis), 相鄰房間才接得起來,
    外牆也算到中心線(能耗模型的一般做法)。沒有牆中心線時改成往外推半個牆厚。
 3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何); 放不上牆的當天窗放到正下方房間的屋頂。
@@ -12,7 +14,7 @@
    或加 --dsbxml 另寫一份給 DesignBuilder 匯入。
 5. 構造從 IFC 的 U 值或材料層來(ifc_constructions.py), 外牆逐面對應到所在的 IfcWall; 沒資料的用 honeybee 預設。
 
-限制: 牆一律垂直、屋頂一律平頂(用等體積高度); 曲面牆會被折線近似。
+限制: 牆一律垂直; 平屋頂與沒有屋頂幾何的房間用等體積高度; 曲面牆會被折線近似。
 """
 import html
 import json
@@ -224,6 +226,44 @@ def _wall_of_face(face, axes):
     return best
 
 
+ROOF_TILT = 5  # 比這平的屋頂當平屋頂, 照原本的做法(房間高度)
+
+
+def read_sloped_roofs(f, settings):
+    """斜屋頂的底面(室內看到的那面) → [Face3D], 給 dragonfly 的 RoofSpecification 切房間的頂。"""
+    from ladybug_geometry.geometry3d import Face3D, Point3D
+    els = [s for s in f.by_type("IfcSlab") if str(s.PredefinedType) == "ROOF"]
+    for r in f.by_type("IfcRoof"):  # 屋頂本身有幾何、又沒有拆成樓板的才用它
+        if not any(x.is_a("IfcSlab") for x in ifc_element.get_decomposition(r)):
+            els.append(r)
+    faces = []
+    for el in els:
+        try:
+            v, tri = _mesh(settings, el)
+        except Exception:
+            continue
+        a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
+        n = np.cross(b - a, c - a)
+        area = np.linalg.norm(n, axis=1)
+        ok = area > 1e-9
+        n[ok] = n[ok] / area[ok, None]
+        down = ok & (n[:, 2] < -math.cos(math.radians(85)))  # 朝下的面 = 屋頂底面(不含側邊)
+        tilt = np.degrees(np.arccos(np.clip(-n[:, 2], -1, 1)))
+        groups = defaultdict(list)
+        for k in np.where(down & (tilt >= ROOF_TILT))[0]:
+            d = float(n[k] @ a[k])
+            groups[(round(n[k, 0], 2), round(n[k, 1], 2), round(n[k, 2], 2), round(d, 2))].append(k)
+        for (nx, ny, nz, d), ks in groups.items():
+            shape = unary_union([Polygon(np.vstack([a[k], b[k], c[k]])[:, :2]) for k in ks]).simplify(0.01)
+            for poly in getattr(shape, "geoms", [shape]):
+                if poly.geom_type != "Polygon" or poly.area < 0.5:
+                    continue
+                pts = [Point3D(x, y, (d - nx * x - ny * y) / nz) for x, y in list(poly.exterior.coords)[:-1]]
+                face = Face3D(pts)
+                faces.append(face.flip() if face.normal.z < 0 else face)
+    return faces
+
+
 GLASS_DOOR = re.compile(r"(?i)glass|glas|glazed|verglast|sliding|schiebe|terrass|patio|french|玻璃|落地")
 
 
@@ -294,9 +334,23 @@ def build(ifc_path, name=None):
     half = (max(thick) / 2) if thick else 0.15
     notes = []
     levels = _levels(spaces)
+    ftfs = [(levels[i + 1][0] - z) if i + 1 < len(levels) else max(s["height"] for s in members)
+            for i, (z, members) in enumerate(levels)]
+    # 跨層空間(樓梯間、挑空): 在它伸到的每一層加一段同名的上段; 上下段之間是空氣邊界, 算同一個熱區
+    for i, (z, members) in enumerate(levels):
+        for sp in list(members):
+            top = sp["z"] + sp["max_height"]
+            parts = [j for j in range(i + 1, len(levels)) if levels[j][0] < top - 0.5]
+            if sp["max_height"] <= ftfs[i] + LEVEL_TOL or not parts:
+                continue
+            sp["spans_to"] = parts[-1]
+            for j in parts:
+                levels[j][1].append(dict(sp, part_of=sp, top=top))
+            notes.append(f"{sp['name']} 跨了 {len(parts) + 1} 層({sp['max_height']:.1f} m 高), "
+                         f"每層一段, 中間用空氣邊界接起來, 算同一個熱區")
     used, stories, room_info = set(), [], {}
     for i, (z, members) in enumerate(levels):
-        ftf = (levels[i + 1][0] - z) if i + 1 < len(levels) else max(s["height"] for s in members)
+        ftf = ftfs[i]
         level_axes = [a for a in axes if z - LEVEL_TOL <= a["elev"] < z + ftf - LEVEL_TOL]
         segs = [LineSegment2D.from_end_points(Point2D(*a["line"].coords[0]), Point2D(*a["line"].coords[1]))
                 for a in level_axes]
@@ -305,7 +359,33 @@ def build(ifc_path, name=None):
         pull = min((max(lt) if lt else 2 * half) + 0.05, 0.6)
         rooms = []
         taken = []  # 已放好的房間; 拉到牆中心線後若和別的房間重疊, 重疊的部分讓給先放的(較大的)房間
-        for sp in sorted(members, key=lambda s: -s["area"]):
+        # 跨層空間的上段先放, 輪廓和下段完全一樣(上下才接得起來), 這層別的房間讓它
+        for sp in sorted(members, key=lambda s: ("part_of" not in s, -s["area"])):
+            base = sp.get("part_of", sp)
+            if "part_of" in sp:
+                if "final_poly" not in base:
+                    continue  # 下段沒放成
+                poly = base["final_poly"]
+                if taken:
+                    poly = poly.difference(unary_union(taken))
+                    if poly.geom_type == "MultiPolygon":
+                        poly = max(poly.geoms, key=lambda g: g.area)
+                taken.append(poly)
+                pts = list(poly.exterior.coords)[:-1]
+                face = Face3D([Point3D(x, y, z) for x, y in pts])
+                if face.normal.z < 0:
+                    face = face.flip()
+                continues = base["spans_to"] > i
+                h = ftf if continues else max(sp["top"] - z, 0.5)
+                ident = _ident(f"{sp['name']} L{i + 1}", used)
+                room = Room2D(ident, face, h, tolerance=TOL)
+                room = room.remove_colinear_vertices(TOL)
+                room.display_name = sp["name"]
+                room.has_floor = False
+                room.has_ceiling = not continues
+                rooms.append(room)
+                room_info[ident] = {"space": base, "level": i, "part_of": base["ident"]}
+                continue
             poly = sp["polygon"]
             if not segs:  # 沒有牆中心線: 輪廓往外推半個牆厚, 相鄰房間才接得上
                 poly = poly.buffer(half, join_style=2)
@@ -330,14 +410,15 @@ def build(ifc_path, name=None):
                 face = face.flip()
             # 房間一律做到上一層樓板(樓板與吊頂空間算進房間); 最上層照自己的高度
             h = ftf if i + 1 < len(levels) else sp["height"]
-            if i + 1 < len(levels) and sp["max_height"] > ftf + LEVEL_TOL:
-                notes.append(f"{sp['name']} 跨了 {sp['max_height']:.1f} m 高(超過樓高 {ftf:.1f} m),"
-                             f"原型先只算在 {i + 1} 層")
             ident = _ident(sp["name"], used)
             room = Room2D(ident, face, h, tolerance=TOL)
             # 讓出重疊部分後常留下很短的邊或共線點; 留著的話轉成 honeybee 時會掉面, 房間就不封閉
             room = room.remove_colinear_vertices(TOL).remove_short_segments(SHORT_EDGE)
             room.display_name = sp["name"]
+            if "spans_to" in sp:
+                room.has_ceiling = False
+                sp["final_poly"] = Polygon([(p.x, p.y) for p in room.floor_geometry.boundary])
+                sp["ident"] = ident
             rooms.append(room)
             room_info[ident] = {"space": sp, "level": i}
         story = Story(f"L{i + 1:02d}", rooms, floor_to_floor_height=ftf, floor_height=z)
@@ -350,6 +431,21 @@ def build(ifc_path, name=None):
         upper.set_ground_contact(False)
         lower.set_top_exposed_by_story_above(upper)
     stories[-1].set_top_exposed(True)
+
+    # 斜屋頂: 每片屋頂底面給它下面最高的那層; 被屋頂蓋到的房間做到屋頂(不再用等體積的平頂)
+    from dragonfly.roof import RoofSpecification
+    roofs = read_sloped_roofs(f, settings)
+    for k, story in enumerate(stories):
+        upper = stories[k + 1].floor_height if k + 1 < len(stories) else float("inf")
+        mine = [r for r in roofs if story.floor_height < r.min.z < upper]
+        if not mine or not any(r.is_top_exposed for r in story.room_2ds):
+            continue
+        story.roof = RoofSpecification(mine)
+        for room in story.room_2ds:
+            if room.is_top_exposed and room.relevant_roof_geometry(TOL):
+                sp = room_info[room.identifier]["space"]
+                room.floor_to_ceiling_height = max(room.floor_to_ceiling_height, sp["max_height"])
+        notes.append(f"L{k + 1:02d} 用了 {len(mine)} 片斜屋頂, 房間的頂照屋頂的斜面")
 
     openings = _place_windows(read_openings(f, settings), stories, RectangularWindows, Point2D)
     lost = openings["lost"]
@@ -373,6 +469,8 @@ def build(ifc_path, name=None):
         if info is None:
             continue
         sp = info["space"]
+        if "spans_to" in sp:  # 跨層空間的每一段算同一個熱區
+            room.zone = info.get("part_of", room.identifier)
         conditioned = not UNCONDITIONED.search(sp["name"])
         room.story = f"L{info['level'] + 1:02d}"
         if conditioned:
@@ -381,7 +479,8 @@ def build(ifc_path, name=None):
                       "conditioned": conditioned, "ifc_area_m2": round(sp["area"], 2),
                       "model_area_m2": round(room.floor_area, 2), "volume_m3": round(room.volume, 1),
                       "windows": len(room.apertures), "doors": len(room.doors),
-                      "window_m2": round(sum(a.area for a in room.apertures), 2)})
+                      "window_m2": round(sum(a.area for a in room.apertures), 2)}
+                     | ({"part_of": info["part_of"]} if "part_of" in info else {}))
     info = {"name": name, "ifc": str(ifc_path), "schema": f.schema, "levels": len(stories),
             "zones": zones, "windows_in_ifc": len(f.by_type("IfcWindow")),
             "windows_placed": openings["windows"] + openings["skylights"], "skylights_placed": openings["skylights"],
