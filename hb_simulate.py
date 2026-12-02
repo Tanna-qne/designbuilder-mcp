@@ -14,7 +14,6 @@ import json
 import os
 import subprocess
 import sys
-import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -84,18 +83,21 @@ def main():
     if ddy.is_file():
         sp.sizing_parameter.add_from_ddy_996_004(str(ddy))
     idf = sp.to_idf() + "\n\n" + model.to.idf(model)
-    # ExpandObjects(展開理想空調範本)讀不了非 ASCII 字元(實測德文 Küche 就失敗); 名稱只出現在註解與顯示名稱,
-    # 轉成最接近的 ASCII(ü → u), 其他字(中文等)換成 ?
-    idf = "".join(c if c.isascii() else
-                  (unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode("ascii") or "?") for c in idf)
-    (out / "in.idf").write_text(idf, encoding="ascii")
+    # ExpandObjects(展開理想空調範本, 26.2 實測)會隨機崩潰(0xC0000409), 觸發點是 "!-" 欄位註解, 跟非 ASCII 無關;
+    # 註解拿掉後實測 30/30 成功。註解只給人看, 拿掉不影響模擬。保險起見失敗時再重跑最多兩次。
+    idf = "\n".join(line.split("!", 1)[0].rstrip() for line in idf.splitlines())
+    (out / "in.idf").write_text(idf + "\n", encoding="utf-8")
 
     ep = find_energyplus(a.energyplus)
-    for old in ("eplustbl.htm", "eplusout.err"):  # 失敗時不要讀到上一次的結果
-        (out / old).unlink(missing_ok=True)
-    # -x: 先展開 honeybee 理想空調寫成的 HVACTemplate 物件
-    r = subprocess.run([str(ep), "-x", "-w", str(Path(a.epw).resolve()), "-d", str(out.resolve()), str((out / "in.idf").resolve())],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    for attempt in range(3):
+        for old in ("eplustbl.htm", "eplusout.err"):  # 失敗時不要讀到上一次的結果
+            (out / old).unlink(missing_ok=True)
+        # -x: 先展開 honeybee 理想空調寫成的 HVACTemplate 物件
+        r = subprocess.run([str(ep), "-x", "-w", str(Path(a.epw).resolve()), "-d", str(out.resolve()),
+                            str((out / "in.idf").resolve())],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if "ExpandObjects failed" not in r.stdout + r.stderr:
+            break
     err = out / "eplusout.err"
     severe = [l.strip() for l in err.read_text(errors="replace").splitlines() if "** Severe" in l or "**  Fatal" in l] \
         if err.is_file() else []
