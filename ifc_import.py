@@ -9,6 +9,7 @@
 3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何)。
 4. 用 dragonfly 算相鄰面、地面與屋頂, 轉成 honeybee 模型; 之後可直接用 EnergyPlus / OpenStudio 模擬,
    或加 --dsbxml 另寫一份給 DesignBuilder 匯入。
+5. 構造從 IFC 的 U 值或材料層來(ifc_constructions.py), 外牆逐面對應到所在的 IfcWall; 沒資料的用 honeybee 預設。
 
 限制: 牆一律垂直、屋頂一律平頂(用等體積高度); 曲面牆會被折線近似; 門不處理(對全年能耗影響小)。
 """
@@ -26,12 +27,15 @@ _home = os.environ.get("DBMCP_MODELER_HOME") or (
     HERE.parent / "modeler" / "home" if (HERE.parent / "modeler").exists() else HERE / ".modeler_home")
 os.environ["HOME"] = os.environ["APPDATA"] = str(_home)
 
+sys.path.insert(0, str(HERE))
 import ifcopenshell  # noqa: E402
 import ifcopenshell.geom  # noqa: E402
 import ifcopenshell.util.element as ifc_element  # noqa: E402
 import numpy as np  # noqa: E402
 from shapely.geometry import LineString, Point, Polygon  # noqa: E402
 from shapely.ops import unary_union  # noqa: E402
+
+from ifc_constructions import _is_external  # noqa: E402
 
 TOL = 0.01          # 模型容差 m
 LEVEL_TOL = 0.3     # 底面高差在這之內的房間算同一層
@@ -175,7 +179,8 @@ def read_wall_axes(f):
                 continue
             world = [(m @ np.array([p[0], p[1], 0.0, 1.0]))[:2] for p in pts]
             for a, b in zip(world, world[1:]):
-                axes.append({"line": LineString([a, b]), "elev": float(m[2, 3]), "thick": _wall_thickness(w)})
+                axes.append({"line": LineString([a, b]), "elev": float(m[2, 3]), "thick": _wall_thickness(w),
+                             "guid": w.GlobalId, "external": _is_external(w)})
     return axes
 
 
@@ -186,6 +191,36 @@ def _wall_thickness(w):
         if layers.is_a("IfcMaterialLayerSet"):
             return float(sum(l.LayerThickness for l in layers.MaterialLayers))
     return None
+
+
+def _wall_of_face(face, axes):
+    """外牆面 → 它所在那道 IfcWall 的 GlobalId: 面的底邊和哪條牆中心線平行又最近(在牆厚之內)。"""
+    verts = face.geometry.vertices
+    zmin = min(v.z for v in verts)
+    base = [v for v in verts if v.z - zmin < 0.05]
+    if len(base) < 2:
+        return None
+    a, b = max(((p, q) for p in base for q in base), key=lambda pq: pq[0].distance_to_point(pq[1]))
+    length = math.hypot(b.x - a.x, b.y - a.y)
+    if length < 0.05:
+        return None
+    mid = Point((a.x + b.x) / 2, (a.y + b.y) / 2)
+    best, best_score = None, None
+    for ax in axes:
+        (x0, y0), (x1, y1) = ax["line"].coords[0], ax["line"].coords[-1]
+        ax_len = math.hypot(x1 - x0, y1 - y0)
+        if ax_len < 0.05 or ax["elev"] > zmin + LEVEL_TOL or ax["external"] is False:
+            continue  # 標明是內牆的(例如 Revit 另外畫在外牆內側的內襯牆)不算
+        cross = abs((b.x - a.x) * (y1 - y0) - (b.y - a.y) * (x1 - x0)) / (length * ax_len)
+        if cross > math.sin(math.radians(10)):
+            continue
+        dist = ax["line"].distance(mid)
+        if dist > (ax["thick"] or 0.3) + 0.15:
+            continue
+        score = dist + 0.1 * abs(zmin - ax["elev"])  # 同樣近的話選同一層的牆
+        if best_score is None or score < best_score:
+            best, best_score = ax["guid"], score
+    return best
 
 
 def read_windows(f, settings):
@@ -311,6 +346,9 @@ def build(ifc_path, name=None):
     bldg = Building(name, stories)
     hb = Model(name, [bldg], units="Meters", tolerance=TOL, angle_tolerance=1.0).to_honeybee(
         "Building", use_multiplier=False, solve_ceiling_adjacencies=True, tolerance=TOL)[0]
+    # 構造: IFC 的 U 值 / 材料層 → 構造集, 外牆逐面對應到所在的 IfcWall
+    from ifc_constructions import apply as apply_constructions, read_elements
+    constructions = apply_constructions(hb, read_elements(f), lambda face: _wall_of_face(face, axes))
     report = hb.check_all(raise_exception=False, detailed=False)
     if report:
         notes.append("模型檢查有問題(模擬可能失敗): " + " / ".join(l for l in report.splitlines() if l.strip())[:600])
@@ -332,7 +370,7 @@ def build(ifc_path, name=None):
     info = {"name": name, "ifc": str(ifc_path), "schema": f.schema, "levels": len(stories),
             "zones": zones, "windows_in_ifc": len(f.by_type("IfcWindow")), "windows_placed": placed,
             "skipped_spaces": [{"name": s["name"], "why": s["skip"]} for s in skipped],
-            "wall_axes": len(axes), "notes": notes}
+            "wall_axes": len(axes), "constructions": constructions, "notes": notes}
     return hb, stories, info
 
 

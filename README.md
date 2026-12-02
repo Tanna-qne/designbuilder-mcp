@@ -15,7 +15,7 @@ An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the backgr
 - Runs the annual EnergyPlus simulation, converts ideal loads to electricity and gas with the HVAC template's seasonal efficiencies, and exports hourly results per zone to CSV.
 - Reads every value it writes back from the model and flags mismatches. All numbers come from DesignBuilder's library or the simulation.
 - With [building-energy-toolchain](https://github.com/Tanna-qne/building-energy-toolchain): eight retrofit measures with savings and simple payback.
-- Prototype, no DesignBuilder needed: `ifc_import.py` turns an IFC (BIM) model into a honeybee energy model (one zone per IfcSpace, boundaries moved to wall centrelines, windows placed from the IFC), `room_uses.py` assigns a use to each zone (by the AI client itself, an LLM API, or keyword rules, with manual overrides), and `hb_simulate.py` runs it directly in EnergyPlus.
+- Prototype, no DesignBuilder needed: `ifc_import.py` turns an IFC (BIM) model into a honeybee energy model (one zone per IfcSpace, boundaries moved to wall centrelines, windows placed from the IFC, constructions from the IFC U-values or material layers), `room_uses.py` assigns a use to each zone (by the AI client itself, an LLM API, or keyword rules, with manual overrides), and `hb_simulate.py` runs it directly in EnergyPlus.
 
 **Quick start**
 1. `uv venv .venv --python 3.12` and `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
@@ -67,15 +67,16 @@ python room_uses.py 輸出資料夾/模型_zones.json [--prompt | --uses-file us
 tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾 --zones 輸出資料夾/模型_zones.json
 ```
 
-- `ifc_import.py`：每個房間（IfcSpace）一個熱區；房間邊界整條平移到牆中心線（只平移不轉動，牆不會歪），重疊的部分讓給大房間；窗照 IFC 的位置與尺寸放到外牆上；名稱像屋頂、閣樓的空間不開空調。輸出 honeybee 模型（HBJSON）、各層平面圖網頁、熱區表；加 `--dsbxml` 另寫一份給 DB 匯入。
+- `ifc_import.py`：每個房間（IfcSpace）一個熱區；房間邊界整條平移到牆中心線（只平移不轉動，牆不會歪），重疊的部分讓給大房間；窗照 IFC 的位置與尺寸放到外牆上；名稱像屋頂、閣樓的空間不開空調；構造從 IFC 讀（見下）。輸出 honeybee 模型（HBJSON）、各層平面圖網頁、熱區表；加 `--dsbxml` 另寫一份給 DB 匯入。
+- `ifc_constructions.py`：牆、屋頂、地面樓板、樓層間樓板、窗的構造從 IFC 來。每個構件依序取：IFC 直接給的 U 值（`Pset_*Common.ThermalTransmittance`）→ 材料層（`IfcMaterialLayerSet`；材料沒有熱性質時照名稱查典型值，例如磚、混凝土、保溫、石膏板、空氣層）→ honeybee 預設。有 U 值就把熱阻最大那層調到這個 U 值，厚度與蓄熱不變。外牆逐面對應到所在的那道 IfcWall（同一棟可以有好幾種外牆），其他用面積最大的那種；比 5 cm 薄的樓板當地坪面材不採用。熱區表的 `constructions` 寫出每一類用了什麼、資料從哪來、U 值多少。
 - `room_uses.py`：判斷每個熱區的用途（與 DB 流程同一份 25 種用途，另加「無空調」）。房間名稱可以是任何語言或縮寫；先看全部名稱推斷建築類型，再逐間歸類（例如住宅裡的廚房、浴室算住宅，不是營業廚房、公廁）。判斷來源依序：
   - **人工指定** `--set "3 Bad=廁所"`：一直保留，重新判斷也不會洗掉。
   - **正在對話的 AI**（不需要 API 金鑰）：`--prompt` 印出提示詞，AI 依提示詞寫出回答存成 JSON，再用 `--uses-file` 套用。
   - **大模型 API**：設了 `DBMCP_LLM_API_KEY`（或 `DEEPSEEK_API_KEY`）時自動呼叫；OpenAI 相容介面，網址與模型用 `DBMCP_LLM_BASE_URL`、`DBMCP_LLM_MODEL` 改。送出去的只有房間名稱、樓層、面積、窗數。
   - **關鍵字規則**（中、英、德文）：沒有上面三種、或 API 失敗時自動補上；`--offline` 只用這個。
 - `hb_simulate.py`：每個熱區照判斷的用途套 honeybee 2019 用途範本（無空調的拿掉空調；沒給 `--zones` 時全部套同一個範本），直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要。
-- 實測：buildingSMART 的 Duplex（21 區、24 扇窗放進 22 扇，另 2 扇是天窗）與 KIT 的 FZK-Haus（7 區、11 扇窗全放進）都能從 IFC 一路跑出全年能耗。
-- 限制：牆一律垂直、屋頂一律平頂（等體積高度）；跨兩層的空間（樓梯間、挑空）先算在下面那層；天窗與門還沒處理；構造與空調是預設值，數字用來比較方案。IFC 裡要有房間（IfcSpace）。
+- 實測：buildingSMART 的 Duplex（21 區、24 扇窗放進 22 扇，另 2 扇是天窗）與 KIT 的 FZK-Haus（7 區、11 扇窗全放進）都能從 IFC 一路跑出全年能耗。構造：FZK-Haus 全部用 IFC 的 U 值（外牆 0.4、窗 1.4、屋頂 0.3），14 面外牆都對到自己的牆；Duplex（Revit 匯出，沒有 U 值）全部用材料層，外牆有磚＋砌塊（U 0.42）與分戶牆（U 0.76）兩種，窗沒有資料用預設。芝加哥氣象下供暖：FZK-Haus 33,197 → 31,444 kWh，Duplex 52,100 → 63,811 kWh（地面是沒保溫的 127 mm 混凝土）。
+- 限制：牆一律垂直、屋頂一律平頂（等體積高度）；跨兩層的空間（樓梯間、挑空）先算在下面那層；天窗與門還沒處理；材料名稱查表用的是典型值，鋼架、木擱柵層一律當空氣層（不知道有沒有塞保溫）；空調是理想空調，數字用來比較方案。IFC 裡要有房間（IfcSpace）。
 
 ## 安裝
 
