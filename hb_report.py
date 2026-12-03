@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eplus_summary import FUEL_ZH, UNMET_LIMIT_H, summarize, tables  # noqa: E402
 
 FACADES = [("North", "北"), ("East", "東"), ("South", "南"), ("West", "西")]
+HVAC_USES = ("供暖", "製冷", "風機", "水泵", "冷卻塔散熱", "熱回收", "加濕")
 KIND_ORDER = ["外牆", "屋頂", "窗", "天窗", "外門", "外露樓板", "地面樓板"]
 
 
@@ -154,7 +155,8 @@ def collect(sim_dir, zones_info):
         got = [area_by_zone.get(m["identifier"].upper(), (m.get("model_area_m2"), m.get("window_m2"))) for m in members]
         area = sum(a or 0 for a, _ in got) or None
         glass = sum(g or 0 for _, g in got)
-        h, c = heat.get(key, (None, "")), cool.get(key, (None, ""))
+        h = heat.get(key) or heat.get(key + "_ZONE") or (None, "")  # 經 OpenStudio 時跨層空間的熱區叫 ..._Zone
+        c = cool.get(key) or cool.get(key + "_ZONE") or (None, "")
         zones.append({
             "name": z["name"], "level": z["level"], "use": z.get("use"), "conditioned": z.get("conditioned", True),
             "area_m2": round(area, 1) if area else None, "window_m2": round(glass, 1),
@@ -171,11 +173,23 @@ def collect(sim_dir, zones_info):
                             "share_pct": round(100 * u["kWh"] / site, 1) if site else None,
                             "fuel": "、".join(FUEL_ZH.get(f, f) for f in u["by_fuel"])} for u in s.get("end_uses", [])]
     results["by_fuel_kWh"] = {FUEL_ZH.get(f, f): round(v) for f, v in s.get("by_fuel_kWh", {}).items()}
-    results["ideal_loads"] = any(f.startswith("District") for f in s.get("by_fuel_kWh", {}))
+    # 空調系統: hb_simulate 寫的 run_info.json; 沒有時看供暖、製冷是不是區域供熱/供冷(理想空調的寫法)
+    run = json.loads((sim_dir / "run_info.json").read_text(encoding="utf-8")) if (sim_dir / "run_info.json").is_file() else {}
+    hvac_uses = [u for u in s.get("end_uses", []) if u["name"] in HVAC_USES]
+    results["ideal_loads"] = run["hvac"] == "ideal" if run else         any(f.startswith("District") for u in hvac_uses if u["name"] in ("供暖", "製冷") for f in u["by_fuel"])
+    building["hvac"] = run.get("hvac_name") or ("理想空調" if results["ideal_loads"] else None)
+    if not results["ideal_loads"]:
+        results["hvac_kWh"] = round(sum(u["kWh"] for u in hvac_uses))
+        results["hvac_share_pct"] = round(100 * results["hvac_kWh"] / site, 1) if site else None
+    shw = next((u for u in s.get("end_uses", []) if u["name"] == "熱水"), None)
 
     notes = list(zones_info.get("notes", []))
     limits = ["空調是理想空調:供暖、製冷是建築需要的冷熱量,不是空調設備實際耗的電或燃料。"
-              if results["ideal_loads"] else None,
+              if results["ideal_loads"] else
+              f"空調系統是 honeybee 範本「{building['hvac']}」:設備容量由 EnergyPlus 依設計日自動計算,效率照 ASHRAE 90.1-2019;"
+              "供暖、製冷是設備實際耗的電或燃料。",
+              "熱水沒有指定熱水器,用區域供熱代替,數字是熱水需要的熱量,不是熱水器耗能。"
+              if shw and any(f.startswith("District") for f in shw["by_fuel"]) else None,
               "用途範本(人員、照明、設備、作息)是 honeybee 2019 範本的預設值,不是這個案子的實際使用情形。",
               "材料只有名稱時,熱性質用典型值;熱損失係數(UA)= U 值 × 面積,只比較各部位,不含通風與滲透。"]
     return {"building": building, "facades": facades, "skylight_roof_pct": sky.get("Skylight-Roof Ratio [%]"),
@@ -217,9 +231,13 @@ def rule_points(fx):
         if ranked:
             out.append(f"單位面積{label}設計負荷最高的房間:" +
                        "、".join(f"{z['name']}({_f(z[key])} W/m²{',跨層' if z['spans_levels'] else ''})" for z in ranked) + "。")
+    if r.get("hvac_kWh") is not None:
+        out.append(f"空調({fx['building']['hvac']})全年耗能 {_f(r['hvac_kWh'])} kWh(供暖、製冷、風機等合計),"
+                   f"佔全年用能 {_f(r['hvac_share_pct'])}%。")
     if r.get("unmet_heating_h") is not None:
+        over = [n for n, h in (("供暖", r["unmet_heating_h"]), ("製冷", r.get("unmet_cooling_h"))) if (h or 0) > fx["unmet_limit_h"]]
         out.append(f"有人時溫度沒達到設定的時數:供暖 {_f(r['unmet_heating_h'])} 小時、製冷 {_f(r.get('unmet_cooling_h'))} 小時"
-                   f"(參考上限 {fx['unmet_limit_h']} 小時)。")
+                   f"(參考上限 {fx['unmet_limit_h']} 小時" + (f",{'、'.join(over)}超過上限" if over else "") + ")。")
     defaults = [e["kind"] for e in fx["envelope"] if (e["data_source"] or "").startswith("honeybee 預設")]
     if defaults:
         out.append("這些部位 IFC 裡沒有資料,用的是預設構造:" + "、".join(dict.fromkeys(defaults)) + "。")
@@ -237,7 +255,8 @@ def prompt(fx, context=""):
 3. 再寫「設計重點」3 到 6 點(每點一句, 用「- 」開頭):每點都要指出依據的數字(例如某部位佔熱損失幾 %、某立面窗牆比幾 %、
    某房間單位面積負荷多少)。可以建議先檢討哪個部位或哪個立面,但不要給出 JSON 沒有的改善幅度或數字。
 4. 跨層的房間(spans_levels 為 true)面積只算最下層的樓板, 單位面積負荷偏高是這個原因, 提到時要說明。
-5. results.ideal_loads 為 true 時,說明供暖、製冷是建築需要的冷熱量,不是空調實際耗能。
+5. results.ideal_loads 為 true 時,說明供暖、製冷是建築需要的冷熱量,不是空調實際耗能;
+   為 false 時供暖、製冷是空調設備實際耗能,要說出空調系統的名稱。
 6. 不要寫 JSON 的欄位名稱,改用白話;不要開場白、不要「作為 AI」、不要輸出思考過程;不要寫標題以外的格式。
 輸出格式:
 ### 結論
@@ -306,6 +325,7 @@ def to_markdown(fx, points, points_source):
         ["樓層數", b["levels"]], ["房間數 / 熱區數", f"{b['rooms']} / {b['thermal_zones']}"],
         ["樓地板面積", f"{_f(b['floor_m2'])} m²(有空調 {_f(b['conditioned_m2'])} m²)"],
         ["體積", f"{_f(b['volume_m3'])} m³"], ["建築類型", b["building_type"] or "—"],
+        ["空調系統", b.get("hvac") or "—"],
         ["地點", f"{b['location']}(北緯 {_f(b['latitude'], 2)}、經度 {_f(b['longitude'], 2)})"]]), ""]
     md += ["## 全年用能", ""]
     if r.get("site_kWh"):

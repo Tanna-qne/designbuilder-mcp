@@ -64,7 +64,7 @@ Dify 表單實際跑一次（芝加哥 O'Hare、30 × 20 m、3 層、1 樓大廳
 ```
 tools/modeler/.venv/Scripts/python.exe ifc_import.py 模型.ifc 輸出資料夾 [--dsbxml]
 python room_uses.py 輸出資料夾/模型_zones.json [--prompt | --uses-file uses.json | --offline] [--set "熱區=用途"]
-tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾 --zones 輸出資料夾/模型_zones.json
+tools/modeler/.venv/Scripts/python.exe hb_simulate.py 輸出資料夾/模型.hbjson 氣象.epw 模擬資料夾 --zones 輸出資料夾/模型_zones.json [--hvac VRF]
 python hb_report.py 模擬資料夾 --zones 輸出資料夾/模型_zones.json [--prompt | --answer-file 結論.md | --offline] [--context "..."]
 ```
 
@@ -75,7 +75,7 @@ python hb_report.py 模擬資料夾 --zones 輸出資料夾/模型_zones.json [-
   - **正在對話的 AI**（不需要 API 金鑰）：`--prompt` 印出提示詞，AI 依提示詞寫出回答存成 JSON，再用 `--uses-file` 套用。
   - **大模型 API**：設了 `DBMCP_LLM_API_KEY`（或 `DEEPSEEK_API_KEY`）時自動呼叫；OpenAI 相容介面，網址與模型用 `DBMCP_LLM_BASE_URL`、`DBMCP_LLM_MODEL` 改。送出去的只有房間名稱、樓層、面積、窗數。
   - **關鍵字規則**（中、英、德文）：沒有上面三種、或 API 失敗時自動補上；`--offline` 只用這個。
-- `hb_simulate.py`：每個熱區照判斷的用途套 honeybee 2019 用途範本（無空調的拿掉空調；沒給 `--zones` 時全部套同一個範本），直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要，並寫一份設計報告（重點用規則產生）。
+- `hb_simulate.py`：每個熱區照判斷的用途套 honeybee 2019 用途範本（無空調的拿掉空調；沒給 `--zones` 時全部套同一個範本），直接跑 EnergyPlus，用 `eplus_summary.py` 整理成摘要，並寫一份設計報告（重點用規則產生）。空調預設是理想空調（只算冷熱需求）；`--hvac` 換成真的系統，用 honeybee 的範本名稱，例如 `VRF`、`DOAS_VRF`（VRF＋新風）、`ResidentialHP`（住宅熱泵）、`PTHP`、`FCU_Chiller_Boiler`（冰水主機＋鍋爐＋風機盤管）；設備容量自動計算、效率照 ASHRAE 90.1-2019，結果是設備實際耗的電與燃料。真的系統經 OpenStudio（venv 裡的 `openstudio` 套件）轉成 IDF，再用 EnergyPlus 附的 Transition 程式升到 EnergyPlus 的版本（程式複製到 modeler home 的快取執行，不寫進 EnergyPlus 的安裝資料夾）。實測芝加哥：FZK-Haus 用 VRF 全年 30,378 kWh（理想空調算需求是 54,469 kWh），空調耗電 11,047 kWh；Duplex 用 VRF 有 975 小時供暖不足（芝加哥冬天比 VRF 的最低運轉溫度還冷，需要輔助熱源），報告會標出超過上限。
 - `hb_report.py`：給建築師看的設計報告（report.md、report.html，另存 report_facts.json）。數字全部由程式從 EnergyPlus 報表與熱區表算好：全年用能分項與單位面積能耗、各立面窗牆比、外殼各部位的構造／U 值／面積與熱損失佔比（UA = U × 面積，並註明構造資料來自 IFC 還是預設）、各房間的設計負荷與單位面積負荷。開頭的結論與設計重點可以由 AI 寫，來源與 `room_uses.py` 相同（`--prompt` + `--answer-file`、大模型 API、或規則）；AI 只拿到程式算好的數字，寫出來的數字若在結果裡找不到，報告的注意事項會列出來請人核對。
 - 實測：buildingSMART 的 Duplex（21 區；24 扇窗全放進，其中 2 扇是天窗；2 扇外門、2 扇玻璃門）與 KIT 的 FZK-Haus（7 區；11 扇窗全放進；大門 1 扇，陽台拉門當窗）都能從 IFC 一路跑出全年能耗。構造：FZK-Haus 全部用 IFC 的 U 值（外牆 0.4、窗 1.4、屋頂 0.3），14 面外牆都對到自己的牆；Duplex（Revit 匯出，沒有 U 值）全部用材料層，外牆有磚＋砌塊（U 0.42）與分戶牆（U 0.76）兩種，窗沒有資料用預設。芝加哥氣象下供暖：FZK-Haus 33,197 → 31,444 kWh，Duplex 52,100 → 63,811 kWh（地面是沒保溫的 127 mm 混凝土）。
 - 斜屋頂（傾斜 5 度以上）：房間的頂照 IFC 屋頂的底面切成斜的，牆只做到屋頂；FZK-Haus 的閣樓從「2 m 高的平頂盒子」變成真的 30° 雙斜屋頂（屋頂 120 → 138 m²、外牆 89 → 50 m²），芝加哥氣象下供暖 31,331 → 28,856 kWh。
