@@ -8,6 +8,7 @@
    在每層各一段, 上下段之間是空氣邊界, 算同一個熱區。
 2. 房間輪廓是牆的內側, 相鄰房間之間隔著牆厚; 把輪廓拉到牆的中心線(IfcWall 的 Axis), 相鄰房間才接得起來,
    外牆也算到中心線(能耗模型的一般做法)。沒有牆中心線時改成往外推半個牆厚。
+   貼在厚牆上的內襯牆(Revit 常把立筋內襯另畫成一道牆)不拿來對齊; 一條邊沿著兩道錯開的牆時切開, 各自對齊。
 3. 每扇 IfcWindow 依位置放到它所在的外牆上(寬、高、窗台高照 IFC 的幾何); 放不上牆的當天窗放到正下方房間的屋頂。
    外門(IfcDoor)照樣放上外牆, 玻璃門/拉門/陽台門當窗; 室內門不處理(兩側都是室內, 對能耗影響小)。
 4. 用 dragonfly 算相鄰面、地面與屋頂, 轉成 honeybee 模型; 之後可直接用 EnergyPlus / OpenStudio 模擬,
@@ -90,8 +91,8 @@ def _snap_edges(coords, axes, maxd):
     coords: 逆時針或順時針的頂點(不重複首點); axes: shapely LineString 的牆中心線。
     一條邊找得到「平行、距離 < maxd、投影有重疊」的牆中心線才移; 找不到的(開放空間的虛擬邊界)不動。
     """
-    n = len(coords)
-    P = [np.array(c, dtype=float) for c in coords]
+    P = _split_edges([np.array(c, dtype=float) for c in coords], axes, maxd)
+    n = len(P)
     lines = []  # 每條邊: (線上一點, 單位方向)
     for i in range(n):
         a, b = P[i], P[(i + 1) % n]
@@ -124,11 +125,51 @@ def _snap_edges(coords, axes, maxd):
     for i in range(n):
         (p1, u1), (p2, u2) = lines[i - 1], lines[i]
         cross = u1[0] * u2[1] - u1[1] * u2[0]
-        if abs(cross) < 1e-6:  # 相鄰兩邊平行(共線): 用移過去的原頂點
-            out.append(tuple(p2 + u2 * float(np.dot(P[i] - p2, u2))))
+        if abs(cross) < 1e-6:  # 相鄰兩邊平行: 用移過去的原頂點; 兩段移到不同的牆時中間補一個直角的台階
+            q1 = p1 + u1 * float(np.dot(P[i] - p1, u1))
+            q2 = p2 + u2 * float(np.dot(P[i] - p2, u2))
+            if np.linalg.norm(q1 - q2) > 1e-3:
+                out.append(tuple(q1))
+            out.append(tuple(q2))
             continue
         t = ((p2[0] - p1[0]) * u2[1] - (p2[1] - p1[1]) * u2[0]) / cross
         out.append(tuple(p1 + u1 * t))
+    return out
+
+
+def _split_edges(P, axes, maxd):
+    """一條邊沿著兩道錯開的平行牆時(例如前段是分戶牆、後段是自己的隔間牆), 在兩道牆之間切開, 兩段各自對齊。"""
+    out = []
+    n = len(P)
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        out.append(a)
+        d = b - a
+        L = np.linalg.norm(d)
+        if L < 0.6:
+            continue
+        u = d / L
+        nrm = np.array([-u[1], u[0]])
+        cands = []  # (距離, 沿邊的起點, 終點)
+        for ax in axes:
+            q1, q2 = np.array(ax.coords[0]), np.array(ax.coords[-1])
+            v = q2 - q1
+            lv = np.linalg.norm(v)
+            if lv < 1e-6 or abs(abs(np.dot(u, v / lv)) - 1) > 1e-3:
+                continue
+            off = float(np.dot(q1 - a, nrm))
+            s, e = sorted((float(np.dot(q1 - a, u)), float(np.dot(q2 - a, u))))
+            s, e = max(s, 0), min(e, L)
+            if abs(off) <= maxd and e - s >= 0.3:
+                cands.append((off, s, e))
+        cuts = set()
+        for o1, s1, e1 in cands:
+            for o2, s2, e2 in cands:
+                if abs(o1 - o2) > 0.02 and e1 <= s2 + 0.1:  # 錯開的兩道牆, 前一道在後一道之前結束
+                    t = (e1 + s2) / 2
+                    if 0.3 < t < L - 0.3:
+                        cuts.add(round(t, 3))
+        out += [a + u * t for t in sorted(cuts)]
     return out
 
 
@@ -185,6 +226,43 @@ def read_wall_axes(f):
                 axes.append({"line": LineString([a, b]), "elev": float(m[2, 3]), "thick": _wall_thickness(w),
                              "guid": w.GlobalId, "external": _is_external(w)})
     return axes
+
+
+def _drop_linings(axes):
+    """拿掉貼在厚牆上的內襯牆(Revit 常把石膏板、立筋內襯另畫成一道牆), 回傳 (給房間對齊用的中心線, 拿掉幾道)。
+
+    內襯牆的中心線離厚牆中心線很近, 房間會被拉到內襯上, 兩邊房間之間就隔著一道牆厚, 中間的牆(例如分戶牆)變成外牆。
+    判斷: 比較薄、和較厚的牆平行、兩條中心線距離不超過兩道牆的半厚相加(再多 5 cm)、沿牆方向重疊一半以上、在同一層。
+    """
+    dropped = set()
+    for a in axes:
+        if not a["thick"]:
+            continue
+        la = a["line"]
+        (ax1, ay1), (ax2, ay2) = la.coords[0], la.coords[-1]
+        u = np.array([ax2 - ax1, ay2 - ay1])
+        L = np.linalg.norm(u)
+        if L < 0.05:
+            continue
+        u /= L
+        nrm = np.array([-u[1], u[0]])
+        for b in axes:
+            if b is a or not b["thick"] or b["thick"] <= a["thick"] or abs(b["elev"] - a["elev"]) > LEVEL_TOL:
+                continue
+            (bx1, by1), (bx2, by2) = b["line"].coords[0], b["line"].coords[-1]
+            v = np.array([bx2 - bx1, by2 - by1])
+            lv = np.linalg.norm(v)
+            if lv < 0.05 or abs(abs(np.dot(u, v / lv)) - 1) > 1e-3:
+                continue
+            off = abs(float(np.dot(np.array([bx1 - ax1, by1 - ay1]), nrm)))
+            if off > (a["thick"] + b["thick"]) / 2 + 0.05:
+                continue
+            t1, t2 = sorted((float(np.dot(np.array([bx1 - ax1, by1 - ay1]), u)),
+                             float(np.dot(np.array([bx2 - ax1, by2 - ay1]), u))))
+            if min(t2, L) - max(t1, 0) >= 0.5 * L:
+                dropped.add(id(a))
+                break
+    return [a for a in axes if id(a) not in dropped], len({a["guid"] for a in axes if id(a) in dropped})
 
 
 def _wall_thickness(w):
@@ -330,9 +408,10 @@ def build(ifc_path, name=None):
     if not spaces:
         raise ValueError("IFC 裡沒有可用的房間(IfcSpace); 原型目前需要建築師在模型裡放房間")
     axes = read_wall_axes(f)
+    snap_axes, linings = _drop_linings(axes)
     thick = [a["thick"] for a in axes if a["thick"]]
     half = (max(thick) / 2) if thick else 0.15
-    notes = []
+    notes = [f"{linings} 道貼在厚牆上的內襯牆不拿來對齊房間邊界(房間對齊到厚牆的中心線)"] if linings else []
     levels = _levels(spaces)
     ftfs = [(levels[i + 1][0] - z) if i + 1 < len(levels) else max(s["height"] for s in members)
             for i, (z, members) in enumerate(levels)]
@@ -351,7 +430,7 @@ def build(ifc_path, name=None):
     used, stories, room_info = set(), [], {}
     for i, (z, members) in enumerate(levels):
         ftf = ftfs[i]
-        level_axes = [a for a in axes if z - LEVEL_TOL <= a["elev"] < z + ftf - LEVEL_TOL]
+        level_axes = [a for a in snap_axes if z - LEVEL_TOL <= a["elev"] < z + ftf - LEVEL_TOL]
         segs = [LineSegment2D.from_end_points(Point2D(*a["line"].coords[0]), Point2D(*a["line"].coords[1]))
                 for a in level_axes]
         # 拉的距離 = 這層最厚的牆厚再多一點: 有些軟體(ArchiCAD)的牆中心線其實是參考線, 在牆的一面而不在中間
