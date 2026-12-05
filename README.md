@@ -5,6 +5,13 @@
 > 這不是 DesignBuilder 官方專案。需要一台裝好 DesignBuilder 2025.1（含有效授權）的 Windows 電腦。
 > *Not an official DesignBuilder project. Requires Windows and a licensed DesignBuilder 2025.1.*
 
+
+## 项目展示 / Project overview
+
+**[查看项目概览、实际输出与开源贡献](https://tanna-qne.github.io/#designbuilder)** · **[English portfolio](https://tanna-qne.github.io/?lang=en#designbuilder)**
+
+[热区划分示例](docs/images/example-plan-U.svg) · [技术实现与接口问题处理](docs/designbuilder-integration.md) · [工具链验证案例](https://tanna-qne.github.io/#validation)
+
 ## In English
 
 An MCP server that lets an AI assistant drive DesignBuilder 2025.1 in the background, and an HTTP service with a Dify workflow on top for non-technical users. It works through DesignBuilder's own `/process=` command line ([db-process](https://github.com/DesignBuilderSoftware/db-process)) and a small C# script that runs inside DesignBuilder at its scripting hooks ([DbMcpBridge.cs](DbMcpBridge.cs)). DesignBuilder stays the modelling tool: every model is a normal `.dsb` that can be opened and refined by hand.
