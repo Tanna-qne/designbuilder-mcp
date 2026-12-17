@@ -1,6 +1,6 @@
 # 照明功率限值 + 新风量计算（ASHRAE 90.1 / 62.1）
 
-前一个实习生花了 3 天做的「Interior Lighting Power Allowance 分区」和「OA 新风量计算」，用这个工具半小时就能出表。
+用房间清单生成照明和新风复核表。仓库内的系数表留空，使用前请依据项目指定版本填写。
 
 ## 先看懂：这两件事到底在干嘛
 
@@ -13,7 +13,7 @@
 3. 每个房间的**允许照明功率 = LPD × 面积**
 4. 全部房间加起来 = 整栋楼的允许值，跟**设计实际装的灯的总功率**比较。实际 ≤ 允许，就合格
 
-> 前一个实习生做的「partition（分区）」就是第 1 步：把每个房间归类。这一步最花时间，工具用房间名自动归类。
+> 工具用关键词建议房间分类，逐房间比较用于复核。项目总量比较仅覆盖已输入范围，不能单独作为合规结论。
 
 ### 2. 新风量（Outdoor Air, OA）
 **问题**：每个房间要送多少室外新鲜空气，人在里面才不会闷？
@@ -53,6 +53,30 @@
 python lighting_oa.py 房间清单.csv --out 结果.csv
 ```
 只用 Python 标准库，不用装任何东西。全程离线。
+
+**可选的 Excel 输出**
+
+```powershell
+python -m pip install XlsxWriter
+python lighting_oa.py 房间清单.csv --out 结果.xlsx --strict
+```
+
+CSV 版只需要 Python 标准库。Excel 版有 Summary、Lighting、Outdoor Air、Assumptions 和 Review Required 五个工作表，含计算公式和缓存结果。分组、默认人数和复核提示以生成时的数据为准。调整原始输入后请重新运行，避免只修改或单独排序某一张工作表。
+
+| 可选列 | 用途 |
+|---|---|
+| `oa_type` | 单独指定新风类型，对应新风表的 space_type。留空时沿用照明类型 |
+| `ez` | 房间送风效率，正数，留空时用命令行 `--ez`（默认 0.8，按项目核实） |
+| `floor`、`system` | Excel 分别按楼层、系统汇总房间数据。Voz 之和不代表系统进风量 |
+| `exhaust_rate_cfm`、`exhaust_units` | 每单位排风量乘数量，例如每器具 cfm × 器具数。项目自行核定计量依据，不会从新风参数推算排风 |
+
+**结果检查**
+
+- 面积支持数字及 m²、m2、m^2、㎡、平方米。缺失、负值、非有限数和无法识别的输入会标为 REVIEW。CSV 的 source_row 从表头后第 2 行起计，JSON 从第 1 个房间起计。
+- 某项存在缺失时对应总计留空，其他有效列可独立汇总。可选的装灯功率或排风整列未提供时不做该项比较。部分填写时请核实其余房间，确认为零才填 0。Rp 为 0 时允许仅按面积计算。无效人数不会被默认密度替换。
+- `--strict` 仍输出待复核文件，但存在 REVIEW 时返回 1。命令参数或文件结构错误返回 2。CSV 的 TOTAL 行会标 INCOMPLETE。Excel 中检查 Review rows 列和 Review Required 表。
+- DXF 的 rooms.json 可能包含阳台等 gbXML 会排除的空间，请核实计算范围。照明表选用 area_m2，不使用 model_area_m2。
+- 可用 `python -m pip install XlsxWriter openpyxl` 后执行 `python test_lighting.py -v` 运行全部测试。测试数据为虚拟系数。
 
 **3. 打开 `结果.csv`（Excel 可以直接开）**，每一行都写了：
 - 归到哪一类、**根据哪个关键词归的**（方便同事检查）

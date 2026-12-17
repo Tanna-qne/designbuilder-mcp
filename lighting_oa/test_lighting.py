@@ -1,0 +1,104 @@
+"""Regression fixtures use invented numbers, not standard coefficients."""
+import csv
+import json
+import subprocess
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from importlib.util import find_spec
+
+HERE = Path(__file__).resolve().parent
+
+
+class LightingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "lpd.csv").write_text(
+            "space_type,keywords,lpd_w_per_ft2\nOffice,office,1\nHall,hall,0.5\n")
+        (self.root / "oa.csv").write_text(
+            "space_type,rp_cfm_per_person,ra_cfm_per_ft2,default_people_per_1000ft2\n"
+            "Office,5,0.1,10\nHall,0,0.1,\n")
+
+    def run_tool(self, data, *args, status=0, fmt="csv"):
+        filename = "rooms.json" if isinstance(data, list) else "rooms.csv"
+        if isinstance(data, list):
+            data = json.dumps({"rooms": data})
+        (self.root / filename).write_text(data, encoding="utf-8-sig")
+        path = self.root / ("output." + fmt)
+        result = subprocess.run([sys.executable, HERE / "lighting_oa.py", filename,
+                                 "--lpd", "lpd.csv", "--oa", "oa.csv", "--out", path, *args],
+                                cwd=self.root, capture_output=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        if fmt == "xlsx" or status == 2:
+            return path
+        with path.open(encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f))
+
+    def test_no_silent_drop_or_partial_total(self):
+        rows = self.run_tool("name,area_m2,people,installed_w\nOffice,100,10,900\n"
+                             "Office 2,30㎡,3,200\nHall,20,,\n", "--strict", status=1)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(float(rows[-1]["area_m2"]), 150)
+        self.assertAlmostEqual(float(rows[-1]["voz_cfm"]), 283.073125)
+        self.assertEqual(rows[-1]["installed_w"], "")
+        self.assertEqual(rows[-1]["status"], "INCOMPLETE")
+        self.assertIn("installed_w", rows[2]["review"])
+
+    def test_invalid_numbers_and_unmatched_rows(self):
+        rows = self.run_tool("name,area_m2,people,ez\nOffice,NaN,2,1\nOffice,20,bad,1\n"
+                             "Hall,10,,0\nUnknown,5,,1\n,-3,,1\n", "--strict", status=1)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(r["review"] for r in rows))
+        for key in ("allowance_w", "area_m2", "voz_cfm"):
+            self.assertEqual(rows[-1][key], "")
+        self.run_tool("name,area_m2\nOffice,20", "--ez", "-1", status=2)
+
+    def test_json_overrides_and_zero(self):
+        r, total = self.run_tool([dict(name="Office", area_m2=100, people=0, installed_w=0,
+                                      oa_type="Hall", ez=1, exhaust_rate_cfm=4, exhaust_units=3)])
+        self.assertEqual(r["oa_type"], "Hall")
+        self.assertEqual(float(total["installed_w"]), 0)
+        self.assertEqual(float(total["voz_cfm"]), 107.639)
+        self.assertEqual(float(total["exhaust_cfm"]), 12)
+        self.assertEqual(total["lighting_ok"], "YES")
+
+    def test_template_and_missing_density(self):
+        (self.root / "blank_lpd.csv").write_text("space_type,keywords,lpd_w_per_ft2\nOffice,office,\n")
+        (self.root / "blank_oa.csv").write_text(
+            "space_type,rp_cfm_per_person,ra_cfm_per_ft2,default_people_per_1000ft2\nOffice,,,\n")
+        rows = self.run_tool("name,area_m2\nOffice,100", "--lpd", "blank_lpd.csv",
+                             "--oa", "blank_oa.csv", "--strict", status=1)
+        self.assertEqual(rows[-1]["voz_cfm"], "")
+        self.assertEqual(rows[-1]["allowance_w"], "")
+        path = self.root / "oa.csv"
+        path.write_text(path.read_text().replace("0.1,10", "0.1,"))
+        rows = self.run_tool("name,area_m2\nOffice,100", "--strict", status=1)
+        self.assertIn("density", rows[0]["review"])
+
+    @unittest.skipUnless(find_spec("openpyxl") and find_spec("xlsxwriter"), "optional Excel dependencies")
+    def test_excel_groups_and_formulas(self):
+        import openpyxl
+        data = ("name,area_m2,people,floor,system,installed_w\n"
+                "Office,100,10,F1,A,900\nOffice 2,30㎡,3,F1,B,200\nHall,20,,F2,B,\n")
+        rows = self.run_tool(data)
+        path = self.run_tool(data, fmt="xlsx")
+        cached = openpyxl.load_workbook(path, data_only=True)
+        self.assertEqual(len(cached.sheetnames), 5)
+        s = cached["Summary"]
+        self.assertEqual(s["D2"].value, 150)
+        self.assertEqual(s["D3"].value, 130)
+        self.assertEqual(s["F3"].value, 1100)
+        self.assertIsNone(s["F2"].value)
+        self.assertEqual(s["D6"].value, 50)
+        self.assertAlmostEqual(s["G2"].value, float(rows[-1]["voz_cfm"]))
+        self.assertEqual(cached["Review Required"]["A2"].value, 4)
+        formulas = openpyxl.load_workbook(path)
+        self.assertEqual(formulas["Outdoor Air"]["L2"].data_type, "f")
+        self.assertEqual(formulas["Lighting"]["H2"].data_type, "f")
+
+
+if __name__ == "__main__":
+    unittest.main()

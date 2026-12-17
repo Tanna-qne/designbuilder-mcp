@@ -1,137 +1,217 @@
-"""Room list -> ASHRAE 90.1 lighting power allowance + ASHRAE 62.1 outdoor air.
+"""Offline room lighting and outdoor air worksheet. Project coefficients required."""
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import re
+import sys
 
-Input: a CSV room list (export from IES VE / Excel / dxf_rooms.py rooms.json)
-  required columns: name, area_m2
-  optional columns: space_type (manual override), people (design occupants),
-                    installed_w (installed lighting watts)
-Tables (fill from the standard you are using; empty cells are reported):
-  tables/lpd_90_1.csv   space_type, keywords, lpd_w_per_ft2
-  tables/oa_62_1.csv    space_type, rp_cfm_per_person, ra_cfm_per_ft2, default_people_per_1000ft2
-
-Formulas
-  Lighting (space-by-space method): allowance_W = LPD (W/ft2) x area (ft2)
-  Outdoor air (ventilation rate procedure):
-      Vbz = Rp x Pz + Ra x Az        (breathing zone outdoor air)
-      Voz = Vbz / Ez                 (zone outdoor air, Ez = distribution effectiveness)
-
-Output: <out>.csv (opens in Excel, Chinese OK) with every assumption written out,
-        so a colleague can check each row.
-Runs offline. Nothing is sent anywhere.
-"""
-import argparse, csv, json, os, re, sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = Path(__file__).resolve().parent
 FT2_PER_M2 = 10.7639
 LS_PER_CFM = 0.471947
-
-ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument("rooms", help="rooms .csv, or rooms.json from dxf_rooms.py")
-ap.add_argument("--lpd", default=os.path.join(HERE, "tables", "lpd_90_1.csv"))
-ap.add_argument("--oa", default=os.path.join(HERE, "tables", "oa_62_1.csv"))
-ap.add_argument("--ez", type=float, default=0.8,
-                help="zone air distribution effectiveness (0.8 = ceiling supply of warm air; 1.0 = ceiling supply of cool air)")
-ap.add_argument("--out", default="lighting_oa_result.csv")
-a = ap.parse_args()
+COLS = ("name area_m2 area_ft2 space_type classified_by lpd_w_ft2 lpd_w_m2 "
+        "allowance_w installed_w lighting_ok people people_from rp_cfm_p ra_cfm_ft2 "
+        "vbz_cfm ez voz_cfm voz_l_s oa_type floor system exhaust_rate_cfm "
+        "exhaust_units exhaust_cfm source_row status review").split()
+TOTALS = ("area_m2", "allowance_w", "installed_w", "voz_cfm", "voz_l_s", "exhaust_cfm")
 
 
-def read_csv(p):
-    with open(p, encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+def read_csv(path, required):
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fields = [s.strip() for s in reader.fieldnames or []]
+        if not set(required) <= set(fields) or len(fields) != len(set(fields)):
+            raise ValueError(f"{path}: require unique headers including {required}")
+        reader.fieldnames = fields
+        rows = []
+        for r in reader:
+            if None in r:
+                raise ValueError(f"{path}:{reader.line_num}: too many columns, check commas")
+            rows.append({k: (v or "").strip() for k, v in r.items()})
+        return rows
 
 
-def num(s):
-    try:
-        return float(str(s).strip()) if str(s).strip() != "" else None
-    except ValueError:
+def table(path, *fields):
+    result = {}
+    for r in read_csv(path, ("space_type", *fields)):
+        key = r["space_type"]
+        if not key or key in result:
+            raise ValueError(f"{path}: missing or duplicate space_type {key!r}")
+        result[key] = r
+    return result
+
+
+def classify(name, lpd):
+    matches = [(len(kw), st, kw) for st, row in lpd.items()
+               for word in row["keywords"].split(";")
+               if (kw := word.strip().casefold()) and kw in name.casefold()]
+    if not matches:
+        return "", "NOT MATCHED"
+    size, st, kw = max(matches, key=lambda m: m[0])
+    if any(n == size and typ != st for n, typ, _ in matches):
+        return "", "AMBIGUOUS"
+    return st, f'keyword "{kw}"'
+
+
+def field(row, key):
+    v = row.get(key)
+    return "" if v is None else str(v).strip()
+
+
+def number(raw, label, errors, *, positive=False, optional=False):
+    if not raw:
+        if not optional:
+            errors.append(f"missing {label}")
         return None
+    try:
+        value = float(raw)
+        if math.isfinite(value) and (value > 0 if positive else value >= 0):
+            return value
+    except ValueError:
+        pass
+    errors.append(f"invalid {label}={raw!r}")
+    return None
 
 
-lpd = {r["space_type"]: r for r in read_csv(a.lpd)}
-oa = {r["space_type"]: r for r in read_csv(a.oa)}
-
-# rooms
-if a.rooms.lower().endswith(".json"):
-    rooms = [{"name": r["name"], "area_m2": r["area_m2"]} for r in json.load(open(a.rooms, encoding="utf-8"))["rooms"]]
-else:
-    rooms = read_csv(a.rooms)
-
-
-def classify(name):
-    """Return (space_type, matched keyword). Longest keyword wins, so 'open office' beats 'office'."""
-    n = name.lower()
-    best = (None, "")
-    for st, row in lpd.items():
-        for kw in row["keywords"].split(";"):
-            kw = kw.strip().lower()
-            if kw and kw in n and len(kw) > len(best[1]):
-                best = (st, kw)
-    return best
-
-
-out, missing = [], set()
-tot = {"area": 0, "allow": 0, "inst": 0, "voz": 0}
-for r in rooms:
-    name = r.get("name", "").strip()
-    area_m2 = num(r.get("area_m2"))
-    if not name or area_m2 is None:
-        continue
-    area_ft2 = area_m2 * FT2_PER_M2
-    st = (r.get("space_type") or "").strip()
-    how = "manual"
+def calculate(r, index, lpd, oa, default_ez):
+    errors = []
+    name = field(r, "name")
+    if not name:
+        errors.append("missing name")
+    raw = re.sub(r"\s*(?:m\^?2|m²|㎡|平方米)$", "", field(r, "area_m2"), flags=re.I)
+    area = number(raw, "area_m2", errors, positive=True)
+    ft = area * FT2_PER_M2 if area is not None else None
+    st = field(r, "space_type")
+    st, how = (st, "manual") if st else classify(name, lpd)
     if not st:
-        st, kw = classify(name)
-        how = f'keyword "{kw}"' if st else "NOT MATCHED - set space_type by hand"
-    row = {"name": name, "area_m2": round(area_m2, 2), "area_ft2": round(area_ft2, 1),
-           "space_type": st or "", "classified_by": how}
+        errors.append(how + " - set space_type")
+    oa_type = field(r, "oa_type") or st
+    light = lpd.get(st, {})
+    air = oa.get(oa_type, {})
+    lp = number(field(light, "lpd_w_per_ft2"), "LPD", errors)
+    inst = number(field(r, "installed_w"), "installed_w", errors, optional=True)
+    allow = lp * ft if None not in (lp, ft) else None
+    ok = ("YES" if inst <= allow else "NO") if None not in (inst, allow) else ""
+    rp = number(field(air, "rp_cfm_per_person"), "Rp", errors)
+    ra = number(field(air, "ra_cfm_per_ft2"), "Ra", errors)
+    ez = number(field(r, "ez") or str(default_ez), "Ez", errors, positive=True)
+    people = None
+    src = ""
+    if field(r, "people"):
+        people = number(field(r, "people"), "people", errors)
+        src = "given"
+    elif rp == 0:
+        src = "not required (Rp=0)"
+    elif rp is not None:
+        density = number(field(air, "default_people_per_1000ft2"), "people or density", errors)
+        if None not in (density, ft):
+            people, src = density * ft / 1000, "default density"
+    vbz = voz = None
+    if None not in (rp, ra, ft) and (people is not None or rp == 0):
+        vbz = rp * (people or 0) + ra * ft
+        if ez is not None:
+            voz = vbz / ez
 
-    # lighting
-    L = num(lpd.get(st, {}).get("lpd_w_per_ft2")) if st else None
-    if st and L is None:
-        missing.add(f"90.1 LPD: {st}")
-    allow = L * area_ft2 if L is not None else None
-    inst = num(r.get("installed_w"))
-    row.update({"lpd_w_ft2": L, "lpd_w_m2": round(L * FT2_PER_M2, 2) if L is not None else None,
-                "allowance_w": round(allow, 0) if allow is not None else None,
-                "installed_w": inst,
-                "lighting_ok": ("YES" if inst <= allow else "NO") if (inst is not None and allow is not None) else ""})
+    # Project-specific unit basis (e.g. fixtures or ft²), never infer it from OA.
+    rate = units = exhaust = None
+    if field(r, "exhaust_rate_cfm") or field(r, "exhaust_units"):
+        rate = number(field(r, "exhaust_rate_cfm"), "exhaust_rate_cfm", errors)
+        units = number(field(r, "exhaust_units"), "exhaust_units", errors)
+        if None not in (rate, units):
+            exhaust = rate * units
+    elif "exhaust" in field(air, "source_note").casefold():
+        errors.append("check exhaust requirements")
 
-    # outdoor air
-    o = oa.get(st, {}) if st else {}
-    rp, ra, dens = num(o.get("rp_cfm_per_person")), num(o.get("ra_cfm_per_ft2")), num(o.get("default_people_per_1000ft2"))
-    people = num(r.get("people"))
-    people_src = "given"
-    if people is None and dens is not None:
-        people, people_src = dens * area_ft2 / 1000, "default density"
-    if st and (rp is None or ra is None):
-        missing.add(f"62.1 Rp/Ra: {st}")
-    if rp is not None and ra is not None and people is not None:
-        vbz = rp * people + ra * area_ft2
-        voz = vbz / a.ez
-        row.update({"people": round(people, 1), "people_from": people_src, "rp_cfm_p": rp, "ra_cfm_ft2": ra,
-                    "vbz_cfm": round(vbz, 0), "ez": a.ez, "voz_cfm": round(voz, 0), "voz_l_s": round(voz * LS_PER_CFM, 1)})
-        tot["voz"] += voz
-    tot["area"] += area_m2
-    tot["allow"] += allow or 0
-    tot["inst"] += inst or 0
-    out.append(row)
+    return dict(name=name, area_m2=area, area_ft2=ft, space_type=st, classified_by=how,
+                lpd_w_ft2=lp, lpd_w_m2=lp * FT2_PER_M2 if lp is not None else None,
+                allowance_w=allow, installed_w=inst, lighting_ok=ok, people=people,
+                people_from=src, rp_cfm_p=rp, ra_cfm_ft2=ra, vbz_cfm=vbz, ez=ez,
+                voz_cfm=voz, voz_l_s=voz * LS_PER_CFM if voz is not None else None,
+                oa_type=oa_type, floor=field(r, "floor"), system=field(r, "system"),
+                exhaust_rate_cfm=rate, exhaust_units=units, exhaust_cfm=exhaust,
+                source_row=index, status="REVIEW" if errors else "OK", review=" | ".join(errors))
 
-cols = ["name", "area_m2", "area_ft2", "space_type", "classified_by",
-        "lpd_w_ft2", "lpd_w_m2", "allowance_w", "installed_w", "lighting_ok",
-        "people", "people_from", "rp_cfm_p", "ra_cfm_ft2", "vbz_cfm", "ez", "voz_cfm", "voz_l_s"]
-with open(a.out, "w", encoding="utf-8-sig", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-    w.writeheader()
-    for row in out:
-        w.writerow(row)
-    w.writerow({"name": "TOTAL", "area_m2": round(tot["area"], 1), "allowance_w": round(tot["allow"]),
-                "installed_w": round(tot["inst"]) or None, "voz_cfm": round(tot["voz"]),
-                "voz_l_s": round(tot["voz"] * LS_PER_CFM, 1)})
 
-print(f"{len(out)} rooms -> {a.out}")
-un = [r["name"] for r in out if not r["space_type"]]
-if un:
-    print("NOT MATCHED (add space_type column or a keyword):", ", ".join(un))
-if missing:
-    print("Table values still empty (fill tables/*.csv from the standard):")
-    for m in sorted(missing):
-        print("  -", m)
+def summary(rows):
+    total = {"name": "TOTAL"}
+    for key in TOTALS:
+        values = [r[key] for r in rows]
+        total[key] = None if None in values else math.fsum(values)
+    missing = any(r["review"] for r in rows)
+    total["status"] = "INCOMPLETE" if missing else "OK"
+    if missing:
+        total["review"] = "Check REVIEW rows. Blank totals are unavailable."
+    if not missing and None not in (total["installed_w"], total["allowance_w"]):
+        total["lighting_ok"] = "YES" if total["installed_w"] <= total["allowance_w"] else "NO"
+    return total
+
+
+def csv_value(v):
+    if isinstance(v, float):
+        return round(v, 6)
+    if isinstance(v, str) and v.startswith(("=", "+", "-", "@")):
+        return "'" + v
+    return v
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("rooms", type=Path)
+    ap.add_argument("--lpd", type=Path, default=HERE / "tables/lpd_90_1.csv")
+    ap.add_argument("--oa", type=Path, default=HERE / "tables/oa_62_1.csv")
+    ap.add_argument("--ez", type=float, default=0.8)
+    ap.add_argument("--out", type=Path, default=Path("lighting_oa_result.csv"))
+    ap.add_argument("--strict", action="store_true", help="exit 1 after writing if review is required")
+    a = ap.parse_args()
+    if not math.isfinite(a.ez) or a.ez <= 0:
+        ap.error("--ez must be finite and positive")
+    if a.out.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa)}:
+        ap.error("Choose a separate output file")
+    if a.out.suffix.lower() not in (".csv", ".xlsx"):
+        ap.error("--out must end in .csv or .xlsx")
+    try:
+        lpd = table(a.lpd, "keywords", "lpd_w_per_ft2")
+        oa = table(a.oa, "rp_cfm_per_person", "ra_cfm_per_ft2", "default_people_per_1000ft2")
+        is_json = a.rooms.suffix.lower() == ".json"
+        if is_json:
+            data = json.loads(a.rooms.read_text(encoding="utf-8-sig"))
+            rooms = data.get("rooms") if isinstance(data, dict) else None
+        else:
+            rooms = read_csv(a.rooms, ("name", "area_m2"))
+        if not isinstance(rooms, list) or not rooms or not all(isinstance(r, dict) for r in rooms):
+            raise ValueError("Expected a non-empty room list")
+        rows = [calculate(r, i, lpd, oa, a.ez) for i, r in enumerate(rooms, 1 if is_json else 2)]
+        for key, inputs in (("installed_w", ("installed_w",)),
+                            ("exhaust_cfm", ("exhaust_rate_cfm", "exhaust_units"))):
+            if any(field(r, k) for r in rooms for k in inputs):
+                for row in rows:
+                    if row[key] is None:
+                        row["status"] = "REVIEW"
+                        row["review"] = (row["review"] + " | incomplete " + key).lstrip(" |")
+        for row in rows:
+            if any(isinstance(v, float) and not math.isfinite(v) for v in row.values()):
+                raise ValueError(f"Numeric overflow at row {row['source_row']}")
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        if a.out.suffix.lower() == ".xlsx":
+            from workbook import write_book
+            write_book(a, rows, FT2_PER_M2, LS_PER_CFM)
+        else:
+            with a.out.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=COLS)
+                w.writeheader()
+                for row in [*rows, summary(rows)]:
+                    w.writerow({k: csv_value(v) for k, v in row.items()})
+    except (ValueError, OSError, csv.Error, ImportError) as exc:
+        ap.error(str(exc))
+    issues = [r for r in rows if r["review"]]
+    print(f"{len(rows)} rooms, {len(issues)} require review -> {a.out}")
+    for r in issues:
+        print(f"{r['source_row']} {r['name']}: {r['review']}", file=sys.stderr)
+    if issues and a.strict:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
