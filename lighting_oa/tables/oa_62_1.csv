@@ -1,0 +1,17 @@
+space_type,rp_cfm_per_person,ra_cfm_per_ft2,default_people_per_1000ft2,source_note
+Office - enclosed,,,,62.1 Table 6.2.2.1 (Office space)
+Office - open plan,,,,62.1 Table 6.2.2.1 (Office space)
+Conference/meeting,,,,62.1 Table 6.2.2.1 (Conference/meeting)
+Corridor,,,,62.1 Table 6.2.2.1 (Corridors)
+Lobby,,,,62.1 Table 6.2.2.1 (Reception areas / Main entry lobbies)
+Restroom,,,,62.1 Table 6.5 exhaust (not outdoor air) - usually exhaust rate instead
+Break room/pantry,,,,62.1 Table 6.2.2.1 (Breakrooms)
+Storage,,,,62.1 Table 6.2.2.1 (Storage rooms)
+Electrical/mechanical,,,,62.1 Table 6.2.2.1 (Electrical equipment rooms)
+Stairwell,,,,62.1 Table 6.2.2.1 (Stairwells)
+Copy/print,,,,62.1 Table 6.2.2.1 / Table 6.5 exhaust
+Training/classroom,,,,62.1 Table 6.2.2.1 (Lecture classroom)
+Dining area,,,,62.1 Table 6.2.2.1 (Restaurant dining rooms / Cafeteria)
+Food preparation,,,,62.1 Table 6.2.2.1 / Table 6.5 (Kitchen - cooking)
+Retail - sales area,,,,62.1 Table 6.2.2.1 (Sales)
+Laboratory,,,,62.1 Table 6.2.2.1 (Science laboratories)
