@@ -1,0 +1,12 @@
+space_type,keywords,lpd_w_per_ft2,source_note
+Open office,open office,0.61,90.1-2019 9.6.1
+Small private office,manager office,0.74,Enclosed up to 250 ft2 only
+Meeting,meeting room,0.97,Multipurpose meeting
+Reception,reception,0.84,Assume general lobby for lighting
+Corridor,corridor,0.41,General circulation
+Office break room,pantry,0.59,Assume office staff break room
+Dry storage,storage,0.38,Storage at least 50 ft2
+WC,male wc,0.63,General restroom
+Computer room,server room,0.94,Assume computer room
+Copy space,copy area,0.31,Assume dedicated copy room
+Retail fitting,fitting room,0.51,Apparel fitting only

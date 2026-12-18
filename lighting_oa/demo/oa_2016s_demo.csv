@@ -1,0 +1,12 @@
+space_type,rp_cfm_per_person,ra_cfm_per_ft2,default_people_per_1000ft2,source_note
+Open office,5,0.06,5,62.1-2016 Addendum s office
+Small private office,5,0.06,5,Same use as open office
+Meeting,5,0.06,50,Explicit input takes precedence
+Reception,5,0.06,30,Reception desk area only
+Corridor,0,0.06,,No people term
+Office break room,5,0.12,50,Office-specific break room
+Dry storage,5,0.06,2,Occupiable dry storage
+WC,,,,Check exhaust independently
+Computer room,,,,Confirm occupancy and cooling requirements
+Copy space,,,,Check exhaust independently
+Retail fitting,,,,Confirm ventilation category
