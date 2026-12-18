@@ -51,6 +51,20 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dxf.txt
 
 > 中国图纸单位一般是毫米：加 `--scale 0.001`，`--close`、`--wall_max` 也要按毫米给（例如 `--close 500 --wall_max 300 --line_buf 25`）。
 
+## 统计洁具、家电、工位、灯具（dxf_fixtures.py）
+
+```powershell
+.venv\Scripts\python.exe dxf_fixtures.py 平面图.dxf --rooms out\rooms.json --out out
+```
+
+输出 `fixtures_by_room.csv`（每间房各类数量）和 `fixtures.json`（每件的位置、来源、尺寸）。可以拿来核对卫生间排风的器具数、估算工位人数。
+
+- 两种画法都支持：**图块**按一个插入算一件，用图块图形的中心定位；**散线**（洁具画在 `FIXTURE-WC` 这类图层上）把相连的线合成一件，嵌套轮廓（浴缸内外圈）合并，小于 `--min_m`（默认 0.15 m）的螺栓、按钮不计。
+- 类型按「块名 + 图层名」匹配内置规则（马桶、小便器、洗手盆、厨房水槽、浴缸、淋浴、洗衣机、烘干机、冰箱、灶台、办公桌、椅子、灯具，中英文都有）。像洁具但认不出的标 `unclassified`，用 `--rule "lavatory=ovalbath"` 补规则，可重复，优先于内置规则。
+- 比例优先取 `rooms.json` 里的 `scale`（与识别房间时一致），其次 `--scale`，最后才信 DXF 文件头的单位。公开住宅样图的文件头写的是毫米，实际是英寸。超过 30% 的物件落在房间外会警告。
+- 公开样图实测：[ADA 卫生间](https://github.com/benchflow-ai/skillsbench/tree/main/tasks/ada-bathroom-plan-repair/environment/input)（散线）马桶、洗手盆、浴缸各 1；[floorplan.dxf](https://github.com/jscad/sample-files/blob/master/dxf/dxf-parser/floorplan.dxf)（图块）11 件全部落到正确房间，`FIXT-OVALBATH` 需要 `--rule` 指定。
+- 统计结果是复核辅助，不是设计数量：家具图块可能只是示意，每家设计院的块名也不同，第一次用先看未识别清单。
+
 ## 导出前后怎么检查
 
 - 需要 Shapely 2.1+ 和 GEOS 3.12+。识别普通、嵌套和阵列 INSERT 中可展开的墙线及文字，图块内 0 层继承插入图层。外部参照、曲墙和特殊对象请先手动检查。

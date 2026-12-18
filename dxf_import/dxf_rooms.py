@@ -210,7 +210,7 @@ for i, (h, centre) in enumerate(zip(holes, grown)):
 import os
 os.makedirs(a.out, exist_ok=True)
 with open(f"{a.out}/rooms.json", "w", encoding="utf-8") as f:
-    json.dump({"source": a.dxf, "rooms": rooms}, f, indent=1, ensure_ascii=False)
+    json.dump({"source": a.dxf, "scale": a.scale, "rooms": rooms}, f, indent=1, ensure_ascii=False)
 
 # SVG preview
 minx, miny, maxx, maxy = footprint.bounds

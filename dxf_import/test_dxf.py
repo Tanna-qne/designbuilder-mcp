@@ -1,4 +1,5 @@
 """End-to-end regression tests with synthetic millimetre plans."""
+import csv
 import json
 from pathlib import Path
 import subprocess
@@ -81,6 +82,37 @@ class PlanTests(unittest.TestCase):
         path = self.out / "r.json"
         path.write_text('{"rooms":[{"name":"Office","polygon_m":[[0,0],[5,0],[5,4],[0,4]]}]}')
         self.script("rooms_to_gbxml.py", path, "--set", "Office=不存在", "--out", self.out,
+                    success=False)
+
+    def test_fixture_counts(self):
+        doc = ezdxf.new()
+        doc.units = 6  # deliberately wrong header: rooms.json scale must win
+        m = doc.modelspace()
+        doc.blocks.new("WC-01").add_lwpolyline([(0, 0), (400, 0), (400, 700), (0, 700)], close=True)
+        for x in (500, 1500):  # insert point on the corner, symbol centre inside the room
+            m.add_blockref("WC-01", (x, 500), dxfattribs={"layer": "P-FIXT"})
+        doc.blocks.new("FIXT-XYZ").add_circle((0, 0), 200)
+        m.add_blockref("FIXT-XYZ", (3000, 1000))
+        lav = {"layer": "FIXTURE-LAV"}
+        m.add_lwpolyline([(6000, 1000), (6600, 1000), (6600, 1500), (6000, 1500)], close=True, dxfattribs=lav)
+        m.add_lwpolyline([(6100, 1100), (6500, 1100), (6500, 1400), (6100, 1400)], close=True, dxfattribs=lav)
+        m.add_circle((8000, 1000), 20, dxfattribs=lav)  # bolt-sized detail, not an item
+        doc.saveas(self.out / "fx.dxf")
+        rooms = self.out / "fx_rooms.json"
+        rooms.write_text(json.dumps({"scale": 0.001, "rooms": [
+            {"name": "WC", "polygon_m": [[0, 0], [5, 0], [5, 4], [0, 4]]},
+            {"name": "Lab", "polygon_m": [[5, 0], [10, 0], [10, 4], [5, 4]]}]}))
+
+        def counts(*extra):
+            self.script("dxf_fixtures.py", self.out / "fx.dxf", "--rooms", rooms, *extra, "--out", self.out)
+            with (self.out / "fixtures_by_room.csv").open(encoding="utf-8-sig") as f:
+                return {r.pop("room"): {k: int(v) for k, v in r.items() if int(v)} for r in csv.DictReader(f)}
+
+        self.assertEqual(counts(), {"WC": {"toilet": 2, "unclassified": 1}, "Lab": {"lavatory": 1}})
+        self.assertEqual(counts("--rule", "shower=xyz")["WC"], {"toilet": 2, "shower": 1})
+        self.script("dxf_fixtures.py", self.out / "fx.dxf", "--rooms", rooms, "--scale", "1",
+                    "--out", self.out, success=False)
+        self.script("dxf_fixtures.py", self.out / "fx.dxf", "--rule", "bad", "--out", self.out,
                     success=False)
 
 
