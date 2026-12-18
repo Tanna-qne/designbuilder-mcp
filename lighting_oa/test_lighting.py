@@ -86,7 +86,7 @@ class LightingTests(unittest.TestCase):
         rows = self.run_tool(data)
         path = self.run_tool(data, fmt="xlsx")
         cached = openpyxl.load_workbook(path, data_only=True)
-        self.assertEqual(len(cached.sheetnames), 5)
+        self.assertEqual(len(cached.sheetnames), 6)
         s = cached["Summary"]
         self.assertEqual(s["D2"].value, 150)
         self.assertEqual(s["D3"].value, 130)
@@ -160,6 +160,26 @@ class LightingTests(unittest.TestCase):
         rows = self.run_tool("name,area_m2,people\nOffice,10,50\n", "--max_density", "0")
         self.assertEqual(rows[0]["status"], "OK")
         self.run_tool("name,area_m2\nOffice,5\n", "--area_diff", "-1", status=2)
+
+    @unittest.skipUnless(find_spec("openpyxl") and find_spec("xlsxwriter"), "optional Excel dependencies")
+    def test_excel_review_roundtrip(self):
+        import openpyxl
+        data = "name,area_m2,people\nMystery,10,1\nOffice,10,1\n"
+        path = self.run_tool(data, "--strict", status=1, fmt="xlsx")
+        book = openpyxl.load_workbook(path)
+        ws = book["Review Required"]
+        head = [c.value for c in ws[1]]
+        self.assertEqual(ws.cell(2, 2).value, "Mystery")
+        self.assertTrue(ws.data_validations.dataValidation)
+        ws.cell(2, head.index("Confirm space_type") + 1, "Office")
+        book.save(path)
+        rows = self.run_tool(data, "--history", "history.csv", "--apply_review", "output.xlsx",
+                             "--strict")
+        self.assertEqual(rows[0]["space_type"], "Office")
+        self.assertTrue(rows[0]["classified_by"].startswith("history"))
+        ws.cell(2, head.index("Confirm space_type") + 1, "Nope")
+        book.save(path)
+        self.run_tool(data, "--history", "history.csv", "--apply_review", "output.xlsx", status=2)
 
 
 if __name__ == "__main__":

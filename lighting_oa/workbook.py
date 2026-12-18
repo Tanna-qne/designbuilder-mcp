@@ -37,8 +37,18 @@ def write_book(args, rows, ft2, ls):
                                              "Exh units", "Exhaust cfm", "Source row"],
                     [30, 14, 16, 14, 26, 12, 24] + [14]*10)
         info = sheet("Assumptions", ["Setting", "Value"], [26, 95])
-        review = sheet("Review Required", ["Source row", "Room", "At export — correct the input and rerun"],
-                       [14, 32, 100])
+        review = sheet("Review Required", ["Source row", "Room", "Reason at export", "Current type",
+                                            "Keyword candidates", "Confirm space_type",
+                                            "Confirm OA type", "Note"],
+                       [11, 28, 70, 22, 30, 26, 26, 30])
+        # Dropdown sources. Kept on a hidden sheet: list literals are capped at 255 chars.
+        light_types, air_types = getattr(args, "review_lists", ([], []))
+        lists = book.add_worksheet("Lists")
+        lists.write_row(0, 0, ["space_type", "oa_type"])
+        lists.write_column(1, 0, light_types)
+        lists.write_column(1, 1, air_types)
+        lists.hide()
+        candidates = getattr(args, "review_candidates", {})
         for i, pair in enumerate([
                 ("Source", args.rooms.name), ("Lighting table", args.lpd.name),
                 ("Outdoor air table", args.oa.name), ("Default Ez", args.ez),
@@ -76,7 +86,8 @@ def write_book(args, rows, ft2, ls):
             air.write(i, 16, r["source_row"])
             if r["review"]:
                 count += 1
-                review.write_row(count, 0, [r["source_row"], r["name"], r["review"]], warning)
+                review.write_row(count, 0, [r["source_row"], r["name"], r["review"], r["space_type"],
+                                            candidates.get(r["source_row"], "")], warning)
 
         groups = [("All", "", rows)]
         for key in ("floor", "system"):
@@ -111,4 +122,10 @@ def write_book(args, rows, ft2, ls):
                     r["allowance_w"] for r in group) else "NO"
             formula(summary, i, 10, f'IF(AND(J{n}=0,COUNT(E{n}:F{n})=2),IF(F{n}<=E{n},"YES","NO"),"")', ok)
         if count:
-            review.autofilter(0, 0, count, 2)
+            for col, letter, items in ((5, "A", light_types), (6, "B", air_types)):
+                if items:
+                    review.data_validation(1, col, count, col, {
+                        "validate": "list", "source": f"=Lists!${letter}$2:${letter}${len(items) + 1}",
+                        "input_title": "Confirm type",
+                        "input_message": "Pick a type, save, then rerun with --apply_review"})
+            review.autofilter(0, 0, count, 7)

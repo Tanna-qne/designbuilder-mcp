@@ -67,6 +67,40 @@ def classify(name, lpd):
     return st, f'keyword "{kw}"'
 
 
+def candidates(name, lpd):
+    """Every type any keyword points to, shown in the Excel review sheet."""
+    folded = name.casefold()
+    return sorted({st for st, row in lpd.items() for w in row["keywords"].split(";")
+                   if (kw := w.strip().casefold()) and keyword_hit(kw, folded)})
+
+
+def read_review(path, lpd, oa):
+    """Confirmed types picked in the Review Required sheet of an earlier .xlsx result."""
+    import openpyxl
+    book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    if "Review Required" not in book.sheetnames:
+        raise ValueError(f"{path}: no Review Required sheet")
+    it = book["Review Required"].iter_rows(values_only=True)
+    head = [str(c or "").strip() for c in next(it, ())]
+    need = ("Room", "Current type", "Confirm space_type", "Confirm OA type")
+    if not set(need) <= set(head):
+        raise ValueError(f"{path}: Review Required sheet lacks {need}; regenerate the .xlsx")
+    col = {k: head.index(k) for k in need}
+    out = []
+    for row in it:
+        get = lambda k: str(row[col[k]] or "").strip() if col[k] < len(row) else ""
+        name, st, ot = get("Room"), get("Confirm space_type"), get("Confirm OA type")
+        if not name or not (st or ot):
+            continue
+        st = st or get("Current type")
+        if st not in lpd:
+            raise ValueError(f"{path}: {name}: space_type {st!r} not in LPD table")
+        if ot and ot not in oa:
+            raise ValueError(f"{path}: {name}: OA type {ot!r} not in OA table")
+        out.append(dict(name=name, space_type=st, oa_type=ot))
+    return out
+
+
 HISTORY_COLS = ("name", "space_type", "oa_type", "standard", "confirmed_on")
 
 
@@ -267,6 +301,9 @@ def main():
     ap.add_argument("--remember", action="store_true",
                     help="append rooms with a hand-typed space_type to --history")
     ap.add_argument("--standard", default="", help="label saved with remembered rooms, e.g. 90.1-2019/62.1-2016")
+    ap.add_argument("--apply_review", type=Path, default=None,
+                    help="earlier .xlsx result: save types confirmed in its Review Required sheet "
+                         "to --history, then recalculate")
     g = ap.add_argument_group("plausibility checks (0 disables)")
     g.add_argument("--max_density", type=float, default=1.0, help="given people per m2, upper")
     g.add_argument("--min_density", type=float, default=0.02, help="given people per m2, lower (people>0)")
@@ -280,8 +317,8 @@ def main():
             ap.error(f"--{key} must be finite and >= 0")
     if not math.isfinite(a.ez) or a.ez <= 0:
         ap.error("--ez must be finite and positive")
-    if a.remember and a.history is None:
-        ap.error("--remember needs --history FILE")
+    if (a.remember or a.apply_review) and a.history is None:
+        ap.error("--remember and --apply_review need --history FILE")
     if a.history is not None and a.history.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa, a.out)}:
         ap.error("--history must be a separate file")
     if a.out.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa)}:
@@ -312,6 +349,9 @@ def main():
             raise ValueError("All rooms excluded. Check --exclude")
         rooms = [r for _, r in numbered]
         history = load_history(a.history)
+        applied = 0
+        if a.apply_review:
+            applied = remember(a.history, read_review(a.apply_review, lpd, oa), history, a.standard)
         rows = [calculate(r, i, lpd, oa, a.ez, history) for i, r in numbered]
         for row, r in zip(rows, rooms):
             sanity(row, r, a)
@@ -328,6 +368,9 @@ def main():
         a.out.parent.mkdir(parents=True, exist_ok=True)
         if a.out.suffix.lower() == ".xlsx":
             from workbook import write_book
+            a.review_lists = (list(lpd), list(oa))
+            a.review_candidates = {row["source_row"]: "; ".join(candidates(row["name"], lpd))
+                                   for row in rows if row["review"]}
             write_book(a, rows, FT2_PER_M2, LS_PER_CFM)
         else:
             with a.out.open("w", encoding="utf-8-sig", newline="") as f:
@@ -345,6 +388,8 @@ def main():
     used = sum(r["classified_by"].startswith("history") for r in rows)
     if a.history is not None:
         print(f"history: {used} rooms matched from {a.history}")
+    if a.apply_review:
+        print(f"review: {applied} confirmed rooms saved from {a.apply_review} -> {a.history}")
     if a.remember:
         print(f"remembered {saved} new or changed rooms -> {a.history}")
     for r in issues:

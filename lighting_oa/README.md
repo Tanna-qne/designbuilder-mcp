@@ -84,6 +84,21 @@ python lighting_oa.py 房间清单_v2.csv --out 结果_v2.xlsx --history 项目A
 - 历史里的类型如果当前 LPD 表没有（例如换了规范版本），该房间标 REVIEW，不会静默套用。
 - 历史文件是普通 CSV（name、space_type、oa_type、standard、confirmed_on），可以直接用 Excel 改。建议每个项目一个文件，不同规范版本不要混用。
 
+**在 Excel 里直接复核**
+
+```powershell
+# 1. 先输出 Excel，打开 Review Required 表
+python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_history.csv
+# 2. 在「Confirm space_type」「Confirm OA type」列用下拉框选类型，保存
+# 3. 把选择写进记忆库并重算（可以直接覆盖同一个 xlsx）
+python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_history.csv --apply_review 结果.xlsx
+```
+
+- 下拉选项来自当前的 LPD 表和新风表（隐藏的 Lists 表），不会选出表里没有的类型。手动输入不存在的类型时，`--apply_review` 会报错退出。
+- 「Keyword candidates」列出关键词指向的所有候选类型，「Current type」是导出时的分类。只确认 OA 类型时沿用当前类型。
+- 确认结果存进 `--history`，下一版图纸同名房间自动沿用。
+- 排风、缺系数这类问题选类型解决不了，仍需改输入或系数表。
+
 **工程合理性检查**
 
 参数都填对了，输入数据本身也可能有错。下面这些情况会标 REVIEW，`review` 列写 `check: ...`。阈值可以按项目调整，设为 0 关闭：
