@@ -2,5 +2,6 @@ ezdxf
 shapely>=2.1
 dragonfly-energy
 honeybee-energy
+honeybee-energy-standards
 honeybee-openstudio
 matplotlib

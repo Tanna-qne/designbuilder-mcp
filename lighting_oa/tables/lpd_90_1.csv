@@ -4,14 +4,14 @@ Office - open plan,open office;open plan;workstation;开放办公;办公区;工�
 Conference/meeting,conference;meeting;boardroom;会议;洽谈,,90.1 Table 9.6.1
 Corridor,corridor;hall;hallway;passage;走廊;过道;通道,,90.1 Table 9.6.1
 Lobby,lobby;reception;entrance;entry;foyer;大堂;前台;接待;门厅,,90.1 Table 9.6.1
-Restroom,toilet;wc;restroom;washroom;bath;toil;卫生间;厕所;洗手间,,90.1 Table 9.6.1
-Break room/pantry,pantry;break;tea;kitchenette;lounge;茶水;休息,,90.1 Table 9.6.1
-Storage,storage;store;closet;w.i.c;储藏;库房;仓库,,90.1 Table 9.6.1
-Electrical/mechanical,electrical;mechanical;mech;elec;server;it room;util;机房;配电;弱电;设备间,,90.1 Table 9.6.1
-Stairwell,stair;楼梯,,90.1 Table 9.6.1
-Copy/print,copy;print;复印;打印,,90.1 Table 9.6.1
+Restroom,toilet;wc;restroom;washroom;bath;bathroom;lavatory;toil;卫生间;厕所;洗手间,,90.1 Table 9.6.1
+Break room/pantry,pantry;break;break room;breakroom;tea;tea room;kitchenette;lounge;茶水;休息,,90.1 Table 9.6.1
+Storage,storage;store;storeroom;closet;w.i.c;储藏;库房;仓库,,90.1 Table 9.6.1
+Electrical/mechanical,electrical;mechanical;mech;elec;server;it room;util;utility;机房;配电;弱电;设备间,,90.1 Table 9.6.1
+Stairwell,stair;stairwell;staircase;楼梯,,90.1 Table 9.6.1
+Copy/print,copy;print;printing;printer;复印;打印,,90.1 Table 9.6.1
 Training/classroom,training;classroom;培训;教室,,90.1 Table 9.6.1
 Dining area,dining;cafeteria;canteen;餐厅;食堂,,90.1 Table 9.6.1
 Food preparation,kitchen;food prep;厨房,,90.1 Table 9.6.1
 Retail - sales area,sales;retail;shop;showroom;fitting;卖场;店铺;展厅;试衣,,90.1 Table 9.6.1
-Laboratory,lab;实验室,,90.1 Table 9.6.1
+Laboratory,lab;laboratory;实验室,,90.1 Table 9.6.1

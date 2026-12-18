@@ -48,6 +48,7 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(all(len(r["polygon_m"]) >= 4 for r in rooms))
         output = self.script("rooms_to_gbxml.py", path, "--out", self.out)
         self.assertIn("unconditioned", output.stdout)
+        self.assertIn("2019::MediumOffice::OpenOffice", output.stdout)
         xml = self.out / "dxf_model.xml"
         self.script("check_gbxml.py", xml)
         root = ET.parse(xml)
@@ -69,6 +70,18 @@ class PlanTests(unittest.TestCase):
         path.write_text('{"rooms":[{"name":"Office","polygon_m":[]}]}')
         self.script("rooms_to_gbxml.py", path, "--out", self.out, success=False)
         self.assertFalse((self.out / "dxf_model.xml").exists())
+
+    def test_check_gbxml_usage(self):
+        self.assertIn("Usage", self.script("check_gbxml.py", success=False).stderr)
+        bad = self.out / "bad.xml"
+        bad.write_text("<gbXML>")
+        self.assertIn("Cannot read", self.script("check_gbxml.py", bad, success=False).stderr)
+
+    def test_bad_manual_use(self):
+        path = self.out / "r.json"
+        path.write_text('{"rooms":[{"name":"Office","polygon_m":[[0,0],[5,0],[5,4],[0,4]]}]}')
+        self.script("rooms_to_gbxml.py", path, "--set", "Office=不存在", "--out", self.out,
+                    success=False)
 
 
 if __name__ == "__main__":

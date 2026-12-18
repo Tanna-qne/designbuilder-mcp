@@ -75,7 +75,7 @@ CSV 版只需要 Python 标准库。Excel 版有 Summary、Lighting、Outdoor Ai
 - 面积支持数字及 m²、m2、m^2、㎡、平方米。缺失、负值、非有限数和无法识别的输入会标为 REVIEW。CSV 的 source_row 从表头后第 2 行起计，JSON 从第 1 个房间起计。
 - 某项存在缺失时对应总计留空，其他有效列可独立汇总。可选的装灯功率或排风整列未提供时不做该项比较。部分填写时请核实其余房间，确认为零才填 0。Rp 为 0 时允许仅按面积计算。无效人数不会被默认密度替换。
 - `--strict` 仍输出待复核文件，但存在 REVIEW 时返回 1。命令参数或文件结构错误返回 2。CSV 的 TOTAL 行会标 INCOMPLETE。Excel 中检查 Review rows 列和 Review Required 表。
-- DXF 的 rooms.json 可能包含阳台等 gbXML 会排除的空间，请核实计算范围。照明表选用 area_m2，不使用 model_area_m2。
+- 输入 DXF 的 rooms.json 时，名称符合 `DECK|PORCH|COVERED|BALCONY|阳台|露台` 的房间默认排除（与 gbXML 导出一致），并逐条打印。用 `--exclude 正则` 修改，`--exclude ""` 关闭；CSV 输入默认不排除。照明表选用 area_m2，不使用 model_area_m2。
 - 可用 `python -m pip install XlsxWriter openpyxl` 后执行 `python test_lighting.py -v` 运行全部测试。测试数据为虚拟系数。
 
 **3. 打开 `结果.csv`（Excel 可以直接开）**，每一行都写了：
@@ -100,7 +100,7 @@ CSV 版只需要 Python 标准库。Excel 版有 Summary、Lighting、Outdoor Ai
 
 ## 限制
 
-- 自动归类靠关键词，**一定要看一眼 `classified_by` 列**，特别是名字含糊的房间
+- 自动归类靠关键词，**一定要看一眼 `classified_by` 列**，特别是名字含糊的房间。英文关键词按整词匹配（允许复数和紧跟的编号，如 `WC2`），所以 Collaboration 不会被当成 lab；中文关键词按包含匹配
 - 卫生间、复印间、厨房在 62.1 里主要算**排风**（Table 6.5），不是新风，表里有备注
 - 只做单个房间的 Voz；整个空调系统的新风量（考虑系统通风效率 Ev 的多区计算）没做
 - 90.1 的照明功率还可以有「额外允许值」（例如展示照明），没算进去

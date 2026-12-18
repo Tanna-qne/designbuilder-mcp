@@ -46,6 +46,8 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dxf.txt
 | `--height` | 层高（米） | 2.44 |
 | `--outdoor` | 名字符合就排除（阳台、门廊…） | `DECK\|PORCH\|COVERED\|BALCONY\|阳台\|露台` |
 | `--unconditioned` | 名字符合就不开空调（车库、设备间…） | `GARAGE\|车库\|设备` |
+| `--uses` | `keyword`：按房间名套 honeybee 2019 用途模板（`room_uses.py` 的离线关键词规则，不联网）；`generic`：全部用 `--program` | `keyword` |
+| `--set` | 手动指定用途，可重复，例如 `--set "Room_3=機房"`，用途名见 `room_uses.USES` | — |
 
 > 中国图纸单位一般是毫米：加 `--scale 0.001`，`--close`、`--wall_max` 也要按毫米给（例如 `--close 500 --wall_max 300 --line_buf 25`）。
 
@@ -71,5 +73,5 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dxf.txt
 - **开放式空间会合成一间**（厨房 + 客厅 + 餐厅）。从能耗角度通常可以接受，需要分开的话要手动切。
 - **窗户还是按窗墙比摆的**，没有按图纸上的窗位置放。
 - 只做单层；多层要每层分别跑，再按层高叠起来。
-- 房间用途统一用通用办公模板，之后可以接 `room_uses.py` 按房间名自动判断。
+- 房间用途按名称关键词判断（导出时会逐间打印用途和依据），认不出的用 `--program`。判断有误时用 `--set` 修正。需要 `honeybee-energy-standards` 提供 2019 模板。
 - 图层名称每家设计院都不一样，第一次用要先看图层，再调整 `--wall`、`--label` 参数。

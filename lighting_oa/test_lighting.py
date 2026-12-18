@@ -99,6 +99,31 @@ class LightingTests(unittest.TestCase):
         self.assertEqual(formulas["Outdoor Air"]["L2"].data_type, "f")
         self.assertEqual(formulas["Lighting"]["H2"].data_type, "f")
 
+    def test_keywords_match_whole_words(self):
+        sys.path.insert(0, str(HERE))
+        from lighting_oa import classify, table
+        lpd = table(HERE / "tables/lpd_90_1.csv", "keywords", "lpd_w_per_ft2")
+        cases = [("Collaboration Room", ""), ("Teaching Room", ""), ("Steam Room", ""),
+                 ("Selection Room", ""), ("Restore Area", ""), ("Breakout Space", ""),
+                 ("Tea Room", "Break room/pantry"), ("Lab 2", "Laboratory"),
+                 ("Laboratory", "Laboratory"), ("Offices", "Office - enclosed"),
+                 ("WC2", "Restroom"), ("Bathroom", "Restroom"), ("Toil.", "Restroom"),
+                 ("Utility", "Electrical/mechanical"), ("Open Office 1F", "Office - open plan"),
+                 ("经理办公室", "Office - enclosed"), ("男卫生间", "Restroom")]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(classify(name, lpd)[0], expected)
+
+    def test_dxf_outdoor_rooms_excluded(self):
+        data = [dict(name="Office", area_m2=100, people=10), dict(name="DECK", area_m2=30)]
+        rows = self.run_tool(data)
+        self.assertEqual([r["name"] for r in rows], ["Office", "TOTAL"])
+        self.assertEqual(float(rows[-1]["area_m2"]), 100)
+        rows = self.run_tool(data, "--exclude", "", "--strict", status=1)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1]["source_row"], "2")
+        self.run_tool(data, "--exclude", "(", status=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,17 @@
-"""Inspect exported spaces and adjacency references (not full XSD validation)."""
+"""Inspect exported spaces and adjacency references (not full XSD validation).
+
+Usage: python check_gbxml.py model.xml
+"""
 from collections import Counter
 from xml.etree import ElementTree as ET
 import sys
 
-root = ET.parse(sys.argv[1]).getroot()
+if len(sys.argv) != 2:
+    sys.exit("Usage: python check_gbxml.py model.xml")
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except (OSError, ET.ParseError) as exc:
+    sys.exit(f"Cannot read gbXML {sys.argv[1]}: {exc}")
 spaces = root.findall(".//{*}Space")
 ids = {s.get("id") for s in spaces}
 if not spaces or None in ids or len(ids) != len(spaces):

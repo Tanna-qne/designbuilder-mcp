@@ -18,6 +18,10 @@ from honeybee.boundarycondition import boundary_conditions as bcs
 from honeybee.facetype import Wall
 from honeybee.typing import clean_string
 
+# room_uses.py lives in the repo root; keyword rules only (offline, nothing leaves the machine).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from room_uses import USES, keyword_uses  # noqa: E402
+
 ap = argparse.ArgumentParser()
 ap.add_argument("rooms_json")
 ap.add_argument("--height", type=float, default=2.44)
@@ -25,9 +29,21 @@ ap.add_argument("--wwr", type=float, default=0.15)
 ap.add_argument("--outdoor", default=r"DECK|PORCH|COVERED|BALCONY|阳台|露台")
 ap.add_argument("--unconditioned", default=r"GARAGE|车库|设备")
 ap.add_argument("--name", default="dxf_model")
-ap.add_argument("--program", default="Generic Office Program")
+ap.add_argument("--program", default="Generic Office Program",
+                help="program for rooms without a detected use (or all rooms with --uses generic)")
+ap.add_argument("--uses", choices=("keyword", "generic"), default="keyword",
+                help="keyword: pick a honeybee 2019 program from the room name (room_uses.py rules); "
+                     "generic: use --program for every conditioned room")
+ap.add_argument("--set", action="append", default=[], metavar="ROOM=USE",
+                help="manual use for a room name, repeatable. USE is a key of room_uses.USES")
 ap.add_argument("--out", default="out")
 a = ap.parse_args()
+manual = {}
+for s in a.set:
+    n, _, u = s.rpartition("=")
+    if not n.strip() or u.strip() not in USES:
+        ap.error(f"--set {s!r}: USE must be one of {'、'.join(USES)}")
+    manual[n.strip()] = u.strip()
 
 if not math.isfinite(a.height) or a.height <= 0 or not 0 <= a.wwr < 1:
     ap.error("Require positive --height and 0 <= --wwr < 1")
@@ -94,13 +110,37 @@ for room in hb_rooms:
             f.apertures_by_ratio(a.wwr, 0.01)
 
 model = Model(a.name, hb_rooms, units="Meters", tolerance=0.01, angle_tolerance=1)
-# HVAC only for conditioned rooms (ideal air) so the gbXML carries the flag
+# Program per room from its name, HVAC (ideal air) only for conditioned rooms.
 from honeybee_energy.lib.programtypes import program_type_by_identifier
-prog = program_type_by_identifier(a.program)
+names = [r.display_name for r in hb_rooms]
+for n in manual:
+    if n not in names:
+        print(f"WARNING: --set room not found: {n}", file=sys.stderr)
+auto, btype = keyword_uses([{"name": n} for n in names]) if a.uses == "keyword" else ({}, "")
+print(f"room uses ({a.uses}{': ' + btype if btype else ''}):")
+programs = {}
 for room in hb_rooms:
+    n = room.display_name
+    if n in manual:
+        use, why = manual[n], "manual"
+    elif n in auto:
+        use, why = auto[n]["use"], auto[n]["reason"]
+    else:
+        use, why = None, "--program"
+    if use == "無空調":
+        room.user_data["conditioned"] = False
+    room.user_data.update(use=use, use_reason=why)
+    ident = "unconditioned"
     if room.user_data["conditioned"]:
-        room.properties.energy.program_type = prog
+        ident = (USES[use][0] if use else None) or a.program
+        if ident not in programs:
+            try:
+                programs[ident] = program_type_by_identifier(ident)
+            except Exception as ex:
+                ap.error(f"Unknown program {ident!r} for {n}: {ex}")
+        room.properties.energy.program_type = programs[ident]
         room.properties.energy.add_default_ideal_air()
+    print(f"  {n:40s} {use or 'generic':6s} -> {ident}  ({why})")
 
 errors = model.check_all(raise_exception=False)
 if errors:

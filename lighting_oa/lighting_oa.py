@@ -15,6 +15,8 @@ COLS = ("name area_m2 area_ft2 space_type classified_by lpd_w_ft2 lpd_w_m2 "
         "vbz_cfm ez voz_cfm voz_l_s oa_type floor system exhaust_rate_cfm "
         "exhaust_units exhaust_cfm source_row status review").split()
 TOTALS = ("area_m2", "allowance_w", "installed_w", "voz_cfm", "voz_l_s", "exhaust_cfm")
+# Same default as dxf_import/rooms_to_gbxml.py --outdoor, so both outputs cover the same rooms.
+OUTDOOR = r"DECK|PORCH|COVERED|BALCONY|阳台|露台"
 
 
 def read_csv(path, required):
@@ -42,10 +44,20 @@ def table(path, *fields):
     return result
 
 
+def keyword_hit(kw, name):
+    """Latin keywords match whole words (plural s/es and trailing room numbers allowed),
+    so "lab" no longer hits "Collaboration" and "tea" no longer hits "Teaching".
+    Keywords without Latin letters (Chinese) still match as substrings."""
+    if not re.search(r"[a-z]", kw):
+        return kw in name
+    return re.search(rf"(?<![a-z]){re.escape(kw)}(?:e?s)?(?![a-z])", name) is not None
+
+
 def classify(name, lpd):
+    folded = name.casefold()
     matches = [(len(kw), st, kw) for st, row in lpd.items()
                for word in row["keywords"].split(";")
-               if (kw := word.strip().casefold()) and kw in name.casefold()]
+               if (kw := word.strip().casefold()) and keyword_hit(kw, folded)]
     if not matches:
         return "", "NOT MATCHED"
     size, st, kw = max(matches, key=lambda m: m[0])
@@ -163,6 +175,9 @@ def main():
     ap.add_argument("--ez", type=float, default=0.8)
     ap.add_argument("--out", type=Path, default=Path("lighting_oa_result.csv"))
     ap.add_argument("--strict", action="store_true", help="exit 1 after writing if review is required")
+    ap.add_argument("--exclude", default=None,
+                    help="regex of room names left out (balconies, porches). Default: DXF outdoor "
+                         "names for .json input, none for CSV. Use '' to disable")
     a = ap.parse_args()
     if not math.isfinite(a.ez) or a.ez <= 0:
         ap.error("--ez must be finite and positive")
@@ -181,7 +196,19 @@ def main():
             rooms = read_csv(a.rooms, ("name", "area_m2"))
         if not isinstance(rooms, list) or not rooms or not all(isinstance(r, dict) for r in rooms):
             raise ValueError("Expected a non-empty room list")
-        rows = [calculate(r, i, lpd, oa, a.ez) for i, r in enumerate(rooms, 1 if is_json else 2)]
+        pattern = OUTDOOR if a.exclude is None and is_json else (a.exclude or "")
+        try:
+            skip = re.compile(pattern, re.I) if pattern else None
+        except re.error as exc:
+            raise ValueError(f"Invalid --exclude: {exc}")
+        numbered = list(enumerate(rooms, 1 if is_json else 2))
+        is_out = lambda r: bool(skip and skip.search(field(r, "name")))
+        excluded = [(i, field(r, "name")) for i, r in numbered if is_out(r)]
+        numbered = [(i, r) for i, r in numbered if not is_out(r)]
+        if not numbered:
+            raise ValueError("All rooms excluded. Check --exclude")
+        rooms = [r for _, r in numbered]
+        rows = [calculate(r, i, lpd, oa, a.ez) for i, r in numbered]
         for key, inputs in (("installed_w", ("installed_w",)),
                             ("exhaust_cfm", ("exhaust_rate_cfm", "exhaust_units"))):
             if any(field(r, k) for r in rooms for k in inputs):
@@ -206,6 +233,8 @@ def main():
         ap.error(str(exc))
     issues = [r for r in rows if r["review"]]
     print(f"{len(rows)} rooms, {len(issues)} require review -> {a.out}")
+    for i, name in excluded:
+        print(f"excluded {i} {name} (matches --exclude, not in totals)")
     for r in issues:
         print(f"{r['source_row']} {r['name']}: {r['review']}", file=sys.stderr)
     if issues and a.strict:
