@@ -200,6 +200,35 @@ def calculate(r, index, lpd, oa, default_ez, history=None):
                 source_row=index, status="REVIEW" if errors else "OK", review=" | ".join(errors))
 
 
+def sanity(row, r, a):
+    """Plausibility checks on user input. Each hit marks the row REVIEW with the reason.
+    A limit of 0 disables that check. Estimated (default density) people are not checked."""
+    notes = []
+    area, people = row["area_m2"], row["people"]
+    if area and people and row["people_from"] == "given":
+        density = people / area
+        if a.max_density and density > a.max_density:
+            notes.append(f"check: {density:.2f} people/m2 > {a.max_density}")
+        if a.min_density and density < a.min_density:
+            notes.append(f"check: {density:.3f} people/m2 < {a.min_density}")
+    if a.max_lpd_ratio and row["installed_w"] and row["allowance_w"] and \
+            row["installed_w"] > a.max_lpd_ratio * row["allowance_w"]:
+        notes.append(f"check: installed > {a.max_lpd_ratio}x allowance")
+    if a.max_area and area and area > a.max_area:
+        notes.append(f"check: area {area:g} m2 > {a.max_area}, ft2 entered as m2?")
+    model = field(r, "model_area_m2")
+    try:
+        model = float(model) if model else None
+    except ValueError:
+        model = None
+    if a.area_diff and area and model and math.isfinite(model) and model > 0 \
+            and abs(model - area) / area > a.area_diff:
+        notes.append(f"check: model_area_m2 {model:g} differs from area_m2 by >{a.area_diff:.0%}")
+    if notes:
+        row["status"] = "REVIEW"
+        row["review"] = " | ".join(filter(None, [row["review"], *notes]))
+
+
 def summary(rows):
     total = {"name": "TOTAL"}
     for key in TOTALS:
@@ -238,7 +267,17 @@ def main():
     ap.add_argument("--remember", action="store_true",
                     help="append rooms with a hand-typed space_type to --history")
     ap.add_argument("--standard", default="", help="label saved with remembered rooms, e.g. 90.1-2019/62.1-2016")
+    g = ap.add_argument_group("plausibility checks (0 disables)")
+    g.add_argument("--max_density", type=float, default=1.0, help="given people per m2, upper")
+    g.add_argument("--min_density", type=float, default=0.02, help="given people per m2, lower (people>0)")
+    g.add_argument("--max_lpd_ratio", type=float, default=3.0, help="installed / allowance")
+    g.add_argument("--max_area", type=float, default=5000.0, help="m2 for a single room")
+    g.add_argument("--area_diff", type=float, default=0.15, help="relative area_m2 vs model_area_m2 (DXF)")
     a = ap.parse_args()
+    for key in ("max_density", "min_density", "max_lpd_ratio", "max_area", "area_diff"):
+        v = getattr(a, key)
+        if not math.isfinite(v) or v < 0:
+            ap.error(f"--{key} must be finite and >= 0")
     if not math.isfinite(a.ez) or a.ez <= 0:
         ap.error("--ez must be finite and positive")
     if a.remember and a.history is None:
@@ -274,6 +313,8 @@ def main():
         rooms = [r for _, r in numbered]
         history = load_history(a.history)
         rows = [calculate(r, i, lpd, oa, a.ez, history) for i, r in numbered]
+        for row, r in zip(rows, rooms):
+            sanity(row, r, a)
         for key, inputs in (("installed_w", ("installed_w",)),
                             ("exhaust_cfm", ("exhaust_rate_cfm", "exhaust_units"))):
             if any(field(r, k) for r in rooms for k in inputs):

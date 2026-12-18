@@ -145,6 +145,22 @@ class LightingTests(unittest.TestCase):
         self.assertIn("history type", rows[0]["review"])
         self.run_tool("name,area_m2\nOffice,5\n", "--remember", status=2)
 
+    def test_plausibility_checks(self):
+        rows = self.run_tool("name,area_m2,people,installed_w\nOffice,10,50,10\nOffice 2,100,1,100\n"
+                             "Office 3,100,10,5000\nOffice 4,20000,10,100\nOffice 5,100,0,100\n",
+                             "--strict", status=1)
+        self.assertIn("people/m2 > 1", rows[0]["review"])
+        self.assertIn("people/m2 < 0.02", rows[1]["review"])
+        self.assertIn("allowance", rows[2]["review"])
+        self.assertIn("ft2 entered", rows[3]["review"])
+        self.assertEqual(rows[4]["review"], "")
+        rows = self.run_tool([dict(name="Office", area_m2=100, model_area_m2=130, people=10)],
+                             "--strict", status=1)
+        self.assertIn("model_area_m2", rows[0]["review"])
+        rows = self.run_tool("name,area_m2,people\nOffice,10,50\n", "--max_density", "0")
+        self.assertEqual(rows[0]["status"], "OK")
+        self.run_tool("name,area_m2\nOffice,5\n", "--area_diff", "-1", status=2)
+
 
 if __name__ == "__main__":
     unittest.main()
