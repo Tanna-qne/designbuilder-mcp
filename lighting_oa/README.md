@@ -153,6 +153,8 @@ python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_histo
 
 **去哪查**：ASHRAE 官网有 90.1 和 62.1 的**免费只读版**（Read-only versions of ASHRAE Standards，注册免费账号就能在线看）。公司里一般也有正式版，问同事要。
 
+逐行对照清单见 [tables/FILL_CHECKLIST.md](tables/FILL_CHECKLIST.md)：去标准的哪张表、哪一行、抄哪一列、单位是什么。
+
 填一次以后就能一直用。建议按版本存成不同文件（例如 `lpd_90_1_2010.csv`），运行时用 `--lpd`、`--oa` 指定。
 
 ## 限制
