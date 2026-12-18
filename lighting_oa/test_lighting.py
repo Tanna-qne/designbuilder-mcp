@@ -161,6 +161,26 @@ class LightingTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "OK")
         self.run_tool("name,area_m2\nOffice,5\n", "--area_diff", "-1", status=2)
 
+    def test_exhaust_from_drawing(self):
+        (self.root / "oa_x.csv").write_text(
+            "space_type,rp_cfm_per_person,ra_cfm_per_ft2,default_people_per_1000ft2,source_note\n"
+            "Office,5,0.1,10,\nHall,0,0.1,,check exhaust\n")
+        (self.root / "fx.csv").write_text("room,toilet,urinal,lavatory\nWC,2,1,3\nOffice,0,0,0\n"
+                                          "(outside rooms),1,0,0\n")
+        data = ("name,area_m2,space_type,people,exhaust_rate_cfm,exhaust_units\nWC,10,Hall,,,\n"
+                "Office,20,,2,,\nWC 2,5,Hall,,,\nWC 3,5,Hall,,10,4\n")
+        rows = self.run_tool(data, "--oa", "oa_x.csv", "--fixtures", "fx.csv",
+                             "--exhaust_rate", "50", "--strict", status=1)
+        self.assertEqual(float(rows[0]["exhaust_units"]), 3)
+        self.assertEqual(float(rows[0]["exhaust_cfm"]), 150)
+        self.assertIn("toilet 2", rows[0]["exhaust_from"])
+        self.assertEqual((rows[1]["status"], float(rows[1]["exhaust_cfm"])), ("OK", 0))
+        self.assertIn("no exhaust fixtures", rows[2]["review"])
+        self.assertEqual((rows[3]["exhaust_from"], float(rows[3]["exhaust_cfm"])), ("input", 40))
+        rows = self.run_tool(data, "--oa", "oa_x.csv", "--fixtures", "fx.csv", "--strict", status=1)
+        self.assertIn("exhaust_rate_cfm", rows[0]["review"])
+        self.run_tool(data, "--exhaust_rate", "5", status=2)
+
     @unittest.skipUnless(find_spec("openpyxl") and find_spec("xlsxwriter"), "optional Excel dependencies")
     def test_excel_review_roundtrip(self):
         import openpyxl

@@ -84,6 +84,20 @@ python lighting_oa.py 房间清单_v2.csv --out 结果_v2.xlsx --history 项目A
 - 历史里的类型如果当前 LPD 表没有（例如换了规范版本），该房间标 REVIEW，不会静默套用。
 - 历史文件是普通 CSV（name、space_type、oa_type、standard、confirmed_on），可以直接用 Excel 改。建议每个项目一个文件，不同规范版本不要混用。
 
+**排风器具数直接从图纸读**
+
+```powershell
+# 1. 从 CAD 统计每间房的洁具（见 dxf_import/README.md）
+python ..\dxf_import\dxf_fixtures.py 平面图.dxf --rooms out\rooms.json --out out
+# 2. 计算时带上统计结果和每件器具的排风量（按项目核定，例如 62.1 Table 6.5 的依据）
+python lighting_oa.py out\rooms.json --out 结果.xlsx --fixtures out\fixtures_by_room.csv --exhaust_rate 50
+```
+
+- 默认数马桶和小便器（`--exhaust_fixtures toilet,urinal`，可改成别的类型，逗号分隔）。房间按名称对应，最好用同一份 `rooms.json`。
+- 输入里已经手填排风的房间以手填为准。`exhaust_from` 列写明来源：`drawing: toilet 2, urinal 1`、`drawing: none` 或 `input`。
+- 需要排风的空间类型（系数表备注含 exhaust）在图纸里一件器具都没找到时，标 REVIEW，不会当成 0。图纸里有器具、但对不上输入房间的，会打印警告。
+- 没给 `--exhaust_rate` 时，有器具的房间会提示缺 `exhaust_rate_cfm`。
+
 **在 Excel 里直接复核**
 
 ```powershell

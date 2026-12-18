@@ -14,7 +14,7 @@ LS_PER_CFM = 0.471947
 COLS = ("name area_m2 area_ft2 space_type classified_by lpd_w_ft2 lpd_w_m2 "
         "allowance_w installed_w lighting_ok people people_from rp_cfm_p ra_cfm_ft2 "
         "vbz_cfm ez voz_cfm voz_l_s oa_type floor system exhaust_rate_cfm "
-        "exhaust_units exhaust_cfm source_row status review").split()
+        "exhaust_units exhaust_cfm exhaust_from source_row status review").split()
 TOTALS = ("area_m2", "allowance_w", "installed_w", "voz_cfm", "voz_l_s", "exhaust_cfm")
 # Same default as dxf_import/rooms_to_gbxml.py --outdoor, so both outputs cover the same rooms.
 OUTDOOR = r"DECK|PORCH|COVERED|BALCONY|阳台|露台"
@@ -99,6 +99,26 @@ def read_review(path, lpd, oa):
             raise ValueError(f"{path}: {name}: OA type {ot!r} not in OA table")
         out.append(dict(name=name, space_type=st, oa_type=ot))
     return out
+
+
+def load_fixtures(path, kinds):
+    """fixtures_by_room.csv from dxf_import/dxf_fixtures.py -> {room: (count, description)}."""
+    result = {}
+    for r in read_csv(path, ("room",)):
+        total, parts = 0, []
+        for k in kinds:
+            raw = r.get(k) or "0"
+            try:
+                v = int(raw)
+            except ValueError:
+                v = -1
+            if v < 0:
+                raise ValueError(f"{path}: {r['room']}: invalid {k}={raw!r}")
+            total += v
+            if v:
+                parts.append(f"{k} {v}")
+        result[r["room"]] = (total, ", ".join(parts))
+    return result
 
 
 HISTORY_COLS = ("name", "space_type", "oa_type", "standard", "confirmed_on")
@@ -304,6 +324,13 @@ def main():
     ap.add_argument("--apply_review", type=Path, default=None,
                     help="earlier .xlsx result: save types confirmed in its Review Required sheet "
                          "to --history, then recalculate")
+    ap.add_argument("--fixtures", type=Path, default=None,
+                    help="fixtures_by_room.csv from dxf_fixtures.py: exhaust units come from the drawing "
+                         "for rooms without typed exhaust inputs")
+    ap.add_argument("--exhaust_fixtures", default="toilet,urinal",
+                    help="fixture types counted as exhaust units (comma separated)")
+    ap.add_argument("--exhaust_rate", type=float, default=None,
+                    help="cfm per counted fixture, project-specific (e.g. 62.1 Table 6.5 basis)")
     g = ap.add_argument_group("plausibility checks (0 disables)")
     g.add_argument("--max_density", type=float, default=1.0, help="given people per m2, upper")
     g.add_argument("--min_density", type=float, default=0.02, help="given people per m2, lower (people>0)")
@@ -317,6 +344,10 @@ def main():
             ap.error(f"--{key} must be finite and >= 0")
     if not math.isfinite(a.ez) or a.ez <= 0:
         ap.error("--ez must be finite and positive")
+    if a.exhaust_rate is not None and (not math.isfinite(a.exhaust_rate) or a.exhaust_rate < 0):
+        ap.error("--exhaust_rate must be finite and >= 0")
+    if a.exhaust_rate is not None and a.fixtures is None:
+        ap.error("--exhaust_rate needs --fixtures")
     if (a.remember or a.apply_review) and a.history is None:
         ap.error("--remember and --apply_review need --history FILE")
     if a.history is not None and a.history.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa, a.out)}:
@@ -348,12 +379,38 @@ def main():
         if not numbered:
             raise ValueError("All rooms excluded. Check --exclude")
         rooms = [r for _, r in numbered]
+        # Exhaust units from the drawing. Typed inputs always win; a room absent from the
+        # fixture file has none drawn (the file covers the whole plan).
+        sources = ["input" if field(r, "exhaust_rate_cfm") or field(r, "exhaust_units") else ""
+                   for r in rooms]
+        unmatched = []
+        if a.fixtures:
+            kinds = [k.strip() for k in a.exhaust_fixtures.split(",") if k.strip()]
+            if not kinds:
+                raise ValueError("--exhaust_fixtures is empty")
+            fx = load_fixtures(a.fixtures, kinds)
+            names = {field(r, "name") for r in rooms}
+            unmatched = [n for n, (c, _) in fx.items() if c and n not in names]
+            for k, r in enumerate(rooms):
+                if sources[k]:
+                    continue
+                count, desc = fx.get(field(r, "name"), (0, ""))
+                r["exhaust_units"] = str(count)
+                if count == 0:
+                    r["exhaust_rate_cfm"] = "0"
+                elif a.exhaust_rate is not None:
+                    r["exhaust_rate_cfm"] = str(a.exhaust_rate)
+                sources[k] = f"drawing: {desc}" if count else "drawing: none"
         history = load_history(a.history)
         applied = 0
         if a.apply_review:
             applied = remember(a.history, read_review(a.apply_review, lpd, oa), history, a.standard)
         rows = [calculate(r, i, lpd, oa, a.ez, history) for i, r in numbered]
-        for row, r in zip(rows, rooms):
+        for row, r, src in zip(rows, rooms, sources):
+            row["exhaust_from"] = src
+            if src == "drawing: none" and "exhaust" in field(oa.get(row["oa_type"], {}), "source_note").casefold():
+                row["status"] = "REVIEW"
+                row["review"] = " | ".join(filter(None, [row["review"], "no exhaust fixtures found in drawing"]))
             sanity(row, r, a)
         for key, inputs in (("installed_w", ("installed_w",)),
                             ("exhaust_cfm", ("exhaust_rate_cfm", "exhaust_units"))):
@@ -388,6 +445,13 @@ def main():
     used = sum(r["classified_by"].startswith("history") for r in rows)
     if a.history is not None:
         print(f"history: {used} rooms matched from {a.history}")
+    if a.fixtures:
+        drawn = sum(s.startswith("drawing: ") and s != "drawing: none" for s in sources)
+        print(f"fixtures: exhaust units from drawing for {drawn} rooms ({a.exhaust_fixtures})")
+        if drawn and a.exhaust_rate is None:
+            print("  no --exhaust_rate: those rooms need exhaust_rate_cfm", file=sys.stderr)
+        for n in unmatched:
+            print(f"  WARNING: fixtures in {n!r} not matched to any input room", file=sys.stderr)
     if a.apply_review:
         print(f"review: {applied} confirmed rooms saved from {a.apply_review} -> {a.history}")
     if a.remember:
