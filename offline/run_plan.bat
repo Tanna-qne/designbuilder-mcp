@@ -30,7 +30,6 @@ goto :args
 
 :go
 for /f %%T in ('"%PY%" -c "import datetime;print(datetime.datetime.now().strftime('%%Y%%m%%d_%%H%%M'))"') do set "STAMP=%%T"
-set "OUT=%~dp1%~n1_%STAMP%"
 for %%D in ("%DXF%") do set "OUT=%%~dpnD_%STAMP%"
 mkdir "%OUT%" 2>nul
 echo Output: %OUT%
