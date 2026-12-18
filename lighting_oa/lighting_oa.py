@@ -1,6 +1,7 @@
 """Offline room lighting and outdoor air worksheet. Project coefficients required."""
 import argparse
 import csv
+from datetime import date
 import json
 import math
 from pathlib import Path
@@ -66,6 +67,50 @@ def classify(name, lpd):
     return st, f'keyword "{kw}"'
 
 
+HISTORY_COLS = ("name", "space_type", "oa_type", "standard", "confirmed_on")
+
+
+def history_key(name):
+    """Case/space-insensitive, trailing room numbers dropped: Focus Room 1 == focus room."""
+    s = " ".join(name.casefold().split())
+    return re.sub(r"[\s_#-]*\d+[a-z]?$", "", s) or s
+
+
+def load_history(path):
+    """Project file of manually confirmed rooms. Later rows win (newest confirmation)."""
+    if path is None or not path.exists():
+        return {}
+    result = {}
+    for r in read_csv(path, ("name", "space_type")):
+        if r["name"] and r["space_type"]:
+            result[history_key(r["name"])] = r
+    return result
+
+
+def remember(path, rooms, history, standard):
+    """Append rooms whose space_type was typed by hand. Identical entries are skipped."""
+    new = []
+    for r in rooms:
+        name, st, oa_type = field(r, "name"), field(r, "space_type"), field(r, "oa_type")
+        if not name or not st:
+            continue
+        old = history.get(history_key(name))
+        if old and field(old, "space_type") == st and field(old, "oa_type") == oa_type:
+            continue
+        entry = dict(name=name, space_type=st, oa_type=oa_type, standard=standard,
+                     confirmed_on=date.today().isoformat())
+        history[history_key(name)] = entry
+        new.append(entry)
+    if new:
+        exists = path.exists() and path.stat().st_size > 0
+        with path.open("a", encoding="utf-8" if exists else "utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=HISTORY_COLS)
+            if not exists:
+                w.writeheader()
+            w.writerows({k: csv_value(v) for k, v in e.items()} for e in new)
+    return len(new)
+
+
 def field(row, key):
     v = row.get(key)
     return "" if v is None else str(v).strip()
@@ -86,7 +131,7 @@ def number(raw, label, errors, *, positive=False, optional=False):
     return None
 
 
-def calculate(r, index, lpd, oa, default_ez):
+def calculate(r, index, lpd, oa, default_ez, history=None):
     errors = []
     name = field(r, "name")
     if not name:
@@ -95,10 +140,20 @@ def calculate(r, index, lpd, oa, default_ez):
     area = number(raw, "area_m2", errors, positive=True)
     ft = area * FT2_PER_M2 if area is not None else None
     st = field(r, "space_type")
-    st, how = (st, "manual") if st else classify(name, lpd)
+    # Priority: typed in this input > confirmed earlier (history) > keyword rules.
+    hist = (history or {}).get(history_key(name)) if name and not st else None
+    if st:
+        how = "manual"
+    elif hist:
+        st = hist["space_type"]
+        how = f'history "{hist["name"]}" {field(hist, "confirmed_on")}'.strip()
+        if st not in lpd:
+            errors.append(f"history type {st!r} not in LPD table - update history or set space_type")
+    else:
+        st, how = classify(name, lpd)
     if not st:
         errors.append(how + " - set space_type")
-    oa_type = field(r, "oa_type") or st
+    oa_type = field(r, "oa_type") or (field(hist, "oa_type") if hist else "") or st
     light = lpd.get(st, {})
     air = oa.get(oa_type, {})
     lp = number(field(light, "lpd_w_per_ft2"), "LPD", errors)
@@ -178,9 +233,18 @@ def main():
     ap.add_argument("--exclude", default=None,
                     help="regex of room names left out (balconies, porches). Default: DXF outdoor "
                          "names for .json input, none for CSV. Use '' to disable")
+    ap.add_argument("--history", type=Path, default=None,
+                    help="project CSV of manually confirmed room types, reused for matching names")
+    ap.add_argument("--remember", action="store_true",
+                    help="append rooms with a hand-typed space_type to --history")
+    ap.add_argument("--standard", default="", help="label saved with remembered rooms, e.g. 90.1-2019/62.1-2016")
     a = ap.parse_args()
     if not math.isfinite(a.ez) or a.ez <= 0:
         ap.error("--ez must be finite and positive")
+    if a.remember and a.history is None:
+        ap.error("--remember needs --history FILE")
+    if a.history is not None and a.history.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa, a.out)}:
+        ap.error("--history must be a separate file")
     if a.out.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa)}:
         ap.error("Choose a separate output file")
     if a.out.suffix.lower() not in (".csv", ".xlsx"):
@@ -208,7 +272,8 @@ def main():
         if not numbered:
             raise ValueError("All rooms excluded. Check --exclude")
         rooms = [r for _, r in numbered]
-        rows = [calculate(r, i, lpd, oa, a.ez) for i, r in numbered]
+        history = load_history(a.history)
+        rows = [calculate(r, i, lpd, oa, a.ez, history) for i, r in numbered]
         for key, inputs in (("installed_w", ("installed_w",)),
                             ("exhaust_cfm", ("exhaust_rate_cfm", "exhaust_units"))):
             if any(field(r, k) for r in rooms for k in inputs):
@@ -229,12 +294,18 @@ def main():
                 w.writeheader()
                 for row in [*rows, summary(rows)]:
                     w.writerow({k: csv_value(v) for k, v in row.items()})
+        saved = remember(a.history, rooms, history, a.standard) if a.remember else 0
     except (ValueError, OSError, csv.Error, ImportError) as exc:
         ap.error(str(exc))
     issues = [r for r in rows if r["review"]]
     print(f"{len(rows)} rooms, {len(issues)} require review -> {a.out}")
     for i, name in excluded:
         print(f"excluded {i} {name} (matches --exclude, not in totals)")
+    used = sum(r["classified_by"].startswith("history") for r in rows)
+    if a.history is not None:
+        print(f"history: {used} rooms matched from {a.history}")
+    if a.remember:
+        print(f"remembered {saved} new or changed rooms -> {a.history}")
     for r in issues:
         print(f"{r['source_row']} {r['name']}: {r['review']}", file=sys.stderr)
     if issues and a.strict:

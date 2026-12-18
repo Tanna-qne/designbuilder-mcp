@@ -124,6 +124,27 @@ class LightingTests(unittest.TestCase):
         self.assertEqual(rows[1]["source_row"], "2")
         self.run_tool(data, "--exclude", "(", status=2)
 
+    def test_history_memory(self):
+        hist = self.root / "history.csv"
+        confirmed = "name,area_m2,space_type,people\nFocus Room 1,10,Office,1\n"
+        self.run_tool(confirmed, "--history", "history.csv", "--remember")
+        self.run_tool(confirmed, "--history", "history.csv", "--remember")
+        self.assertEqual(len(hist.read_text(encoding="utf-8-sig").splitlines()), 2)
+        rows = self.run_tool("name,area_m2,people\nFocus Room 2,12,1\nfocus  room,8,1\n"
+                             "Hall,5,\n", "--history", "history.csv")
+        self.assertEqual([r["space_type"] for r in rows[:3]], ["Office", "Office", "Hall"])
+        self.assertTrue(rows[0]["classified_by"].startswith('history "Focus Room 1"'))
+        self.assertTrue(rows[2]["classified_by"].startswith("keyword"))
+        rows = self.run_tool("name,area_m2,space_type,people\nFocus Room 3,5,Hall,\n",
+                             "--history", "history.csv")
+        self.assertEqual(rows[0]["classified_by"], "manual")
+        with hist.open("a", encoding="utf-8") as f:
+            f.write("Ghost,Missing Type,,,\n")
+        rows = self.run_tool("name,area_m2,people\nGhost,5,1\n", "--history", "history.csv",
+                             "--strict", status=1)
+        self.assertIn("history type", rows[0]["review"])
+        self.run_tool("name,area_m2\nOffice,5\n", "--remember", status=2)
+
 
 if __name__ == "__main__":
     unittest.main()

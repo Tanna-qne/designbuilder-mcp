@@ -70,6 +70,20 @@ CSV 版只需要 Python 标准库。Excel 版有 Summary、Lighting、Outdoor Ai
 | `floor`、`system` | Excel 分别按楼层、系统汇总房间数据。Voz 之和不代表系统进风量 |
 | `exhaust_rate_cfm`、`exhaust_units` | 每单位排风量乘数量，例如每器具 cfm × 器具数。项目自行核定计量依据，不会从新风参数推算排风 |
 
+**纠错记忆库（人工确认过的房间自动套用）**
+
+```powershell
+# 第一次：在房间清单的 space_type 列手填确认结果，加 --remember 记下来
+python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_history.csv --remember --standard "90.1-2019/62.1-2016"
+# 之后：同一项目再跑，同名房间自动沿用
+python lighting_oa.py 房间清单_v2.csv --out 结果_v2.xlsx --history 项目A_history.csv
+```
+
+- 判断顺序：本次手填 `space_type` > 历史记录 > 关键词。按历史归类的房间在 `classified_by` 列显示 `history "原房间名" 确认日期`。
+- 名称比对忽略大小写、多余空格和结尾编号：`Focus Room 1`、`Focus Room 2`、`focus room` 视为同一名称。同名多条时以最后一条为准。
+- 历史里的类型如果当前 LPD 表没有（例如换了规范版本），该房间标 REVIEW，不会静默套用。
+- 历史文件是普通 CSV（name、space_type、oa_type、standard、confirmed_on），可以直接用 Excel 改。建议每个项目一个文件，不同规范版本不要混用。
+
 **结果检查**
 
 - 面积支持数字及 m²、m2、m^2、㎡、平方米。缺失、负值、非有限数和无法识别的输入会标为 REVIEW。CSV 的 source_row 从表头后第 2 行起计，JSON 从第 1 个房间起计。
