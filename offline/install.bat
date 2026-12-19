@@ -23,8 +23,13 @@ if not exist "%ROOT%\.venv\Scripts\python.exe" py -3.12 -m venv "%ROOT%\.venv" |
 
 echo.
 echo === Self test ===
-pushd "%ROOT%\lighting_oa" && "%ROOT%\.venv\Scripts\python.exe" -m pytest -q test_lighting.py demo\test_demo.py & popd
-pushd "%ROOT%\dxf_import" && "%ROOT%\.venv\Scripts\python.exe" -m pytest -q test_dxf.py & popd
+pushd "%ROOT%" || goto :fail
+"%ROOT%\.venv\Scripts\python.exe" -m pytest -q lighting_oa\test_lighting.py lighting_oa\demo\test_demo.py dxf_import\test_dxf.py offline_review\test_review.py
+if errorlevel 1 (
+  popd
+  goto :fail
+)
+popd
 echo.
 echo [ok] Installed. Drag a .dxf onto offline\run_plan.bat to process a plan.
 goto :end

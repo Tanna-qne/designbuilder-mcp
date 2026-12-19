@@ -12,11 +12,19 @@ set "EXHAUST_RATE="
 set "LPD=%ROOT%\lighting_oa\tables\lpd_90_1.csv"
 set "OA=%ROOT%\lighting_oa\tables\oa_62_1.csv"
 if exist "%HERE%settings.bat" call "%HERE%settings.bat"
-set "LO=--lpd "%LPD%" --oa "%OA%" --fixtures "%OUT%\fixtures_by_room.csv" --history "%HERE%history.csv""
+set "LO=--lpd "%LPD%" --oa "%OA%" --fixtures "%OUT%\fixtures_by_room.csv" --history "%OUT%\history.csv""
 if defined EXHAUST_RATE set "LO=%LO% --exhaust_rate %EXHAUST_RATE%"
-pushd "%ROOT%\lighting_oa"
-"%PY%" lighting_oa.py "%OUT%\rooms.json" %LO% --apply_review "%OUT%\lighting_oa.xlsx" --out "%OUT%\lighting_oa.xlsx"
+pushd "%ROOT%\lighting_oa" || goto :fail
+copy /y "%OUT%\lighting_oa.xlsx" "%OUT%\review_input.xlsx" >nul || (popd & goto :fail)
+"%PY%" lighting_oa.py "%OUT%\rooms.json" %LO% --apply_review "%OUT%\review_input.xlsx" --out "%OUT%\lighting_oa.xlsx"
+if errorlevel 1 (
+  popd
+  goto :fail
+)
 popd
 echo [ok] Updated %OUT%\lighting_oa.xlsx
+goto :end
+:fail
+echo [x] Update failed. Check the workbook, input and table versions.
 :end
 pause

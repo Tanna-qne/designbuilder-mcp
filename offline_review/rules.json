@@ -1,0 +1,21 @@
+{
+  "max_area_m2": 5000,
+  "max_people_m2": 2.0,
+  "min_meeting_people_m2": 0.03,
+  "peer_factor": 3.0,
+  "area_delta": 0.1,
+  "repeat_delta": 0.2,
+  "aliases": {
+    "open office": ["开放办公区", "开放式办公室", "工位区", "open plan office"],
+    "manager office": ["经理室", "经理办公室"],
+    "meeting room": ["会议室", "洽谈室", "conference room", "boardroom"],
+    "reception": ["前台", "接待处"],
+    "corridor": ["走廊", "过道"],
+    "pantry": ["茶水间", "员工休息室"],
+    "storage": ["干货储藏室"],
+    "male wc": ["男卫生间", "男厕"],
+    "server room": ["服务器机房"],
+    "copy area": ["复印室"],
+    "fitting room": ["试衣间"]
+  }
+}

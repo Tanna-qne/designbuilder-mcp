@@ -10,7 +10,7 @@ PYVER=3.12.8
 mkdir -p "$OUT/wheelhouse"
 
 cat "$ROOT/dxf_import/requirements-dxf.txt" > "$OUT/requirements-offline.txt"
-printf 'XlsxWriter\nopenpyxl\npytest\n' >> "$OUT/requirements-offline.txt"
+printf '\nXlsxWriter\nopenpyxl\ncolorama\npytest\n' >> "$OUT/requirements-offline.txt"
 
 PY="${PYTHON:-python3}"
 "$PY" -m pip --version >/dev/null

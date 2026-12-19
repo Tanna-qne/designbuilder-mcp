@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.sqlite*
+*.xlsx
+*.dxf
+*.xml
+*.hbjson
+runs/
+build/
+dist/
+*.spec

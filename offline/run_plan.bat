@@ -3,7 +3,7 @@ rem One plan, all steps: rooms -> fixtures -> gbXML -> lighting / outdoor air Ex
 rem   Drag a .dxf onto this file, or: run_plan.bat plan.dxf [extra dxf_rooms.py options]
 rem   Chinese millimetre drawings: run_plan.bat plan.dxf --scale 0.001 --close 500 --wall_max 300 --line_buf 25
 rem Optional files next to this script (create them once, reused every run):
-rem   history.csv   confirmed room types (lighting_oa --history)
+rem   Each output folder has a separate history.csv.
 rem   settings.bat  e.g.  set HEIGHT=3.0  /  set EXHAUST_RATE=50  /  set LPD=..\lighting_oa\tables\lpd_2019.csv
 chcp 65001 >nul
 setlocal
@@ -29,9 +29,9 @@ shift
 goto :args
 
 :go
-for /f %%T in ('"%PY%" -c "import datetime;print(datetime.datetime.now().strftime('%%Y%%m%%d_%%H%%M'))"') do set "STAMP=%%T"
+for /f %%T in ('"%PY%" -c "import datetime;print(datetime.datetime.now().strftime('%%Y%%m%%d_%%H%%M%%S_%%f'))"') do set "STAMP=%%T"
 for %%D in ("%DXF%") do set "OUT=%%~dpnD_%STAMP%"
-mkdir "%OUT%" 2>nul
+mkdir "%OUT%" || goto :fail
 echo Output: %OUT%
 
 echo.
@@ -46,10 +46,14 @@ echo === 3/4 gbXML ===
 if exist "%OUT%\dxf_model.xml" "%PY%" "%ROOT%\dxf_import\check_gbxml.py" "%OUT%\dxf_model.xml"
 echo.
 echo === 4/4 lighting and outdoor air ===
-set "LO=--lpd "%LPD%" --oa "%OA%" --fixtures "%OUT%\fixtures_by_room.csv" --history "%HERE%history.csv""
+set "LO=--lpd "%LPD%" --oa "%OA%" --fixtures "%OUT%\fixtures_by_room.csv" --history "%OUT%\history.csv""
 if defined EXHAUST_RATE set "LO=%LO% --exhaust_rate %EXHAUST_RATE%"
-pushd "%ROOT%\lighting_oa"
+pushd "%ROOT%\lighting_oa" || goto :fail
 "%PY%" lighting_oa.py "%OUT%\rooms.json" %LO% --out "%OUT%\lighting_oa.xlsx"
+if errorlevel 1 (
+  popd
+  goto :fail
+)
 popd
 echo.
 echo [ok] Done. Open lighting_oa.xlsx, check Review Required, pick types in the dropdowns, save, then run:
