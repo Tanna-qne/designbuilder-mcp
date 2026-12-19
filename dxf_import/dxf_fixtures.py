@@ -180,10 +180,15 @@ def main():
 
     rooms = [(r["name"], Polygon(r["polygon_m"], r.get("holes_m") or None))
              for r in (rooms_data or {}).get("rooms", [])]
+    # Original JSON positions disambiguate repeated labels even after room exclusions.
+    indexed = len(set(n for n, _ in rooms)) != len(rooms)
     for it in items:
         p = Point(it["pt"].x * scale, it["pt"].y * scale)
         it.update(x_m=round(p.x, 3), y_m=round(p.y, 3))
-        it["room"] = next((n for n, poly in rooms if poly.covers(p)), "")
+        matches = [(i, n) for i, (n, poly) in enumerate(rooms, 1) if poly.covers(p)]
+        it["source_row"], it["room"] = matches[0] if len(matches) == 1 else (0, "")
+        if len(matches) > 1:
+            it["ambiguous"] = True
         del it["pt"]
 
     out = Path(a.out)
@@ -193,12 +198,14 @@ def main():
     kinds = sorted({it["type"] for it in items})
     by_room = defaultdict(Counter)
     for it in items:
-        by_room[(it["room"] or "(outside rooms)") if rooms else "(all)"][it["type"]] += 1
+        room = (it["room"] or "(outside rooms)") if rooms else "(all)"
+        key = (room, it["source_row"]) if indexed else (room,)
+        by_room[key][it["type"]] += 1
     with (out / "fixtures_by_room.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["room", *kinds])
+        w.writerow(["room", *(["source_row"] if indexed else []), *kinds])
         for room, c in by_room.items():
-            w.writerow([room, *(c[k] for k in kinds)])
+            w.writerow([*room, *(c[k] for k in kinds)])
 
     print(f"scale {scale} m/unit ({origin}), {len(items)} items, {dropped} small details ignored "
           f"-> {out / 'fixtures_by_room.csv'}")
@@ -209,7 +216,7 @@ def main():
         print("unclassified: map with --rule TYPE=REGEX (matched on block name and layer)")
     if rooms:
         for room, c in by_room.items():
-            print(f"  {room[:40]:40s} " + ", ".join(f"{k} {n}" for k, n in sorted(c.items())))
+            print(f"  {str(room[0])[:40]:40s} " + ", ".join(f"{k} {n}" for k, n in sorted(c.items())))
         outside = sum(1 for it in items if not it["room"])
         if items and outside > len(items) * 0.3:
             print(f"WARNING: {outside}/{len(items)} items outside rooms, check --scale", file=sys.stderr)

@@ -76,7 +76,7 @@ CSV 版只需要 Python 标准库。Excel 版有 Summary、Lighting、Outdoor Ai
 # 第一次：在房间清单的 space_type 列手填确认结果，加 --remember 记下来
 python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_history.csv --remember --standard "90.1-2019/62.1-2016"
 # 之后：同一项目再跑，同名房间自动沿用
-python lighting_oa.py 房间清单_v2.csv --out 结果_v2.xlsx --history 项目A_history.csv
+python lighting_oa.py 房间清单_v2.csv --out 结果_v2.xlsx --history 项目A_history.csv --standard "90.1-2019/62.1-2016"
 ```
 
 - 判断顺序：本次手填 `space_type` > 历史记录 > 关键词。按历史归类的房间在 `classified_by` 列显示 `history "原房间名" 确认日期`。
@@ -93,9 +93,9 @@ python ..\dxf_import\dxf_fixtures.py 平面图.dxf --rooms out\rooms.json --out 
 python lighting_oa.py out\rooms.json --out 结果.xlsx --fixtures out\fixtures_by_room.csv --exhaust_rate 50
 ```
 
-- 默认数马桶和小便器（`--exhaust_fixtures toilet,urinal`，可改成别的类型，逗号分隔）。房间按名称对应，最好用同一份 `rooms.json`。
+- 默认数马桶和小便器（`--exhaust_fixtures toilet,urinal`，可改成别的类型，逗号分隔）。有同名房间时按名称和原始行号 `source_row` 对应，须使用同一份 `rooms.json`。旧表缺行号且名称重复时转人工核对。
 - 输入里已经手填排风的房间以手填为准。`exhaust_from` 列写明来源：`drawing: toilet 2, urinal 1`、`drawing: none` 或 `input`。
-- 需要排风的空间类型（系数表备注含 exhaust）在图纸里一件器具都没找到时，标 REVIEW，不会当成 0。图纸里有器具、但对不上输入房间的，会打印警告。
+- 需要排风的空间类型（例如 WC、卫生间，或系数表备注含 exhaust、排风、排气）在图纸里一件器具都没找到时，标 REVIEW，不会当成 0。图纸里有器具、但对不上输入房间的，会打印警告。
 - 没给 `--exhaust_rate` 时，有器具的房间会提示缺 `exhaust_rate_cfm`。
 
 **在 Excel 里直接复核**
@@ -110,7 +110,7 @@ python lighting_oa.py 房间清单.csv --out 结果.xlsx --history 项目A_histo
 
 - 下拉选项来自当前的 LPD 表和新风表（隐藏的 Lists 表），不会选出表里没有的类型。手动输入不存在的类型时，`--apply_review` 会报错退出。
 - 「Keyword candidates」列出关键词指向的所有候选类型，「Current type」是导出时的分类。只确认 OA 类型时沿用当前类型。
-- 确认结果存进 `--history`，下一版图纸同名房间自动沿用。
+- 按原始行号应用确认结果。输入或参数变化后须重新导出，旧版工作簿没有校验信息，不能直接回填。同名或有多个同组确认的行仅在本次生效。其他确认可存进 `--history`，仅在 `--standard` 相同且无冲突时复用。每个项目使用独立的历史文件。
 - 排风、缺系数这类问题选类型解决不了，仍需改输入或系数表。
 
 **工程合理性检查**

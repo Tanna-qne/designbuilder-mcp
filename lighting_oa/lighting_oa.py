@@ -1,5 +1,7 @@
 """Offline room lighting and outdoor air worksheet. Project coefficients required."""
 import argparse
+from collections import Counter
+import hashlib
 import csv
 from datetime import date
 import json
@@ -56,14 +58,24 @@ def keyword_hit(kw, name):
 
 def classify(name, lpd):
     folded = name.casefold()
-    matches = [(len(kw), st, kw) for st, row in lpd.items()
-               for word in row["keywords"].split(";")
-               if (kw := word.strip().casefold()) and keyword_hit(kw, folded)]
-    if not matches:
+    hits = []
+    for st, row in lpd.items():
+        for word in row["keywords"].split(";"):
+            kw = word.strip().casefold()
+            if not kw:
+                continue
+            pattern = re.escape(kw)
+            if re.search(r"[a-z]", kw):
+                pattern = rf"(?<![a-z]){pattern}(?:e?s)?(?![a-z])"
+            hits.extend((m.start(), m.end(), st, kw) for m in re.finditer(pattern, folded))
+    if not hits:
         return "", "NOT MATCHED"
-    size, st, kw = max(matches, key=lambda m: m[0])
-    if any(n == size and typ != st for n, typ, _ in matches):
+    # Suppress substrings in a longer label, but not independent uses elsewhere.
+    separate = [h for h in hits if not any(a <= h[0] and h[1] <= b and b-a > h[1]-h[0]
+                                            for a, b, *_ in hits)]
+    if len({h[2] for h in separate}) != 1:
         return "", "AMBIGUOUS"
+    _, _, st, kw = max(separate, key=lambda h: len(h[3]))
     return st, f'keyword "{kw}"'
 
 
@@ -74,35 +86,45 @@ def candidates(name, lpd):
                    if (kw := w.strip().casefold()) and keyword_hit(kw, folded)})
 
 
-def read_review(path, lpd, oa):
+def read_review(path, lpd, oa, key, numbered):
     """Confirmed types picked in the Review Required sheet of an earlier .xlsx result."""
     import openpyxl
-    book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    from contextlib import closing
+    with closing(openpyxl.load_workbook(path, read_only=True, data_only=False, keep_links=False)) as book:
+        return confirmed_rows(book, path, lpd, oa, key, dict(numbered))
+
+
+def confirmed_rows(book, path, lpd, oa, key, rooms):
+    if "Lists" not in book or book["Lists"]["D1"].value != key:
+        raise ValueError("Input, standard or tables changed. Regenerate the review workbook.")
     if "Review Required" not in book.sheetnames:
         raise ValueError(f"{path}: no Review Required sheet")
     it = book["Review Required"].iter_rows(values_only=True)
     head = [str(c or "").strip() for c in next(it, ())]
-    need = ("Room", "Current type", "Confirm space_type", "Confirm OA type")
+    need = ("Source row", "Room", "Current type", "Confirm space_type", "Confirm OA type")
     if not set(need) <= set(head):
         raise ValueError(f"{path}: Review Required sheet lacks {need}; regenerate the .xlsx")
     col = {k: head.index(k) for k in need}
-    out = []
+    out = {}
     for row in it:
         get = lambda k: str(row[col[k]] or "").strip() if col[k] < len(row) else ""
         name, st, ot = get("Room"), get("Confirm space_type"), get("Confirm OA type")
         if not name or not (st or ot):
             continue
+        index = int(get("Source row"))
+        if index not in rooms or name != field(rooms[index], "name") or index in out:
+            raise ValueError("Invalid, duplicate or mismatched source row")
         st = st or get("Current type")
         if st not in lpd:
             raise ValueError(f"{path}: {name}: space_type {st!r} not in LPD table")
         if ot and ot not in oa:
             raise ValueError(f"{path}: {name}: OA type {ot!r} not in OA table")
-        out.append(dict(name=name, space_type=st, oa_type=ot))
+        out[index] = dict(name=name, space_type=st, oa_type=ot)
     return out
 
 
 def load_fixtures(path, kinds):
-    """fixtures_by_room.csv from dxf_import/dxf_fixtures.py -> {room: (count, description)}."""
+    """Use (room name, optional source row) to avoid reusing a count twice."""
     result = {}
     for r in read_csv(path, ("room",)):
         total, parts = 0, []
@@ -117,7 +139,10 @@ def load_fixtures(path, kinds):
             total += v
             if v:
                 parts.append(f"{k} {v}")
-        result[r["room"]] = (total, ", ".join(parts))
+        key = (r["room"], r.get("source_row", ""))
+        if key in result:
+            raise ValueError(f"Duplicate fixture key {key}. Regenerate from the current plan.")
+        result[key] = (total, ", ".join(parts))
     return result
 
 
@@ -130,14 +155,23 @@ def history_key(name):
     return re.sub(r"[\s_#-]*\d+[a-z]?$", "", s) or s
 
 
-def load_history(path):
-    """Project file of manually confirmed rooms. Later rows win (newest confirmation)."""
+def load_history(path, standard=""):
+    """Only reuse unambiguous confirmations from this standard and project file."""
     if path is None or not path.exists():
         return {}
     result = {}
+    latest = {}
     for r in read_csv(path, ("name", "space_type")):
-        if r["name"] and r["space_type"]:
-            result[history_key(r["name"])] = r
+        if r["name"] and r["space_type"] and field(r, "standard") == standard:
+            latest[r["name"]] = r
+    conflicts = set()
+    for r in latest.values():
+        k = history_key(r["name"])
+        if k in result and any(field(result[k], f) != field(r, f) for f in ("space_type", "oa_type")):
+            conflicts.add(k)
+        result[k] = r
+    for k in conflicts:
+        result.pop(k)
     return result
 
 
@@ -183,6 +217,11 @@ def number(raw, label, errors, *, positive=False, optional=False):
         pass
     errors.append(f"invalid {label}={raw!r}")
     return None
+
+
+def needs_exhaust(name, typ, air):
+    return bool(re.search(r"exhaust|排风|排气|卫生间|洗手间|厕所|男厕|女厕|\b(?:wc|toilet|restroom)\d*\b",
+                          " ".join((name, typ, field(air, "source_note"))), re.I))
 
 
 def calculate(r, index, lpd, oa, default_ez, history=None):
@@ -241,7 +280,7 @@ def calculate(r, index, lpd, oa, default_ez, history=None):
         units = number(field(r, "exhaust_units"), "exhaust_units", errors)
         if None not in (rate, units):
             exhaust = rate * units
-    elif "exhaust" in field(air, "source_note").casefold():
+    elif needs_exhaust(name, oa_type, air):
         errors.append("check exhaust requirements")
 
     return dict(name=name, area_m2=area, area_ft2=ft, space_type=st, classified_by=how,
@@ -352,6 +391,10 @@ def main():
         ap.error("--remember and --apply_review need --history FILE")
     if a.history is not None and a.history.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa, a.out)}:
         ap.error("--history must be a separate file")
+    if a.apply_review and a.history.resolve() == a.apply_review.resolve():
+        ap.error("Keep review workbook and history separate")
+    if a.fixtures and a.fixtures.resolve() in {p.resolve() for p in (a.out, a.history) if p}:
+        ap.error("Keep fixture data separate from output and history")
     if a.out.resolve() in {p.resolve() for p in (a.rooms, a.lpd, a.oa)}:
         ap.error("Choose a separate output file")
     if a.out.suffix.lower() not in (".csv", ".xlsx"):
@@ -367,6 +410,7 @@ def main():
             rooms = read_csv(a.rooms, ("name", "area_m2"))
         if not isinstance(rooms, list) or not rooms or not all(isinstance(r, dict) for r in rooms):
             raise ValueError("Expected a non-empty room list")
+        all_names = Counter(field(r, "name") for r in rooms)
         pattern = OUTDOOR if a.exclude is None and is_json else (a.exclude or "")
         try:
             skip = re.compile(pattern, re.I) if pattern else None
@@ -389,26 +433,48 @@ def main():
             if not kinds:
                 raise ValueError("--exhaust_fixtures is empty")
             fx = load_fixtures(a.fixtures, kinds)
-            names = {field(r, "name") for r in rooms}
-            unmatched = [n for n, (c, _) in fx.items() if c and n not in names]
-            for k, r in enumerate(rooms):
+            keys = {(field(r, "name"), str(i)) for i, r in numbered}
+            usable = keys | {(n, "") for n, count in all_names.items() if count == 1}
+            unmatched = [n for (n, idx), (c, _) in fx.items() if c and (n, idx) not in usable]
+            for k, (i, r) in enumerate(numbered):
                 if sources[k]:
                     continue
-                count, desc = fx.get(field(r, "name"), (0, ""))
-                r["exhaust_units"] = str(count)
-                if count == 0:
-                    r["exhaust_rate_cfm"] = "0"
-                elif a.exhaust_rate is not None:
-                    r["exhaust_rate_cfm"] = str(a.exhaust_rate)
+                name = field(r, "name")
+                item = fx.get((name, str(i)))
+                if item is None and all_names[name] == 1:
+                    item = fx.get((name, ""))
+                elif item is None and (name, "") in fx:
+                    sources[k] = "ambiguous fixture room name"
+                    continue
+                count, desc = item or (0, "")
+                if count:
+                    r["exhaust_units"] = str(count)
+                    if a.exhaust_rate is not None:
+                        r["exhaust_rate_cfm"] = str(a.exhaust_rate)
                 sources[k] = f"drawing: {desc}" if count else "drawing: none"
-        history = load_history(a.history)
-        applied = 0
-        if a.apply_review:
-            applied = remember(a.history, read_review(a.apply_review, lpd, oa), history, a.standard)
-        rows = [calculate(r, i, lpd, oa, a.ez, history) for i, r in numbered]
+        history = load_history(a.history, a.standard)
+        a.review_key = hashlib.sha256(json.dumps(
+            [numbered, lpd, oa, a.standard, a.ez, sources], sort_keys=True).encode()).hexdigest()
+        edits = read_review(a.apply_review, lpd, oa, a.review_key, numbered) if a.apply_review else {}
+        rows = []
+        for (i, r), src in zip(numbered, sources):
+            # A workbook choice belongs to this source row, not all rooms with a similar name.
+            effective = {**r, **edits.get(i, {})}
+            if i in edits and not edits[i]["oa_type"]:
+                effective["oa_type"] = field(r, "oa_type")
+            row = calculate(effective, i, lpd, oa, a.ez, history)
+            if i in edits:
+                row["classified_by"] = "history: confirmed review row"
+            if src == "drawing: none" and not needs_exhaust(
+                    row["name"], row["oa_type"], oa.get(row["oa_type"], {})):
+                row.update(exhaust_rate_cfm=0, exhaust_units=0, exhaust_cfm=0)
+            rows.append(row)
         for row, r, src in zip(rows, rooms, sources):
             row["exhaust_from"] = src
-            if src == "drawing: none" and "exhaust" in field(oa.get(row["oa_type"], {}), "source_note").casefold():
+            if src == "ambiguous fixture room name":
+                row["status"] = "REVIEW"
+                row["review"] = " | ".join(filter(None, [row["review"], src]))
+            if src == "drawing: none" and row["exhaust_cfm"] is None:
                 row["status"] = "REVIEW"
                 row["review"] = " | ".join(filter(None, [row["review"], "no exhaust fixtures found in drawing"]))
             sanity(row, r, a)
@@ -435,6 +501,10 @@ def main():
                 w.writeheader()
                 for row in [*rows, summary(rows)]:
                     w.writerow({k: csv_value(v) for k, v in row.items()})
+        repeated = Counter(history_key(x["name"]) for x in edits.values())
+        safe = [x for x in edits.values() if repeated[history_key(x["name"])] == 1
+                and all_names[x["name"]] == 1]
+        applied = remember(a.history, safe, history, a.standard) if safe else 0
         saved = remember(a.history, rooms, history, a.standard) if a.remember else 0
     except (ValueError, OSError, csv.Error, ImportError) as exc:
         ap.error(str(exc))
@@ -458,7 +528,7 @@ def main():
         print(f"remembered {saved} new or changed rooms -> {a.history}")
     for r in issues:
         print(f"{r['source_row']} {r['name']}: {r['review']}", file=sys.stderr)
-    if issues and a.strict:
+    if (issues or unmatched) and a.strict:
         return 1
     return 0
 

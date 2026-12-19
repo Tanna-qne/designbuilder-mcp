@@ -41,15 +41,15 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dxf.txt
 | 参数 | 说明 | 默认 |
 |---|---|---|
 | `--wall` / `--bridge` / `--label` | 墙、门窗开口、房间名所在的图层（包含这段文字即可，逗号分隔） | `A-WALL` / `A-HEADER,A-OPENING` / `A-NOTE,A-TEXT` |
-| `--scale` | 图纸单位换算成米。英寸 0.0254，毫米 0.001 | 0.0254 |
-| `--close` | 封门洞的半径（图纸单位） | 20 |
+| `--scale` | 图纸单位换算成米。英寸 0.0254，毫米 0.001 | 读取 DXF 的 `$INSUNITS`，不支持的单位须手动指定 |
+| `--close` | 封门洞的半径（图纸单位） | 英寸图 20，其他图纸按 0.5 m 换算 |
 | `--height` | 层高（米） | 2.44 |
 | `--outdoor` | 名字符合就排除（阳台、门廊…） | `DECK\|PORCH\|COVERED\|BALCONY\|阳台\|露台` |
 | `--unconditioned` | 名字符合就不开空调（车库、设备间…） | `GARAGE\|车库\|设备` |
 | `--uses` | `keyword`：按房间名套 honeybee 2019 用途模板（`room_uses.py` 的离线关键词规则，不联网）；`generic`：全部用 `--program` | `keyword` |
 | `--set` | 手动指定用途，可重复，例如 `--set "Room_3=機房"`，用途名见 `room_uses.USES` | — |
 
-> 中国图纸单位一般是毫米：加 `--scale 0.001`，`--close`、`--wall_max` 也要按毫米给（例如 `--close 500 --wall_max 300 --line_buf 25`）。
+> 先用已知尺寸核对比例。文件头可能写错，尤其是本项目的公开住宅样图，实际为英寸，须显式加 `--scale 0.0254`。毫米图可加 `--scale 0.001`，其他长度参数会按单位换算默认值。手动覆盖时用图纸单位。
 
 ## 统计洁具、家电、工位、灯具（dxf_fixtures.py）
 

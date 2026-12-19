@@ -2,7 +2,7 @@
 import math
 
 
-def write_book(args, rows, ft2, ls):
+def write_book(args, rows, ft2, ls, *, front_sheets=None):
     import xlsxwriter
 
     with xlsxwriter.Workbook(str(args.out), {"strings_to_formulas": False,
@@ -25,6 +25,8 @@ def write_book(args, rows, ft2, ls):
                 ws.set_column(i, i, width)
             return ws
 
+        if front_sheets:
+            front_sheets(book)
         summary = sheet("Summary", ["Group", "Name", "Rooms", "Area m²", "Allowance W",
                                     "Installed W", "Sum Voz cfm", "Sum Voz L/s", "Exhaust cfm",
                                     "Review rows", "Lighting OK"], [15, 26, 12] + [19]*8)
@@ -41,6 +43,8 @@ def write_book(args, rows, ft2, ls):
                                             "Keyword candidates", "Confirm space_type",
                                             "Confirm OA type", "Note"],
                        [11, 28, 70, 22, 30, 26, 26, 30])
+        if front_sheets:
+            review.hide()  # The local review workflow has its own editable sheet.
         # Dropdown sources. Kept on a hidden sheet: list literals are capped at 255 chars.
         light_types, air_types = getattr(args, "review_lists", ([], []))
         lists = book.add_worksheet("Lists")
@@ -48,6 +52,8 @@ def write_book(args, rows, ft2, ls):
         lists.write_column(1, 0, light_types)
         lists.write_column(1, 1, air_types)
         lists.hide()
+        if getattr(args, "review_key", None):
+            lists.write_string("D1", args.review_key)
         candidates = getattr(args, "review_candidates", {})
         for i, pair in enumerate([
                 ("Source", args.rooms.name), ("Lighting table", args.lpd.name),

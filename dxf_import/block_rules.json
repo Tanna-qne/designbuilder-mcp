@@ -1,0 +1,9 @@
+[
+  {"kind":"desk","pattern":"(?:^|[-_ ])(?:DESK|WORKSTATION)(?:$|[-_ 0-9])|工位|办公桌"},
+  {"kind":"chair","pattern":"(?:^|[-_ ])(?:CHAIR|SEAT)(?:$|[-_ 0-9])|座椅|办公椅|会议椅"},
+  {"kind":"table","pattern":"(?:MEETING|CONF)[-_ ]?TABLE|会议桌"},
+  {"kind":"wc","pattern":"(?:^|[-_ ])(?:WC|TOILET)(?:$|[-_ 0-9])|坐便|马桶|蹲便"},
+  {"kind":"urinal","pattern":"URINAL|小便器|小便池"},
+  {"kind":"rack","pattern":"SERVER[-_ ]?RACK|机柜"},
+  {"kind":"light","pattern":"(?:^|[-_ ])(?:LIGHT|LAMP|LUMINAIRE)(?:$|[-_ 0-9])|灯具|筒灯|灯盘"}
+]

@@ -21,28 +21,48 @@ ap.add_argument("dxf")
 ap.add_argument("--wall", default="A-WALL", help="substring of wall layer names")
 ap.add_argument("--bridge", default="A-HEADER,A-OPENING", help="layers that bridge openings")
 ap.add_argument("--label", default="A-NOTE,A-TEXT", help="layers with room names")
-ap.add_argument("--scale", type=float, default=0.0254, help="drawing unit -> m (inch=0.0254)")
-ap.add_argument("--line_buf", type=float, default=1.0, help="half thickness for lines, drawing units")
-ap.add_argument("--close", type=float, default=20.0, help="gap closing radius, drawing units")
-ap.add_argument("--wall_max", type=float, default=8.0, help="thickest wall, drawing units")
+ap.add_argument("--scale", type=float, help="drawing unit -> m (inch=0.0254)")
+ap.add_argument("--line_buf", type=float, help="half thickness for lines, drawing units")
+ap.add_argument("--close", type=float, help="gap closing radius, drawing units")
+ap.add_argument("--wall_max", type=float, help="thickest wall, drawing units")
 ap.add_argument("--min_area", type=float, default=1.5, help="m2, smaller holes ignored")
 ap.add_argument("--simplify_m", type=float, default=0.03, help="shared-edge simplification tolerance in metres (0 disables)")
+ap.add_argument("--blocks", help="JSON block mappings for optional room hints")
+ap.add_argument("--private", action="store_true", help="omit source path from JSON")
 ap.add_argument("--out", default="out")
 a = ap.parse_args()
+doc = ezdxf.readfile(a.dxf)
+if a.scale is None:
+    from dxf_fixtures import UNITS
+    a.scale = UNITS.get(doc.units)
+    if not a.scale:
+        ap.error(f"Unknown $INSUNITS={doc.units}. Specify --scale in metres per drawing unit")
+    print(f"Using $INSUNITS={doc.units}, scale={a.scale} m/unit. Verify a known dimension.")
+if math.isfinite(a.scale) and a.scale > 0:
+    defaults = (20, 8, 1) if a.scale == .0254 else (.50/a.scale, .30/a.scale, .025/a.scale)
+    for key, default in zip(("close", "wall_max", "line_buf"), defaults):
+        if getattr(a, key) is None:
+            setattr(a, key, default)
 
 for key in ("scale", "line_buf", "min_area", "wall_max", "close", "simplify_m"):
     value = getattr(a, key)
     if not math.isfinite(value) or value < 0 or (not value and key not in ("close", "wall_max")):
         ap.error(f"Invalid --{key}")
 
-doc = ezdxf.readfile(a.dxf)
 msp = doc.modelspace()
 wall_keys = [k for k in a.wall.split(",") if k]
 bridge_keys = [k for k in a.bridge.split(",") if k]
 label_keys = [k for k in a.label.split(",") if k]
 
 
-def entities(items, parent_layer="0", stack=()):
+inserts = []
+mappings = []
+if a.blocks:
+    from block_hints import rules, assign
+    mappings = rules(a.blocks)
+
+
+def entities(items, parent_layer="0", stack=(), counted=False):
     """Expand nested and array INSERTs. Block layer 0 inherits the INSERT layer."""
     for e in items:
         layer = parent_layer if e.dxf.layer == "0" else e.dxf.layer
@@ -50,7 +70,20 @@ def entities(items, parent_layer="0", stack=()):
             if e.dxf.name in stack or len(stack) >= 32:
                 ap.error(f"Recursive or deeply nested block: {e.dxf.name}")
             for ref in (e.multi_insert() if e.mcount > 1 else [e]):
-                yield from entities(ref.virtual_entities(), layer, stack + (e.dxf.name,))
+                # Virtual INSERTs already include their parent transform.
+                # Count only the outermost matched block in each branch.
+                matched = False
+                if not counted:
+                    for pattern, kind, watts in mappings:
+                        if pattern.search(ref.dxf.name):
+                            origin = ref.ocs().to_wcs(ref.dxf.insert)
+                            inserts.append(dict(kind=kind, block=ref.dxf.name, layer=layer,
+                                                x_m=origin.x*a.scale, y_m=origin.y*a.scale,
+                                                watts=watts))
+                            matched = True
+                            break
+                yield from entities(ref.virtual_entities(), layer, stack + (e.dxf.name,),
+                                    counted or matched)
                 yield from entities(ref.attribs, layer, stack)
         elif e.dxftype() in ("LINE", "LWPOLYLINE", "POLYLINE", "TEXT", "MTEXT", "ATTRIB"):
             yield e, layer.casefold()
@@ -209,8 +242,14 @@ for i, (h, centre) in enumerate(zip(holes, grown)):
 
 import os
 os.makedirs(a.out, exist_ok=True)
+payload = {"scale": a.scale, "rooms": rooms}
+if not a.private:
+    payload["source"] = a.dxf
+if a.blocks:
+    payload["unassigned_blocks"] = assign(inserts, holes, rooms, a.scale)
+    print("Unassigned mapped inserts:", len(payload["unassigned_blocks"]))
 with open(f"{a.out}/rooms.json", "w", encoding="utf-8") as f:
-    json.dump({"source": a.dxf, "scale": a.scale, "rooms": rooms}, f, indent=1, ensure_ascii=False)
+    json.dump(payload, f, indent=1, ensure_ascii=False)
 
 # SVG preview
 minx, miny, maxx, maxy = footprint.bounds
