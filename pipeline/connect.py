@@ -129,6 +129,23 @@ def stage(source, src, out, data, decisions=None):
         if not present:
             files["rooms.csv"][3]="review/room_review.xlsx"
             project["list_only"]=True
+    if "new.csv" in files:
+        ids=[r.get("room_id") for r in read_csv(src/"new.csv",["name"])]
+        revision=any(k.startswith("old.") for k in files)
+        if all(ids) and len(ids)==len(set(ids)):
+            merge_list(project,src/"new.csv")
+            files["new.csv"][2:4]=["房间清单及分区","model/zones.csv"]
+            if revision:
+                files["new.csv"][-1]="另用于版本比对 model/changes.csv"
+        elif revision:
+            files["new.csv"][2]="版本比对"
+            files["new.csv"][-1]="缺全局唯一编号，仅用于版本比对"
+            if not (project["rooms"] or "rooms.csv" in files or "zones.csv" in files) and any(
+                    key in files for key in ("cooling.csv","heating.csv")):
+                raise ValueError("new.csv 缺全局唯一 room_id，无法核对冷热负荷，请提供房间清单")
+            data["log"].append(["版本比对","new.csv 无全局唯一编号，未用于分区"])
+        else:
+            raise ValueError("单独的 new.csv 用于分区，需要全局唯一 room_id")
     for key in ("zones.csv","rooms.csv"):
         if key in files:
             merge_list(project,src/key)
@@ -186,7 +203,8 @@ def merge_list(project,path):
     rows=unique(read_csv(path,["room_id","name"]),"room_id",path.name)
     rooms=project["rooms"]
     if rooms:
-        compare(rooms,rows,"已有房间",path.name)
+        compare(rooms,rows," / ".join(project.get("room_lists",[])) or "已有几何",path.name)
+    project.setdefault("room_lists",[]).append(path.name)
     for uid,r in rows.items():
         rec=rooms.setdefault(uid,dict(room_id=uid,local_id=uid,sources=[]))
         for k,v in r.items():
@@ -267,7 +285,14 @@ def load_links(src,project,systems):
                         raise ValueError(f"热区 {zid} 跨空调系统，无法唯一匹配")
                     systems[zid]=codes.pop()
             else:
-                compare(rooms,ids,"房间清单 rooms.csv / zones.csv",name)
+                if ids!=rooms.keys():
+                    sources=" / ".join(project.get("room_lists",[])) or "项目房间"
+                    def delta(label,keys):
+                        return f"{label} 缺 {sorted(keys-ids)}，多 {sorted(ids-keys)}"
+                    detail=delta("按房间",rooms.keys())
+                    if zones.keys()!=rooms.keys():
+                        detail+="；"+delta("按热区",zones.keys())
+                    raise ValueError(f"{name} 与 {sources} 编号冲突，{detail}")
         elif handles:
             compare(zone_names,ids,"热区映射",name)
         if previous is not None:
@@ -450,11 +475,8 @@ def finish(src,out,data,history_dir):
         data["log"].append(["gbXML",project["export"]["scope"]])
     for file,entry in files.items():
         if entry[4]=="完成" and entry[3]!="project.json" and not (out/entry[3]).is_file():
-            if file.startswith("new.") and (out/"model/zones.csv").is_file():
-                entry[3]="model/zones.csv"
-            else:
-                entry[4:]=["已跳过","未进入对应阶段，核对关联输入"]
-                issues.append([file,entry[-1]])
+            entry[4:]=["已跳过","未进入对应阶段，核对关联输入"]
+            issues.append([file,entry[-1]])
     if not any(v[4]=="完成" for v in files.values()):
         raise ValueError("未发现支持的输入文件。"+str(issues))
     coverage=[]

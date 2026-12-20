@@ -21,7 +21,7 @@ import preview
 import envelope
 import revisions
 import timetable
-from prep_io import number, save, read_csv
+from prep_io import number, save
 import airloads
 import dashboard
 import facade
@@ -62,14 +62,6 @@ def preflight(src, out, data):
     elif (src/"north.txt").exists():
         raise ValueError("已提供 north.txt，请补充核对后的 walls.csv")
     zonefile = src/"zones.csv"
-    if not zonefile.is_file() and new and new.suffix.lower()==".csv":
-        ids = [r.get("room_id") for r in read_csv(new, ["name"])]
-        if all(ids) and len(set(ids))==len(ids):
-            zonefile = new
-        elif old:
-            log.append(["分区跳过","新版房间清单缺全局唯一编号，请另备 zones.csv"])
-        else:
-            raise ValueError("单独的 new.csv 用于分区，需要全局唯一 room_id")
     if zonefile.is_file():
         data["zones"] = facade.zones(zonefile,out,bins)
         for row in data["zones"]:
