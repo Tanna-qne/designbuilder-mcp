@@ -284,3 +284,42 @@ class Integration(unittest.TestCase):
         folder=next((self.root/"_out").glob("batch-*"))
         self.assertEqual(len(list(folder.glob("*/dashboard.html"))),1)
         self.assertIn("R02",(folder/"index.csv").read_text(encoding="utf-8-sig"))
+
+    def test_system_assignment_is_order_independent(self):
+        rows=[["R01","Office",20,"R02","S1"],["R02","Meeting",30,"Z2","S2"]]
+        for kinds in (("cooling",),("heating",),("cooling","heating")):
+            for order in (1,-1):
+                for columns in (1,-1):
+                    with self.subTest(kinds=kinds,order=order,columns=columns):
+                        self.src=self.root/f"{kinds[0]}-{len(kinds)}-{order}-{columns}"
+                        self.src.mkdir()
+                        save(self.src/"new.csv","room_id name area_m2 zone_id system".split(),rows[::order])
+                        expected={}
+                        for i,kind in enumerate(kinds):
+                            step=columns if not i else -columns
+                            save(self.src/(kind+".csv"),["timestamp",*["R02","Z2"][::step]],
+                                 [["2025-01-01 00:00",*[16,7][::step]]])
+                            label={"cooling":"冷","heating":"热"}[kind]
+                            expected.update({(label,"系统 S1"):16,(label,"系统 S2"):7,(label,"全部输入房间"):23})
+                        with (flow.run(self.src)/"loads/peaks.csv").open(encoding="utf-8-sig") as stream:
+                            result=list(csv.reader(stream))[1:]
+                        self.assertEqual({(r[0],r[1]):float(r[3]) for r in result},expected)
+                        self.assertEqual(len(result),len(expected))
+
+
+    def test_ambiguous_system_ids(self):
+        rows=[["R01","Office",20,"R02","S1"],["R02","Meeting",30,"R01","S2"]]
+        save(self.src/"new.csv","room_id name area_m2 zone_id system".split(),rows)
+        for name in ("cooling.csv","heating.csv"):
+            save(self.src/name,["timestamp","R02","R01"],[["2025-01-01 00:00",16,7]])
+            with self.assertRaisesRegex(ValueError,name+".*歧义"):
+                flow.run(self.src)
+            (self.src/name).unlink()
+        self.assertFalse(list(self.src.glob("review-*")))
+
+    def test_shared_zone_cannot_mix_systems(self):
+        save(self.src/"new.csv","room_id name area_m2 zone_id system".split(),
+             [["R01","Office",20,"Z","S1"],["R02","Meeting",30,"Z","S2"]])
+        save(self.src/"cooling.csv",["timestamp","Z"],[["2025-01-01 00:00",16]])
+        with self.assertRaisesRegex(ValueError,"跨空调系统"):
+            flow.run(self.src)
