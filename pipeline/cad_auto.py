@@ -228,6 +228,12 @@ def load(path,dest,project,config):
     for layer,key in roles.items():
         if key:
             layers[key].append(layer)
+    if not config:
+        texts=[clean(e.plain_text()).lower() for e in doc.modelspace()
+               if e.dxftype() in ("TEXT","MTEXT")]
+        if texts.count("match point")>=2:
+            import survey
+            return survey.takeoff(doc,dest,project)
     rows=polygons(doc,roles,notes) if not set(config)&{"wall","bridge","label"} else []
     scale,basis=choose_scale(doc.units,config,rows,notes)
     direct=len(rows)>=2 or (len(rows)==1 and (len(rows[0][3])==1 or not layers["wall"]))
@@ -309,6 +315,9 @@ def draft(project,model,height):
     from intake import honeybee, unique, compare
     from shapely.geometry import Polygon
     import tempfile
+    if "survey" in project:
+        import survey
+        return survey.export(project,model,height)
     floors=defaultdict(list)
     lookup={}
     for i,(uid,r) in enumerate(project["rooms"].items(),1):

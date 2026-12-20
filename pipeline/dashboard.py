@@ -208,7 +208,7 @@ def write(dest, data):
         from cad_view import preview as plan_preview
         add("分层平面",plan_preview(project))
         c=project["cad"]
-        method="闭合轮廓" if c["method"]=="closed" else "墙线围合"
+        method="闭合轮廓" if c["method"]=="closed" else "测绘图配准" if c["method"]=="survey" else "墙线围合"
         add("CAD 识别",f'<p>{method} · {len(project["rooms"])} 个候选区 · {c["omitted"]} 个排除轮廓 · {c["scale"]:g} m/单位 · {fmt(c["encoding"])}</p>'+
             table(["图层用途","图层"],[[k,", ".join(v)] for k,v in c["layers"].items() if v])+
             table(["核对事项"],[[s] for s in c["notes"]]))

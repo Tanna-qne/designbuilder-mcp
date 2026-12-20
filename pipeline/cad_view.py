@@ -12,7 +12,15 @@ def preview(project):
         g=Polygon(r["polygon_m"],r.get("holes_m") or [])
         groups[r.get("floor") or "单层"].append((uid,r,g))
     parts=['<p>青色为单个房名，黄色为无名或多名。数字对应下表。图形为模型边界，表内面积为原图围合估算值。</p>']
-    if project.get("draft"):
+    if project.get("survey"):
+        parts=['<p>按同名十字点平移，图中为简化大区，未逐室划分。'
+               '<a href="model/survey/registration.csv">配准</a> · <a href="model/survey/areas.csv">面积</a> · '
+               '<a href="model/survey/openings.csv">门窗清单</a></p>']
+        if project.get("draft"):
+            n=sum("model_id" in r for r in project["survey"]["openings"])
+            parts.append(f'<p>高度单元假定 {project["draft"]["height_m"]:g} m，夹层仅局部。外墙开口 {n} 个，垂直尺寸为假设。'
+                         '<a href="model/draft/Survey.xml">dsbXML</a> · <a href="model/draft/geometry.json">HBJSON</a></p>')
+    elif project.get("draft"):
         parts.append(f'<p>三维草模 · 假设每层 {project["draft"]["height_m"]:g} m，不含门窗。'
                      '<a href="model/draft/CAD_Draft.xml">dsbXML</a> · <a href="model/draft/geometry.json">HBJSON</a></p>')
     for f,rooms in sorted(groups.items()):
@@ -22,6 +30,8 @@ def preview(project):
         pad=size*.04
         parts.append(f'<h3>{escape(f)} · {len(rooms)} 区</h3><div class="scroll">'
                      f'<svg viewBox="{x-pad} {-v-pad} {u-x+2*pad} {v-y+2*pad}">')
+        if project.get("survey"):
+            parts.insert(-1,f'<a href="model/survey/{escape(f)}.dxf">对齐后的分层线图 DXF</a>')
         detail=[]
         for i,(uid,r,g) in enumerate(rooms,1):
             color="#a3dbcf" if len(r.get("labels",[]))==1 else "#f8ce8d"

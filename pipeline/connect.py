@@ -191,7 +191,7 @@ def stage(source, src, out, data, decisions=None):
             project["facade_totals"]=[gross,glass,glass/gross]
             if project.get("draft"):
                 project.pop("facade_totals")
-                data["log"].append(["草模外墙","未推断开窗，不计算窗墙比"])
+                data["log"].append(["草模外墙","仅核对候选开口，未确定立面尺寸" if "survey" in project else "未推断开窗，不计算窗墙比"])
             else:
                 data["log"].append(["全楼窗墙比",f"模型开口 {glass:.2f} m² / 毛外墙 {gross:.2f} m² = {glass/gross:.2%}"])
             save(model/"hb_walls.csv",facade.FACES,edges)
@@ -467,7 +467,8 @@ def package_geometry(src,model,project):
     run_dxf("check_gbxml.py",path)
     project["export"]=dict(spaces=len(ids),openings=len(hb.apertures)+len(hb.doors),
                            shades=len(hb.shades),extra=sorted(extra),file="model/geometry.xml",
-                           scope=("仅为无开窗草模，层高为假设值，未写回原生模型" if project.get("draft") else
+                           scope=("已写入经外墙匹配的测绘开口，垂直尺寸为假设" if "survey" in project else
+                                  "仅为无开窗草模，层高为假设值，未写回原生模型" if project.get("draft") else
                                   "几何和原有开口。复核参数另存，未写回原生模型"))
 
 
