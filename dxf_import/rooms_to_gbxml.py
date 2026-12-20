@@ -4,7 +4,7 @@
 - Rooms matching --unconditioned (garage...) are kept but get no HVAC.
 - Each room polygon is extruded to --height; adjacent walls are matched so
   interior walls become shared surfaces (what IES / gbXML needs).
-- Windows: --wwr on exterior walls (placeholder until window detection is added).
+- Windows: --wwr on exterior walls or --openings with metric window spans.
 """
 import argparse, json, re, math, sys
 from pathlib import Path
@@ -28,6 +28,9 @@ ap.add_argument("--height", type=float, default=2.44)
 ap.add_argument("--wwr", type=float, default=0.15)
 ap.add_argument("--outdoor", default=r"DECK|PORCH|COVERED|BALCONY|阳台|露台")
 ap.add_argument("--unconditioned", default=r"GARAGE|车库|设备")
+ap.add_argument("--openings", help="metric plan openings JSON, requires --wwr 0")
+ap.add_argument("--sill", type=float, default=.9)
+ap.add_argument("--head", type=float, default=2.1)
 ap.add_argument("--name", default="dxf_model")
 ap.add_argument("--program", default="Generic Office Program",
                 help="program for rooms without a detected use (or all rooms with --uses generic)")
@@ -101,6 +104,47 @@ for room in hb_rooms:
         ap.error(f"Cannot merge faces for {room.display_name}: {ex}")
 Room.intersect_adjacency(hb_rooms, 0.01)
 Room.solve_adjacency(hb_rooms, 0.01)
+
+def add_plan_windows(rooms, windows, sill, head):
+    """Place each horizontal or vertical DXF span on exactly one exterior wall."""
+    from honeybee.aperture import Aperture
+    for number, (p, q) in enumerate(windows, 1):
+        axis = int(p[0] == q[0])
+        cross = 1 - axis
+        start, end = sorted([p[axis], q[axis]])
+        if p[cross] != q[cross] or end - start <= .02:
+            ap.error(f"Invalid axis-aligned span for window {number}")
+        matches = []
+        for room in rooms:
+            for face in room.faces:
+                if not isinstance(face.type, Wall) or face.boundary_condition != bcs.outdoors:
+                    continue
+                points = [(v.x, v.y) for v in face.geometry.boundary]
+                along = [v[axis] for v in points]
+                across = [v[cross] for v in points]
+                if (max(across) - min(across) < .0001
+                        and abs(across[0] - p[cross]) <= .35
+                        and min(along) + .01 < start and end < max(along) - .01):
+                    matches.append((face, across[0]))
+        if len(matches) != 1:
+            ap.error(f"Window {number} needs review ({len(matches)} possible walls)")
+        face, offset = matches[0]
+        vertices = [Point3D(offset, x, z) if axis else Point3D(x, offset, z)
+                    for x, z in ((start, sill), (end, sill), (end, head), (start, head))]
+        geometry = Face3D(vertices)
+        if geometry.normal.dot(face.geometry.normal) < 0:
+            geometry = Face3D(vertices[::-1])
+        face.add_aperture(Aperture(f"PlanWin_{number:03d}", geometry))
+
+
+if a.openings:
+    if a.wwr or not 0 < a.sill < a.head < a.height:
+        ap.error("--openings requires --wwr 0 and 0 < sill < head < height")
+    with open(a.openings, encoding="utf-8-sig") as f:
+        openings = json.load(f)
+    if openings.get("units") != "m":
+        ap.error("Opening coordinates must be in metres")
+    add_plan_windows(hb_rooms, openings["windows"], a.sill, a.head)
 
 # windows on exterior walls
 for room in hb_rooms:

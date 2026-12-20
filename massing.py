@@ -2,7 +2,7 @@
 
     tools/modeler/.venv/Scripts/python.exe tools/designbuilder_mcp/massing.py 參數.json 輸出資料夾
 
-只做常見量體: rect 矩形、L、U(開口朝北)、T(橫翼在北)、courtyard 回字、podium_tower 裙樓加塔樓。
+量體支援 terraced 分段退台多塔、 rect 矩形、L、U(開口朝北)、T(橫翼在北)、courtyard 回字、podium_tower 裙樓加塔樓。
 每層切 4.5 m 周邊區加一個核心區(ASHRAE / DOE 原型建築的做法), 翼太窄時整層一區。
 熱區名稱 "F03 North" / "F03 Core", 區塊(樓層)名稱 "F03"; 用途只寫進熱區清單, 由 MCP 匯入 DB 後再用 DB 範本庫套用。
 座標: x 向東、y 向北, 原點在量體西南角(裙樓加塔樓時在裙樓西南角)。rotation 給角度時整棟繞原點順時針轉,
@@ -35,6 +35,7 @@ SHAPES = {
     "T": ("width", "depth", "stem_width", "bar_depth"),             # 北側橫翼 width × bar_depth, 南側直翼 stem_width 寬
     "courtyard": ("width", "depth", "court_width", "court_depth"),  # 中央天井
     "podium_tower": ("podium", "tower"),
+    "terraced": ("tiers",),
 }
 DEFAULTS = {"stories": 1, "floor_height": 3.6, "wwr": 0.4, "perimeter_depth": 4.5, "uses": {}, "default_use": "辦公",
             "rotation": 0}
@@ -54,6 +55,42 @@ def _rect(x, y, w, d):
     return [(x, y), (x + w, y), (x + w, y + d), (x, y + d)]
 
 
+def terraced_plates(tiers):
+    """Stacked podiums and towers. Each plate is [x, y, width, depth] in metres."""
+    import math
+    if not isinstance(tiers, list) or not tiers:
+        raise ValueError("tiers 需要至少一段樓層")
+    floors, heights, supports = [], [], []
+    narrow = math.inf
+    for n, tier in enumerate(tiers, 1):
+        if not isinstance(tier, dict) or type(tier.get("stories")) is not int or tier["stories"] < 1:
+            raise ValueError(f"第 {n} 段 stories 須為正整數")
+        h = _num(tier, "height")
+        blocks = tier.get("blocks")
+        if not math.isfinite(h) or not isinstance(blocks, list) or not blocks:
+            raise ValueError(f"第 {n} 段需要有效高度與 blocks")
+        spans, plate = [], []
+        for b in blocks:
+            if (not isinstance(b, list) or len(b) != 4 or
+                    any(type(v) not in (int, float) or not math.isfinite(v) for v in b)):
+                raise ValueError(f"第 {n} 段 blocks 須為 [x,y,寬,深]")
+            x, y, w, d = b
+            if w <= 0 or d <= 0:
+                raise ValueError("樓板寬深必須為正")
+            if supports and not any(l <= x and r >= x+w and a <= y and t >= y+d for l,a,r,t in supports):
+                raise ValueError(f"第 {n} 段塔樓超出下方樓板")
+            if any(min(r, x+w)-max(l, x) > -0.01 and min(t, y+d)-max(a, y) > -0.01
+                   for l,a,r,t in spans):
+                raise ValueError(f"第 {n} 段塔樓重疊或間距不足 1 cm")
+            spans.append((x, y, x+w, y+d))
+            plate.append((_rect(x, y, w, d), []))
+            narrow = min(narrow, w, d)
+        supports = spans
+        floors.extend([plate] * tier["stories"])
+        heights.extend([h] * tier["stories"])
+    return floors, heights, narrow
+
+
 def plates(p):
     """→ (每層的 [(外框點, [洞的點])], 每層樓高, 最窄翼寬)。"""
     shape = p.get("shape", "rect")
@@ -63,6 +100,8 @@ def plates(p):
     if missing:
         raise ValueError(f"{shape} 要給 {', '.join(SHAPES[shape])}; 缺少 {', '.join(missing)}")
     fh = _num(p, "floor_height")
+    if shape == "terraced":
+        return terraced_plates(p["tiers"])
     if shape == "podium_tower":
         pod, tow = p["podium"], p["tower"]
         for k in TOWER_KEYS:
@@ -231,7 +270,7 @@ def build(p):
             # 同一層同朝向有好幾區(U、回字)時每個都編號
             room.display_name = f"{floor_label(n)} {d}" + (f" {count[d]}" if dirs.count(d) > 1 else "")
             zones.append({"name": room.display_name, "floor": n, "block": floor_label(n), "direction": d,
-                          "use": use, "area_m2": round(room.floor_area, 1),
+                          "use": use, "area_m2": round(room.floor_area, 5),
                           # 標籤放在區內最寬處(U 形核心區的頂點平均點會落在別區)
                           "label_at": [round(c, 2) for c in tuple(room.floor_geometry.pole_of_inaccessibility(0.05))[:2]],
                           "polygon": [[round(pt.x, 3), round(pt.y, 3)] for pt in room.floor_geometry.boundary],
@@ -319,7 +358,7 @@ def main():
     plans.write_text(plan_html(p, zones, offset), encoding="utf-8")
     info = {"xml": str(xml), "plans": str(plans), "zones": zones, "perimeter_offset": offset,
             "rotation": p.get("rotation") or 0, "wwr_by_facade": _wwr(p),
-            "floors": max(z_["floor"] for z_ in zones), "floor_m2": round(sum(z_["area_m2"] for z_ in zones), 1)}
+            "floors": max(z_["floor"] for z_ in zones), "floor_m2": round(sum(r.floor_area for r in hb.rooms), 3)}
     (out_dir / f"{p['name']}_zones.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({k: v for k, v in info.items() if k != "zones"} | {"zone_count": len(zones)}, ensure_ascii=False))
 

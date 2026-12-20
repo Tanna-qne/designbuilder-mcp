@@ -25,6 +25,32 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
 
+    def test_plan_openings(self):
+        doc = ezdxf.new()
+        doc.units = 1
+        m = doc.modelspace()
+        for y in (0, 5, 10):
+            m.add_line((20, y), (60, y), dxfattribs={"layer": "A-GLAZ"})
+        for x, end in [(0, (0, 30)), (100, (130, 0))]:
+            m.add_arc((x, 0), 30, 0, 90, dxfattribs={"layer": "A-DOOR"})
+            m.add_line(end, (x, 0), dxfattribs={"layer": "A-DOOR"})
+        doc.saveas(self.out / "test.dxf")
+        self.script("prepare_inch_plan.py", self.out / "test.dxf", self.out)
+        spans = self.out / "openings.json"
+        data = json.loads(spans.read_text())
+        self.assertEqual(data["doors"][0]["ends"][1], [.762, 0])
+        self.assertEqual(data["doors"][1]["ends"][1], [2.54, .762])
+        self.assertEqual(data["windows"], [[[.508, .127], [1.524, .127]]])
+        rooms = self.out / "rooms.json"
+        rooms.write_text(json.dumps({"rooms": [{"name": "Living",
+                          "polygon_m": [[0, 0], [5, 0], [5, 4], [0, 4]]}]}))
+        args = ("rooms_to_gbxml.py", rooms, "--openings", spans, "--wwr", "0", "--out", self.out)
+        self.script(*args)
+        self.assertEqual(len(ET.parse(self.out / "dxf_model.xml").findall(".//{*}Opening")), 1)
+        data["windows"] = [[[.5, 1], [1.5, 1]]]
+        spans.write_text(json.dumps(data))
+        self.assertIn("needs review", self.script(*args, success=False).stderr)
+
     def plan(self, gap, block=False):
         doc = ezdxf.new()
         doc.units = 4
