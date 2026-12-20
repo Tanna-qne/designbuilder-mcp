@@ -1,16 +1,18 @@
-# 建筑能耗工具开发交接｜2026-12-20
+# 给 Gemini 的交接｜优先打通建筑能耗工具流水线
 
-先确认分支。当前有两条从同一个提交 `6b02c4e` 分出的开发线，默认分支 main 没有这些完整成果。请保留两边历史，不要强推或覆盖已有工作。
+**2026-12-20 更新。暂停所有新模拟，直到用户明确恢复。** 这轮只做代码整合、文件转换、静态核对和离线测试。不要启动 DesignBuilder、EnergyPlus、IES VE 或其他求解器，不要重跑办公楼、批量生成模拟结果、做参数扫描或校准。任何步骤缺数据，就标明缺什么、阻塞哪一步。不要用演示结果补真实项目的空缺。
 
-## 从哪里接手
+**第一个交付物**是能复现下列漏读和错配问题的失败测试，以及修复后的结果。先保证程序能发现错误，再把已有模块接起来。不要再扩展单独的计算工具。
 
-| 任务 | 分支与入口 | 当前边界 |
-|---|---|---|
-| 办公楼 CAD 到 DesignBuilder 的验证 | [codex/db-validation](https://github.com/Tanna-qne/designbuilder-mcp/tree/codex/db-validation) · [验证记录](https://github.com/Tanna-qne/designbuilder-mcp/blob/ad8b2b87284f50b02ac44ff98708a05f15fa9ae3/docs/office-cad.md) | 已有模型保存后重开与参数回读记录，楼层面积差异待排查 |
-| 批处理、建筑模拟前后复核 | 本分支 feature/offline-room-review · [流水线用法](pipeline/README.md) | 运行入口为 pipeline/flow.py，读取本地 DXF、JSON 和约定格式的 CSV |
-| 原有工具 | [房间复核](offline_review/README.md) · [模型准备](model_prep/README.md) · [结果分析](results_review/README.md) | 判定规则和回填在各模块维护，流水线没有自动执行房间 Excel 回填或调用模拟软件 |
+## 1. 在独立分支整合，保留两边历史
 
-从仓库根目录执行以下只读检查，核对本地工作区和远端分支后再开发。分支可能已前进，请以当前提交为准。
+| 已有工作 | 接手位置 |
+|---|---|
+| 离线主入口、单项目和批处理 | [feature/offline-room-review](https://github.com/Tanna-qne/designbuilder-mcp/tree/feature/offline-room-review) · [入口代码](pipeline/flow.py) · [文件约定](pipeline/README.md) |
+| 多层 CAD、DesignBuilder 几何和原生回读记录 | [codex/db-validation](https://github.com/Tanna-qne/designbuilder-mcp/tree/codex/db-validation) · [办公楼记录](https://github.com/Tanna-qne/designbuilder-mcp/blob/ad8b2b87284f50b02ac44ff98708a05f15fa9ae3/docs/office-cad.md) |
+| 已有独立工具 | [图纸与 gbXML](dxf_import/README.md) · [房间识别及回填](offline_review/README.md) · [照明和新风](lighting_oa/README.md) · [建模准备](model_prep/README.md) · [结果复核](results_review/README.md) |
+
+审查基线为离线分支 `00c779f` 和验证分支 `ad8b2b8`，共同祖先为 `6b02c4e`。接手时先核对最新远端，避免从缺少流水线的 main 开始。保留未提交工作。工作区干净后从最新离线分支创建独立集成分支，在该分支合入验证分支，保留两个父提交。若已有集成分支则先检查并续用。不要强推、改写原分支或直接合入 main。
 
 ```sh
 git status --short --branch
@@ -19,44 +21,68 @@ git log --oneline --left-right origin/feature/offline-room-review...origin/codex
 git diff --stat origin/feature/offline-room-review origin/codex/db-validation
 ```
 
-## 优先接续办公楼验证
+合并只是准备工作。把两个目录放在一起，或让所有脚本共用一个启动按钮，都不能证明数据已经传到下一步。
 
-12 月 20 日的三个远程检查点都在 codex/db-validation。
+## 2. P0　先拦住错误的成功报告
 
-- [7aa9667](https://github.com/Tanna-qne/designbuilder-mcp/commit/7aa966780053fc7d7429cf6432b2b36dd32b0412) 新增多塔楼示例、英寸图纸准备和实测窗宽处理。
-- [aa644f7](https://github.com/Tanna-qne/designbuilder-mcp/commit/aa644f7b58e37614ea182e1485db4fd2c1d8d342) 新增 cad_zones.py、dxf_import/dwglab_office.py 及办公楼说明。
-- [ad8b2b8](https://github.com/Tanna-qne/designbuilder-mcp/commit/ad8b2b87284f50b02ac44ff98708a05f15fa9ae3) 记录原生回读结果及[逐层面积对照](https://github.com/Tanna-qne/designbuilder-mcp/blob/ad8b2b87284f50b02ac44ff98708a05f15fa9ae3/docs/office-readback.csv)。
+以下是上轮审查中用最小样例复现的现象。把它们写成自动回归测试，保留修复前后的结果。
 
-根据该分支的验证记录，DesignBuilder 2025.1.1 导入接口返回 False，但另存、重开后 170 个热区名称匹配，8,487 项请求的活动和照明参数在既定容差下未发现不一致。几何轮廓约 2,152.02 m²，软件回读热区面积约 1,748.37 m²，相差约 18.76%。这是待查差异。参数回读没有验证有效使用面积、全年能耗或规范符合性。
+| 输入 | 现状 | 修复验收 |
+|---|---|---|
+| 仅放 layout.json、zones.json 和 office-readback.csv | 入口识别不到支持的输入。把 zones.json 改名为 plan.json 也无法解析 | 按结构识别来源，支持的文件进入对应步骤，无法识别的给出具体原因 |
+| 上一组再加合法 hourly.csv | 能耗表完成，模型资料被静默跳过 | 每份文件在运行清单里有去向。漏读关键资料时状态必须为部分完成、待复核或失败，不能显示全部完成 |
+| rooms.csv 只有 R01，cooling.csv 只有 R99，无 zones.csv | 仍能出报告 | 无分区表也要核对房号。列出两侧缺失 ID 和来源，阻止关联计算。可独立计算的部分明确标注覆盖范围 |
+| 仅提交单层 plan.dxf | 只产生房间轮廓、候选墙和候选分区，后续模块没有接收这些数据 | 自动提取已有信息，把缺项集中列出。确认后可续跑，用户不用手动改名、搬表或重新抄录 |
+| 同一父目录中一好一坏两个项目 | 现有批处理有失败隔离，需要在整合后保留 | 好项目独立完成，坏项目列出文件、记录、原因和修复建议。汇总页和退出状态一致 |
 
-下一步建议先做可独立复核的面积核算，暂缓改几何或校准能耗。
+给每个项目生成输入清单和阶段日志，记录文件、识别格式、行数、消费模块、输出路径、状态和原因。区分未提供、未识别、已跳过、待确认、失败和完成。碰到输入冲突时，不得静默选择其中一份。不要把上一次输出当成本次输入。
 
-1. 读取 office-readback.csv，按层算差值和相对差，整体用各列汇总后求比值。只保留展示精度时注意总计舍入。
-2. 对比首层、一个典型层和退台顶层，分别核查外轮廓、墙中线、净使用面积、内墙厚度、井道、核心筒和空洞的口径。不要用统一修正系数抹平差值。
-3. 用简单矩形房间和带已知墙厚的两间房做最小复现。把导入返回值、存盘、重开、区名匹配、面积和属性持久化分开记录。没有可用的授权环境时，只报告离线结果。
-4. 如需把两条开发线一起测试，先从最新验证分支创建独立集成分支，在工作区干净且确认两边差异后再合入离线工具。重点回归 dxf_import、坐标单位和窗面积，保留两个原分支。
+## 3. P0　统一项目数据和跨表检查
 
-## 离线流水线复现
+在 `pipeline/flow.py` 的 preflight 与 evaluate 之间共用同一份项目数据。建议使用版本化的 project.json 或等效内部结构，避免各模块分别猜测 ID 和单位。
 
-在 feature/offline-room-review 的仓库根目录执行。推荐 Python 3.12。Windows 可用 py -3 替代 python3。演示使用合成数据，纯 CSV 演示只需标准库，DXF 测试另需 ezdxf 和 Shapely 2.1+，GEOS 3.12+。
+- 保留项目、楼层、原始房间 ID、全局房间 ID、热区 ID、系统、用途、几何、内外边界、开口、净面积与轮廓面积、时刻表、单位和来源。房间和热区允许多对一。不要按行号或同名房间自动跨层匹配。
+- 区分多层 layout.json 的 floors[].rooms[]、cad_zones.py 导出的 zones.json 数组、模拟输出目录中的同名热区映射、Honeybee geometry.json 以及原单层 rooms.json。不要靠改扩展名或重命名解决。按层处理轮廓，不能把不同层的重合投影判作房间重叠。
+- 在房间、热区、外墙、照明、新风、设计负荷、逐时冷热负荷之间检查唯一性和映射。未知编号、重复 ID、缺层、缺单位及多义匹配进入同一张复核表。明确区分零与缺失。多房间共享热区时禁止重复累计同一条热区负荷。
+- [results.py](results.py) 的逐时导出使用 1–24 的小时结束标记，离线入口用 0–23 的小时起点。同一日的 1 对应 00:00，24 对应 23:00。原表没有年份时要求确认年份。校验闰日、缺口、重复与各表时间范围。kW、kWh、W 和 J 分开处理，按单位与步长明确转换，保留原列名和换算记录。
 
-```sh
-python3 pipeline/flow.py --demo
-python3 -m unittest discover -s pipeline -p test_flow.py -v
-```
+## 4. P1　把现有模块接成一条流程
 
-- 打开终端输出目录的 dashboard.html。演示预期 8,760 小时、7 间房、6 个候选热区、3 个异常时段。汇总窗墙比为 40 / 108.5 ≈ 36.87%。同时冷峰约 49.273 kW，各房间独立冷峰之和约 58.839 kW。不要把这组练习值当作上面的办公楼实测数据。
-- 单项目用 `python3 pipeline/flow.py "/path/to/project"`。批量用 `python3 pipeline/flow.py --batch "/path/to/parent"`。Windows 可用 pipeline 下的 demo.bat、start.bat、batch.bat。默认输出在新目录内，批处理的 index.html 和 index.csv 分别供人阅读和归档。
-- flow.py 串联各步骤，facade.py 输出外墙、朝向、窗墙比和热区候选，airloads.py 处理新风，peaks.py 处理同时峰值和持续曲线，dashboard.py 输出静态看板。上游接口依赖 model_prep、results_review 和 dxf_import，保留同级目录结构。
-- 从图纸提取的候选墙需人工确认外墙、层高、窗面积、图纸北向和相邻关系。标准化 CSV 中冷、热负荷分表，单位为 kW，逐时用电为 kWh，按本地整点起始时间对齐。模型模拟与结果导出由用户在授权环境完成。
+| 顺序 | 复用的代码 | 下游必须实际收到什么 |
+|---|---|---|
+| 1. 图纸与几何 | dxf_import、dwglab_office.py、cad_zones.py、已有 JSON | 分层房间、邻接、图块、开口、来源与单位。专用办公楼脚本只适用于对应图纸，其他项目不能硬套 |
+| 2. 分类和计算 | offline_review、lighting_oa、model_prep、pipeline/facade.py | 决策记录、用途候选、灯具与人数线索、新风量、围护结构、朝向、窗墙比、时刻表。未确认图块不能直接当设计人数或功率 |
+| 3. 集中复核 | offline_review/exchange.py、已有记忆库 | 一份待确认清单。默认只展示缺项、冲突和低置信度项。确认后按项目、来源版本和稳定 ID 回填。来源改变时失效旧决定，保留历史 |
+| 4. 准备交付 | 已有 gbXML 导出和检查、几何及参数映射 | 仅做离线文件准备和静态检查。区分已写入的几何、另存的参数、未能写入的字段。到此停下，不启动模拟 |
+| 5. 已有结果复核 | results_review、pipeline/peaks.py、dashboard.py | 有历史结果才读取。把模型编号、使用时段、面积和负荷按来源连接，输出 Excel、看板、异常明细和日志。无结果时只显示建模准备状态 |
+
+顺序 4 和 5 相互独立，已有结果不用先重建模型。演示目录预先具备多张参数表，不能作为图纸自动贯通的验收证据。需增加修改一项上游数据、验证下游随之更新的测试，例如会议室人数改变后，相应新风需求应重新计算，其他房间及历史报告保持不变。不得据此生成新的模拟负荷。
+
+## 5. P1　只用现有数据审计面积差异
+
+以[已提交的逐层对照 CSV](https://github.com/Tanna-qne/designbuilder-mcp/blob/ad8b2b87284f50b02ac44ff98708a05f15fa9ae3/docs/office-readback.csv)为基线。以下数字是对该表的复算，差额定义为轮廓面积减回读面积。
+
+| 范围 | 轮廓面积 m² | 回读面积 m² | 差额 m² |
+|---|---:|---:|---:|
+| F01 | 219.605 | 184.100 | 35.505 |
+| F02–F10 共九层 | 1800.504 | 1458.018 | 342.486 |
+| F11 | 131.916 | 106.248 | 25.668 |
+| 全楼 | 2152.025 | 1748.366 | 403.659 |
+
+全楼相对差约 18.76%，典型层合计占差额约 84.85%。先追 F02 一层，再对照首层和顶层。按已有图纸、几何和回读记录核对轮廓、墙中线、净面积、墙厚、核心筒、井道和空洞。若缺逐房间资料，明确列出缺口；不要假设原因、用统一系数修正或补跑模拟。
+
+历史记录显示导入接口返回 False，另存重开后 170 个区名匹配，8,487 项参数在既定容差内未见不一致。分别保留这些状态，不能据此判定面积正确或全年性能已验证。
+
+## 6. 交付前检查
+
+- [ ] 一个入口可串联图纸识别、统一复核、参数回填和报告。已有数据无需手抄，缺资料有清单。
+- [ ] 单项目和批处理都通过上述失败用例。额外覆盖不同楼层同名房间、小时结束标记 24、闰日、单位混用、旧复核表误用。
+- [ ] 使用已有公开或获准的脱敏图纸做一次离线端到端检查，记录自动完成、待确认、未支持的步骤。仅在本地处理文件。若拿不到原图，注明未验证，不能用预填参数的演示代替。
+- [ ] 报告面积审计结论及证据缺口，附修改文件、测试命令、测试结果、提交号和剩余问题。明确说明没有启动模拟。未经用户明确要求不要恢复模拟。
 
 ## 已测与未测
 
-交接前，离线工具组合在 Python 3.12 的测试环境跑过 61 项测试。交接时另行重跑了流水线 14 项测试及标准库演示。完整组合的复现命令如下，需要先准备各模块依赖和 pytest。
-
-```sh
-python3 -m pytest -q lighting_oa/test_lighting.py lighting_oa/demo/test_demo.py dxf_import/test_dxf.py offline_review/test_review.py results_review/test_results.py model_prep/test_prep.py pipeline/test_flow.py
-```
+交接前，离线工具组合在 Python 3.12 的测试环境跑过 61 项测试。其中流水线专项 14 项。这些是旧版本的历史记录，不能证明两分支已经贯通。本次只更新文档，没有运行模拟。先检查各模块 test_*.py，只选用不启动求解器、不生成模拟结果的离线用例。不要直接启动整个演示或模拟任务。
 
 未在 Windows 实机、真实客户项目或 IES VE 原生导入环境实测。后续优先验证中文目录、双击启动、Excel 打开、错列与缺时段提示，并用获准的脱敏样例建立导出字段映射。批处理回归至少保留一好一坏两个项目，验证失败隔离和退出码。
 
