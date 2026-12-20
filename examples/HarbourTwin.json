@@ -1,0 +1,77 @@
+{
+  "name": "HarbourTwin",
+  "shape": "terraced",
+  "perimeter_depth": 4.5,
+  "wwr": 0.38,
+  "wwr_north": 0.44,
+  "wwr_east": 0.3,
+  "wwr_south": 0.48,
+  "wwr_west": 0.26,
+  "uses": {
+    "1": "大廳",
+    "2": "商店",
+    "3-": "辦公"
+  },
+  "tiers": [
+    {
+      "stories": 2,
+      "height": 4.8,
+      "blocks": [
+        [
+          0,
+          0,
+          80,
+          44
+        ]
+      ]
+    },
+    {
+      "stories": 5,
+      "height": 3.8,
+      "blocks": [
+        [
+          5,
+          9,
+          32,
+          30
+        ],
+        [
+          45,
+          5,
+          30,
+          26
+        ]
+      ]
+    },
+    {
+      "stories": 3,
+      "height": 3.8,
+      "blocks": [
+        [
+          5,
+          13,
+          28,
+          26
+        ],
+        [
+          49,
+          5,
+          26,
+          22
+        ]
+      ]
+    },
+    {
+      "stories": 4,
+      "height": 3.8,
+      "blocks": [
+        [
+          5,
+          17,
+          24,
+          22
+        ]
+      ]
+    }
+  ]
+}

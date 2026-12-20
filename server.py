@@ -1369,12 +1369,14 @@ def db_build_model(params: dict, template_dsb: str = "", location: str = "") -> 
 
     Args:
         params: name(英文、數字、底線)與量體:
-            shape: rect | L | U | T | courtyard | podium_tower
+            shape: rect | L | U | T | courtyard | podium_tower | terraced
             rect: width, depth(m, x 向東、y 向北); L: 再加 notch_width, notch_depth(東北角挖掉);
             U: notch_width, notch_depth(北側中間開口); T: stem_width, bar_depth(北側橫翼);
             courtyard: court_width, court_depth(中央天井);
             podium_tower: podium {width, depth, stories, floor_height}, tower {width, depth, stories,
                 floor_height, offset_x, offset_y}(塔樓預設置中, offset 從置中位置平移)
+            terraced: tiers 由低到高，每段給 stories、height (單層高度)、blocks (多個 [x,y,寬,深]，單位 m)。
+                每棟須在下層樓板範圍內。參考 examples/HarbourTwin.json。匯入後需逐區核對用途。
             其他: stories(預設 1), floor_height(預設 3.6), wwr 窗牆比(預設 0.4),
             wwr_north / wwr_east / wwr_south / wwr_west 各立面窗牆比(選填, 依轉向後的實際朝向),
             rotation 朝向(從正北順時針轉的角度, 預設 0), uses 各層用途 {"1": "大廳", "2-5": "辦公", "6-": "會議"}, default_use(預設 辦公), perimeter_depth(預設 4.5)
