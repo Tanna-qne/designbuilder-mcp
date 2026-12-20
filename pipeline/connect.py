@@ -279,6 +279,7 @@ def load_links(src,project,systems):
                 if rooms[uid].get("floor") and rooms[uid]["floor"]!=handle["block"]:
                     raise ValueError(f"句柄 {token} {uid} 楼层冲突")
                 rooms[uid]["zone_handle"]=token
+    selected=dict(systems)
     previous=None
     for name in ("cooling.csv","heating.csv"):
         if not (src/name).exists():
@@ -290,11 +291,17 @@ def load_links(src,project,systems):
             raise ValueError(name+" 重复 ID")
         if rooms:
             if ids==zones.keys():
+                by_zone={}
                 for zid,group in zones.items():
                     codes={systems.get(uid,"") for uid in group}
                     if len(codes)>1:
                         raise ValueError(f"热区 {zid} 跨空调系统，无法唯一匹配")
-                    systems[zid]=codes.pop()
+                    by_zone[zid]=codes.pop()
+                if ids==rooms.keys():
+                    conflicts=sorted(k for k in ids if by_zone[k]!=systems.get(k,""))
+                    if conflicts:
+                        raise ValueError(f"{name} 房间与热区编号存在歧义，系统归属不同 {conflicts}，请区分编号")
+                selected=by_zone
             else:
                 if ids!=rooms.keys():
                     sources=" / ".join(project.get("room_lists",[])) or "项目房间"
@@ -309,7 +316,7 @@ def load_links(src,project,systems):
         if previous is not None:
             compare(previous,ids,"cooling.csv",name)
         previous=ids
-    return systems
+    return selected
 
 
 def room_review(src,out,project,history_dir):
