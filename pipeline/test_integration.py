@@ -211,3 +211,76 @@ class Integration(unittest.TestCase):
             boundary.run(Path("case.dsb.xml"),self.src,self.src,project)
         self.assertAlmostEqual(project["boundary"]["sums"][-1],0)
         self.assertAlmostEqual(project["boundary"]["sums"][3],.3*(4+3)-.3**2)
+
+    def new_list(self, zoned=False):
+        header="room_id name area_m2".split()
+        rows=[["R01","Office",20],["R02","Meeting",30]]
+        if zoned:
+            header.append("zone_id")
+            for row in rows:
+                row.append("Z1")
+        save(self.src/"new.csv",header,rows)
+        return header,rows
+
+    def test_new_missing_load(self):
+        self.new_list()
+        for file in ("cooling.csv","heating.csv"):
+            with self.subTest(file=file):
+                save(self.src/file,["timestamp","R01"],[["2025-01-01 00:00",16]])
+                with self.assertRaisesRegex(ValueError,file+r".*缺.*R02"):
+                    flow.run(self.src)
+                (self.src/file).unlink()
+        self.assertFalse(list(self.src.glob("review-*")))
+
+    def test_new_conflicts_with_rooms(self):
+        header,rows=self.new_list()
+        rows[1][0]="R03"
+        save(self.src/"rooms.csv",header,rows)
+        with self.assertRaisesRegex(ValueError,"new.csv.*R02.*rooms.csv.*R03"):
+            flow.run(self.src)
+
+    def test_new_with_permuted_ids(self):
+        header,rows=self.new_list()
+        first=read(flow.run(self.src)/"project.json")
+        self.assertEqual(set(first["rooms"]),{"R01","R02"})
+        self.assertEqual(first["files"]["new.csv"][3],"model/zones.csv")
+        save(self.src/"rooms.csv",header,rows[::-1])
+        save(self.src/"cooling.csv",["timestamp","R02","R01"],[["2025-01-01 00:00",7,16]])
+        dest=flow.run(self.src)
+        data=read(dest/"project.json")
+        self.assertIn("new.csv",data["rooms"]["R02"]["sources"])
+        with (dest/"loads/peaks.csv").open(encoding="utf-8-sig") as stream:
+            self.assertEqual(float(list(csv.reader(stream))[1][3]),23)
+
+    def test_new_zone_and_extra(self):
+        self.new_list(zoned=True)
+        save(self.src/"heating.csv",["timestamp","Z1","Z9"],[["2025-01-01 00:00",10,7]])
+        with self.assertRaisesRegex(ValueError,"heating.csv.*Z9"):
+            flow.run(self.src)
+        (self.src/"heating.csv").unlink()
+        save(self.src/"heating.csv",["timestamp","Z1"],[["2025-01-01 00:00",10]])
+        dest=flow.run(self.src)
+        self.assertEqual(len(read(dest/"project.json")["rooms"]),2)
+        with (dest/"loads/room_peaks.csv").open(encoding="utf-8-sig") as stream:
+            self.assertEqual([r[1] for r in list(csv.reader(stream))[1:]],["Z1"])
+
+    def test_new_revision_only(self):
+        save(self.src/"old.csv",["name","area_m2"],[["Office",20]])
+        save(self.src/"new.csv",["name","area_m2"],[["Meeting",30],["Lobby",11]])
+        data=read(flow.run(self.src)/"project.json")
+        self.assertEqual(data["files"]["new.csv"][3:5],["model/changes.csv","完成"])
+        self.assertEqual(data["files"]["new.csv"][2],"版本比对")
+
+    def test_new_bad_batch_cli(self):
+        import subprocess
+        self.new_list()
+        save(self.src/"cooling.csv",["timestamp","R01"],[["2025-01-01 00:00",16]])
+        ok=self.root/"valid"
+        ok.mkdir()
+        save(ok/"new.csv",["room_id","name","area_m2"],[["R05","Office",20]])
+        result=subprocess.run([sys.executable,flow.__file__,self.root,"--batch","--out",self.root/"_out"],
+                              capture_output=True)
+        self.assertEqual(result.returncode,1)
+        folder=next((self.root/"_out").glob("batch-*"))
+        self.assertEqual(len(list(folder.glob("*/dashboard.html"))),1)
+        self.assertIn("R02",(folder/"index.csv").read_text(encoding="utf-8-sig"))
