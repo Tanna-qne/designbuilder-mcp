@@ -85,3 +85,129 @@ class Integration(unittest.TestCase):
         self.assertEqual(n,1)
         self.assertEqual(len(list(folder.glob("*/dashboard.html"))),1)
         self.assertIn("R99",(folder/"index.csv").read_text(encoding="utf-8-sig"))
+
+    def test_explicit_annual_clock(self):
+        save(self.src/"cooling.csv",["月","日","時(1–24,該小時結束)","R1 (W)","R2 [kW]"],
+             [[2,29,24,2000,1],[3,1,1,1000,0]])
+        with self.assertRaisesRegex(ValueError,"年份"):
+            flow.run(self.src)
+        (self.src/"year.txt").write_text("2023")
+        with self.assertRaisesRegex(ValueError,"日期|年月"):
+            flow.run(self.src)
+        (self.src/"year.txt").write_text("2024")
+        out=flow.run(self.src)
+        self.assertIn("2024-02-29 23:00",(out/"dashboard.html").read_text(encoding="utf8"))
+        self.assertIn("3.0",(out/"loads/peaks.csv").read_text(encoding="utf-8-sig"))
+
+    def test_electricity_units(self):
+        self.put("settings.json",{"columns":{"hourly.csv":{"Meter (J)":"base_kwh"}}})
+        (self.src/"year.txt").write_text("2025")
+        save(self.src/"hourly.csv",["月","日","時(1–24,該小時結束)","Meter (J)"],[[1,1,1,3600000]])
+        data=read(flow.run(self.src)/"project.json")
+        self.assertEqual(data["conversions"][0][3],"base_kwh")
+        with (self.src/"hourly.csv").open("a",encoding="utf8") as f:
+            f.write("1,1,1,3600\n")
+        with self.assertRaises(ValueError):
+            flow.run(self.src)
+
+    def test_names_repeat_and_geometry_conflicts(self):
+        self.model()
+        src=self.src/"layout.json"
+        layout=read(src)
+        layout["floors"][0]["rooms"][0]["polygon"][1][0]=6
+        self.put("layout.json",layout)
+        with self.assertRaisesRegex(ValueError,"冲突"):
+            flow.run(self.src)
+        (self.src/"zones.json").unlink()
+        (self.src/"office-readback.csv").unlink()
+        for f in layout["floors"]:
+            f["rooms"][0].update(name="会议室",room_id="R01")
+        self.put("layout.json",layout)
+        data=read(flow.run(self.src)/"project.json")
+        self.assertEqual(set(data["rooms"]),{"F01/R01","F02/R01"})
+
+    def test_zone_series_counted_once(self):
+        save(self.src/"zones.csv",["room_id","zone_id","name","system"],
+             [["A","Z","room 1","S"],["B","Z","room 2","S"]])
+        save(self.src/"cooling.csv",["timestamp","Z"],[["2026-01-01 00:00",2]])
+        with (flow.run(self.src)/"loads/peaks.csv").open(encoding="utf-8-sig") as f:
+            self.assertEqual([float(r[3]) for r in list(csv.reader(f))[1:]],[2,2])
+
+    def test_decisions_recalculate_and_expire(self):
+        import openpyxl
+        save(self.src/"lpd.csv",["space_type","keywords","lpd_w_per_ft2"],[["Test","meeting",1]])
+        save(self.src/"oa.csv",["space_type","rp_cfm_per_person","ra_cfm_per_ft2","default_people_per_1000ft2"],
+             [["Test",5,.06,10]])
+        save(self.src/"rooms.csv",["room_id","name","area_m2","people","space_type"],
+             [["R1","Meeting",30,3,"Test"],["R2","Meeting",50,5,"Test"]])
+        save(self.src/"air.csv","case outdoor_c outdoor_rh indoor_c indoor_rh pressure_kpa room_id".split(),
+             [["A",32,60,25,45,101.325,"R1"]])
+        first=flow.run(self.src)
+        book=openpyxl.load_workbook(first/"review/room_review.xlsx")
+        book["人工确认"]["E2"]=10
+        patch=self.root/"确认.xlsx"
+        book.save(patch)
+        book.close()
+        def oa(path):
+            return [r["review"]["voz_l_s"] for r in read(path/"project.json")["rooms"].values()]
+        a=oa(first)
+        second=flow.run(self.src,decisions=patch)
+        b=oa(second)
+        with (second/"model/fresh_air.csv").open(encoding="utf-8-sig") as f:
+            self.assertAlmostEqual(float(list(csv.reader(f))[1][1]),b[0]*3.6)
+        self.assertGreater(b[0],a[0])
+        self.assertEqual(a[1],b[1])
+        self.assertEqual(oa(first),a)
+        (self.src/"rooms.csv").write_bytes((self.src/"rooms.csv").read_bytes().replace(b",30,",b",35,"))
+        with self.assertRaisesRegex(ValueError,"原始数据"):
+            flow.run(self.src,decisions=patch)
+
+    def test_unrecognized_file_is_visible(self):
+        self.model()
+        self.put("opaque.json",{"other":[]})
+        data=read(flow.run(self.src)/"project.json")
+        self.assertEqual(data["files"]["opaque.json"][4],"未识别")
+        self.assertEqual(data["status"],"待复核")
+
+    def test_courtyard_candidates(self):
+        self.put("rooms.json",{"rooms":[dict(name="A",polygon_m=[[0,0],[8,0],[8,8],[0,8]],
+                  holes_m=[[[1,1],[2,1],[2,2],[1,2]]])]})
+        data=read(flow.run(self.src)/"project.json")
+        self.assertEqual(data["candidate_segments"],8)
+        self.assertAlmostEqual(data["rooms"]["R001"]["model_area_m2"],63)
+
+    def test_handles_do_not_guess(self):
+        self.model()
+        self.put("handles.json",{"120":{"zone":"R01","block":"F01"}})
+        with self.assertRaisesRegex(ValueError,"R01"):
+            flow.run(self.src)
+
+    def test_approved_single_geometry(self):
+        self.put("plan.json",{"rooms":[dict(name="A",polygon_m=[[0,0],[8,0],[8,8],[0,8]])]})
+        self.put("settings.json",{"gbxml":True,"single_floor":{"height_m":3.3,"wwr":.25}})
+        (self.src/"north.txt").write_text("0")
+        output=flow.run(self.src)
+        data=read(output/"project.json")
+        self.assertTrue((output/"model/wwr.csv").exists())
+        self.assertEqual(data["export"]["spaces"],1)
+        self.assertAlmostEqual(data["facade_totals"][2],.25,places=4)
+
+    def test_walls_not_deducted_twice(self):
+        from unittest.mock import patch
+        from xml.etree import ElementTree as ET
+        import boundary
+        xml=ET.fromstring('<Root><Zone><Body><Attributes><Attribute key="Title">A</Attribute>'
+                           '</Attributes><Surfaces><Surface type="Floor" area="12"/></Surfaces>'
+                           '</Body></Zone></Root>')
+        def assembly(t):
+            return {"NumberLayers":"1","Mat 1":"mat","Thick 1":t,"Thickness":t,
+                    "Name":"wall","Id":"W","U-Value":"0.4"}
+        structures={"WallConstr":assembly(.3),"InternalWallConstr":assembly(.2)}
+        room=dict(polygon_m=[[0,0],[4,0],[4,3],[0,3]],floor="F01",
+                  walls=[[0,0,4,0,3,0],[4,0,4,3,3,0]],net_m2=3.6*2.6)
+        project=dict(project="Fixture",rooms={"A":room},native=True,hb_source="model.hbjson",
+                     files={},area_audit=[])
+        with patch.object(boundary,"assemblies",return_value=(xml,structures)), patch.object(boundary,"thermal"):
+            boundary.run(Path("case.dsb.xml"),self.src,self.src,project)
+        self.assertAlmostEqual(project["boundary"]["sums"][-1],0)
+        self.assertAlmostEqual(project["boundary"]["sums"][3],.3*(4+3)-.3**2)

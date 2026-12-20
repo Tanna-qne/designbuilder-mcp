@@ -125,6 +125,13 @@ def extract(path, dest):
     raw = load(path, dest/"drawing", {})
     if not all(r["_poly"] is not None for r in raw):
         raise ValueError("几何提取需要每个房间的 polygon_m")
+    edge_rows, zone_rows = segments(raw)
+    save(dest/"walls_candidate.csv",FACES,edge_rows)
+    save(dest/"zones_candidate.csv","room_id name area_m2 floor space_type system schedule adjacent exposure".split(),zone_rows)
+    return len(raw),len(edge_rows)
+
+
+def segments(raw):
     from shapely import STRtree
     from shapely.geometry import LineString
     from shapely.geometry.polygon import orient
@@ -147,8 +154,8 @@ def extract(path, dest):
                 joins.append(contact)
                 ids_next.append(ids[j])
         combined = unary_union(joins)
-        coords = list(poly.exterior.coords)
-        for a,b in zip(coords,coords[1:]):
+        rings = [list(ring.coords) for ring in (poly.exterior,*poly.interiors)]
+        for a,b in (pair for coords in rings for pair in zip(coords,coords[1:])):
             segment = LineString([a,b])
             parts = segment.difference(combined) if joins else segment
             for part in getattr(parts,"geoms",[parts]):
@@ -161,6 +168,4 @@ def extract(path, dest):
         r = raw[i]
         zone_rows.append([ids[i],r["name"],r["area_m2"],r["floor"],r["space_type"],
                           r["system"],r.get("schedule",""),"|".join(sorted(ids_next)),""])
-    save(dest/"walls_candidate.csv",FACES,edge_rows)
-    save(dest/"zones_candidate.csv","room_id name area_m2 floor space_type system schedule adjacent exposure".split(),zone_rows)
-    return len(raw),len(edge_rows)
+    return edge_rows, zone_rows

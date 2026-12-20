@@ -1,10 +1,10 @@
 # 建筑性能复核流水线
 
-把一个项目的输入放在同一目录，运行一次生成本地看板、复核表和计算明细。也能一次处理多个项目。按文件名自动启用相应步骤，不要求先有模拟结果。脚本不联网，不调用 AI、IES VE 或其他模拟引擎，不改写原图或模型。
+把一个项目的输入放在同一目录，运行一次生成本地看板、复核表和计算明细。也能一次处理多个项目。按文件名与几何结构自动启用相应步骤，不要求先有模拟结果。脚本不联网，不调用 AI、IES VE 或其他模拟引擎，不改写原图或模型。
 
 ## 从这里开始
 
-下载并解压 **整个分支**，保留同级的 model_prep、results_review 和 dxf_import 目录。推荐 Python 3.12，最低 3.9。练习和纯 CSV 处理只用 Python 标准库。选文件夹需要 Tk，命令行传入目录无需 Tk。Windows 优先使用仓库自带路径 .venv 下的 Python，再尝试 py -3 和 python。
+下载并解压 **整个分支**，保留同级的 model_prep、results_review、offline_review、lighting_oa 和 dxf_import 目录。推荐 Python 3.12，最低 3.9。含房间的项目会生成复核工作簿，需要 XlsxWriter，读取确认表需要 openpyxl。选文件夹需要 Tk，命令行传入目录无需 Tk。Windows 优先使用仓库自带路径 .venv 下的 Python，再尝试 py -3 和 python。
 
 | 想做什么 | Windows 在 pipeline 文件夹 | macOS 或 Linux 在仓库根目录 |
 |---|---|---|
@@ -17,6 +17,17 @@
 批处理每个直接子文件夹算一个项目，跳过以点或下划线开头的目录、符号链接、输出目录本身和已有 dashboard.html 的目录。**index.html** 给出项目状态、看板入口和失败原因，index.csv 可留档。任一项目失败，其他项目继续；进程返回非零值。适合在专用的项目父目录运行。不要选择整个下载目录。
 
 输入输出请放在公司批准的本地位置，避开代码仓库和自动同步盘。报告、日志、图纸副本和中间文件也属于项目资料。本程序拒绝将结果写入仓库。正式项目用独立目录，别混入练习文件或 DEMO.txt。
+
+## 离线联动
+
+- 入口 `python pipeline/flow.py 项目目录 --out 结果目录`。输入和输出各自独立，每次都生成新目录。报告首页可打开模块明细、输入清单和复核事项。project.json 保存来源、房间、模型与复核值。parameters.csv 对应原始编号、热区、HB 和 gbXML 编号。review/native_inputs.csv 将已有模型的密度、最低新风两项相加的估算、照明和作息单列，不能当作实装或系统设计值。
+- DXF、分层 layout、热区数组、带 polygon_m 的 rooms、HBJSON、句柄映射及逐区回读 JSON 按结构识别。坐标使用米。多层房间使用明确的 global_id 或带楼层的本地编号。提供 zone_id 可表达共用热区。不重复分摊热区面积或重复累加负荷。CAD、HB 与逐层回读的编号或轮廓冲突会阻止输出。office-readback.csv 或 floor-readback.csv 提供逐层汇总。*.dsb.xml 提供单建筑构造和楼板面积。墙厚估算要求统一构造和一对一热区，可读取本机 DesignBuilder 材料表以计算传热系数。
+- 在输入目录放项目 lpd.csv 和 oa.csv，沿用 lighting_oa/tables 列名。未提供时只使用空白参数模板的分类，不使用练习系数。settings.json 可设 project、version、ez、remember 和 dxf。房间复核表在 review/room_review.xlsx。编辑「人工确认」后另存，通过 `--decisions 确认.xlsx` 交回或将确认表放入输入目录并命名为 decisions.xlsx。只接受本项目同一版本的表。选用记忆时，项目下的 .review-history 保存手动勾选的分类。
+- air.csv 可将 outdoor_m3_h 换成 room_id，让一个工况读取该房间的新风计算结果并将 L/s 乘 3.6。仅用于单房间工况。不得当作多区系统入口风量。原生作息编号仅作对照，不能替代完整 profiles.csv。
+- 已有 HBJSON 可在 settings.json 设 `{"gbxml":true}`。已确认全为室内、统一层高和开窗比例的单层轮廓可设 `{"gbxml":true,"single_floor":{"height_m":3.3,"wwr":0.25}}`（数字仅示范字段）。需要 Honeybee、honeybee-openstudio 和 dxf_import 依赖。自动开窗和通用模板待复核。墙面来自 HB 时，无 north.txt 仍可算全楼比例，暂停分向。导出几何和单独的参数映射，不修改原生模型。
+- 仅限 [dwgLAB 办公楼](../docs/office-cad.md) 的 AB.dxf 可单独使用 `{"dxf":{"profile":"dwglab_AB"},"build_geometry":true,"gbxml":true}`。由 cad_zones 生成 dsbXML 和 HBJSON，使用安装 dragonfly 及 honeybee-designbuilder 的 DBMCP_MODELER_PYTHON。与已有模型对照时去掉 build_geometry。不是通用的任意多层图纸识别器。
+- 既有逐时表也支持月、日、hour_end 或「時(1–24,該小時結束)」。在 year.txt 指定年份，24 表示当天 23 点起的小时。可在 settings.json 指定 `{"columns":{"hourly.csv":{"Meter (J)":"base_kwh"}}}`。W、kW 用于功率，J、kWh 用于电量。冷热能量转为小时平均功率需明确映射。换算记录见 conversions.csv。批处理错误见 failed_inputs.csv。
+- 静态回归入口 `python pipeline/check_offline.py` 跳过依赖全年练习数据的用例。旧入口的 --demo 仍是独立练习选项。此次测试没有运行该选项或任何求解器。
 
 ## 一次运行能做什么
 
@@ -31,8 +42,8 @@
 
 ### 图纸、热区和朝向
 
-- plan.dxf 或 plan.json 只放一份。JSON 使用原来的 [DXF 工具](../dxf_import/)生成的单层带 polygon_m 的 rooms.json。缺少显式 plan 时也可用 new.dxf 或带轮廓的 new.json。DXF 需原仓库依赖 ezdxf、Shapely 2.1+（GEOS 3.12+）；JSON 几何需 Shapely。复杂图层或单位请先按 DXF 工具说明单独处理。只支持已对齐单层，输入必须是可确认的完整楼层。DWG 先在本地转 DXF。
-- 从房间模型轮廓去除共享线段，导出 model/walls_candidate.csv 和 model/zones_candidate.csv。缝隙、漏室、凹口和内院会影响识别，不自动判定真实外墙。轮廓内洞未当外墙处理。确认后将两表复制到输入目录，分别改名为 walls.csv 和 zones.csv。自动房号仅当次适用，换图后重新核对。
+- plan.dxf 或 plan.json 只放一份。JSON 使用原来的 [DXF 工具](../dxf_import/)生成的单层带 polygon_m 的 rooms.json。缺少显式 plan 时也可用 new.dxf 或带轮廓的 new.json。DXF 需原仓库依赖 ezdxf、Shapely 2.1+（GEOS 3.12+）；JSON 几何需 Shapely。复杂图层或单位请先按 DXF 工具说明单独处理。通用 DXF 路径按单层识别。多层须有分层记录或专用规则。DWG 先在本地转 DXF。
+- 从房间模型轮廓去除共享线段，导出 model/walls_candidate.csv 和 model/zones_candidate.csv。缝隙、漏室、凹口和内院会影响识别，不自动判定真实外墙。内洞边界也按候选处理。分区自动传入后续步骤，无需复制候选表。手工确认外墙可提供 walls.csv。自动房号只在原始版本内有效。
 - walls.csv 列为 `wall_id,room_id,x1_m,y1_m,x2_m,y2_m,height_m,window_m2`。每行一段垂直外墙，沿起点到终点行走时室内在左，朝外法向在右。north.txt 单独填图纸 +Y 轴顺时针转到真北的角度，范围 [0,360)，正北朝上填 0。按真北顺时针分八方位，毛墙面积为长度乘高度，分向窗墙比为窗面积合计除以毛墙面积合计。无窗填 0，未核实留空时会暂停计算。请自行检查开窗边界与项目计算口径。
 - zones.csv 列为 `room_id,name,area_m2,floor,space_type,system,schedule,adjacent,exposure`。前两项必填，ID 全项目唯一。用竖线列出相邻房号，例如 R02|R03。朝向可由墙段传入，也可手填北、东北、东、东南、南、西南、西、西北或内区。无墙记录不会默认为内区。没有 zones.csv 时尝试读取含唯一房号的 new.csv。
 - 仅当楼层、用途、系统、时刻表和朝向完整且一致，邻接双方互相确认，才对连通房间提出合并建议。多朝向、未知项和单向邻接保留单列。候选编号不表示已完成热区划分，需复核控制点、负荷、内外区深度与实际边界。

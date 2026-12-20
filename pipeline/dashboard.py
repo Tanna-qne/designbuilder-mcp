@@ -203,7 +203,30 @@ def write(dest, data):
         if len(loads)>10:
             parts.append("<p>图示前 10 个工况，全部工况数据见 air_states.csv。</p>")
         add("新风负荷","".join(parts))
-    files = [("model/report.html","建模复核单"),("model/schedule.csv","逐时时刻表"),
+    project=data.get("project",{})
+    if project.get("coverage"):
+        add("模块明细",table(["模块","状态","输出或所需条件"],project["coverage"]))
+    if project.get("boundary"):
+        b=project["boundary"]
+        a,n,d,ex,part,pred,rem=b["sums"]
+        add("墙厚与净面积",f'<p>轮廓 {a:,.3f} ㎡，DB 回读 {n:,.3f} ㎡。按外墙 {b["external"]*1000:g} mm 全厚向内、'
+            f'隔墙 {b["partition"]*1000:g} mm 各侧一半，估算净面积 {pred:,.3f} ㎡。'
+            f'估算减回读 {rem:+.3f} ㎡。绝对残差合计 {b["absolute_residual"]:.3f} ㎡。</p>'+
+            table(["楼层",*b["columns"]],b["floors"])+
+            '<p>按热区外墙线段截平端部并合并墙带，扣除隔墙时只计未重合部分。转角和墙段交接仍需核对。</p>')
+    if project.get("issues"):
+        from collections import Counter
+        grouped=Counter(msg for _,msg in project["issues"])
+        add("待复核",table(["复核事项","条数"],grouped.most_common())+
+            '<p><a href="issues.csv">展开完整清单（含文件和房号）</a></p>')
+    if project.get("area_audit"):
+        add("面积核对",table(["楼层","轮廓 m²","回读 m²","差额 m²","比例"],project["area_audit"]))
+    files = [("area-audit.html","面积分解图"),("coverage.csv","模块明细"),("model/boundary_rooms.csv","逐区墙厚"),("model/boundary_floors.csv","逐层墙厚"),
+             ("model/u_values.csv","构件传热系数"),("model/assembly_layers.csv","材料明细"),("manifest.csv","输入清单"),("issues.csv","复核事项"),("project.json","项目数据"),
+             ("review/room_review.xlsx","房间确认及照明新风"),("parameters.csv","参数映射"),
+             ("review/native_inputs.csv","原生模板对照"),("model/geometry.xml","gbXML 几何"),
+             ("model/hb_walls.csv","外墙与开口"),("conversions.csv","单位和时间"),
+             ("model/report.html","建模复核单"),("model/schedule.csv","逐时时刻表"),
              ("model/walls_candidate.csv","候选外墙"),("model/zones_candidate.csv","候选分区"),
              ("model/zones.csv","热区建议"),("loads/peaks.csv","峰值表"),
              ("review/建筑能耗复核.xlsx","Excel 复核表")]

@@ -27,6 +27,7 @@ import dashboard
 import facade
 import peaks
 import sample
+import connect
 
 
 def preflight(src, out, data):
@@ -39,17 +40,6 @@ def preflight(src, out, data):
     if old:
         changes = revisions.run(old,new,out,{"tolerance":0.1})
         log.append(["版本比对",f"{len(changes)} 条记录 · model/changes.csv"])
-    plan = prepare.plan(src,"plan")
-    if not plan and new and new.suffix.lower() in (".dxf",".json"):
-        plan = out/"new"/"rooms.json" if old and new.suffix.lower()==".dxf" else new
-        if plan.suffix.lower()==".json" and old:
-            doc=json.loads(plan.read_text(encoding="utf-8-sig"))
-            if not all("polygon_m" in r for r in doc["rooms"]):
-                plan=None
-                log.append(["几何提取","新版清单缺轮廓，仅比对房间记录"])
-    if plan:
-        count,edges = facade.extract(plan,out)
-        log.append(["几何提取",f"{count} 间房、{edges} 段候选外墙。核对 model 下的两个 candidate 文件，补齐再运行。"])
     if (src/"layers.csv").is_file():
         walls = envelope.run(src/"layers.csv", out)
         log.append(["围护结构",f"{len(walls)} 个构件，{sum(r[-1]=='超过目标' for r in walls)} 个超过输入目标"])
@@ -82,6 +72,9 @@ def preflight(src, out, data):
             raise ValueError("单独的 new.csv 用于分区，需要全局唯一 room_id")
     if zonefile.is_file():
         data["zones"] = facade.zones(zonefile,out,bins)
+        for row in data["zones"]:
+            if row[0] in data["project"]["rooms"]:
+                data["project"]["rooms"][row[0]]["suggestion"]=row[7]
         log.append(["热区建议","model/zones.csv · 不改动实际模型"])
     if (src/"air.csv").exists():
         data["air"] = airloads.run(src/"air.csv",out)
@@ -92,12 +85,20 @@ def preflight(src, out, data):
 def evaluate(src, out, data, year, temp):
     log = data["log"]
     systems = {r[0]:r[4] for r in data.get("zones",[])}
+    project=data["project"]
+    systems=connect.load_links(src,project,systems)
+    list_only=project.get("list_only")
+    if list_only:
+        log.append(["房间复核","仅输入面积与用途，未提供设计冷热负荷"])
     times = []
-    if any((src/name).is_file() for name in ("hourly.csv","rooms.csv","weather.csv")):
+    if any((src/name).is_file() for name in ("hourly.csv","rooms.csv","weather.csv")
+           if not (name=="rooms.csv" and list_only)):
         # Previous review reads a folder. Stage only explicitly supported local inputs.
         chosen = temp/"review_input"
         chosen.mkdir()
         for name in ("hourly.csv","rooms.csv","weather.csv","limits.json"):
+            if list_only and name=="rooms.csv":
+                continue
             f = src/name
             if name=="hourly.csv" and (out/"model"/"results_ready"/name).is_file():
                 f=out/"model"/"results_ready"/name
@@ -105,7 +106,7 @@ def evaluate(src, out, data, year, temp):
                 shutil.copyfile(f,chosen/name)
         review = data["review"] = analysis_core.analyze(chosen)
         review_dir = out/"review"
-        review_dir.mkdir()
+        review_dir.mkdir(exist_ok=True)
         report.export(review,review_dir,data["demo"])
         log.append(["模拟复核",f'{review["period"]} · review/建筑能耗复核.xlsx'])
         if review["cases"]:
@@ -130,12 +131,13 @@ def evaluate(src, out, data, year, temp):
     if not log:
         raise ValueError("未发现支持的输入文件。请选包含 CSV 或图纸的目录，参考 demo 的 input 文件夹。")
     if not times:
-        log.append(["下一步","完成模拟后，将规范化的逐时 CSV 放回输入目录再运行。"])
+        log.append(["下一步","本次只做建模准备。无历史逐时数据，跳过结果分析。"])
+    connect.finish(src,out,data,data["history_dir"])
     save(out/"run_log.csv",["步骤","处理结果"],log)
     dashboard.write(out,data)
 
 
-def run(folder=None, output=None):
+def run(folder=None, output=None, decisions=None):
     demo = folder is None
     src = None if demo else Path(folder).resolve()
     if not demo and not src.is_dir():
@@ -154,7 +156,12 @@ def run(folder=None, output=None):
         data={"demo":demo or (src/"DEMO.txt").exists(),"log":[]}
         model=out/"model"
         model.mkdir()
-        year=preflight(src,model,data)
+        source=src
+        src=temp/"project_input"
+        data["history_dir"]=source/".review-history"
+        project=connect.stage(source,src,out,data,decisions)
+        year=preflight(src,model,data) or project["year"]
+        connect.package_geometry(src,model,project)
         if not any(model.iterdir()):
             model.rmdir()
         evaluate(src,out,data,year,temp)
@@ -185,9 +192,14 @@ def batch(parent, output=None):
     for folder in folders:
         try:
             run_dir = run(folder,dest)
-            results.append([folder.name,"完成",run_dir.name+"/dashboard.html",""])
+            state=connect.contents(run_dir/"project.json")
+            results.append([folder.name,state["status"],run_dir.name+"/dashboard.html",
+                            f'{len(state["issues"])} 个复核项' if state["issues"] else ""])
         except Exception as exc:
             results.append([folder.name,"未完成","",str(exc)])
+    save(dest/"failed_inputs.csv",["项目","输入文件","记录或错误","建议"],
+         ([name,", ".join(sorted(p.name for p in (parent/name).iterdir() if p.is_file())),issue,
+           "核对报错所列记录、单位、版本和编号后重试该项目"] for name,status,_,issue in results if status=="未完成"))
     save(dest/"index.csv",["项目","结果","看板相对路径","检查提示"],results)
     links = []
     for name,status,path,issue in results:
@@ -207,8 +219,11 @@ def main():
     choice.add_argument("--demo",action="store_true",help="生成全年练习数据并运行")
     choice.add_argument("project",nargs="?",help="包含输入文件的目录，留空则弹出文件夹选择框")
     parser.add_argument("--batch",action="store_true",help="将所选目录下每个子目录视为一个项目")
+    parser.add_argument("--decisions",help="同一项目同版本的人工确认工作簿")
     parser.add_argument("--out",help="结果根目录")
     args=parser.parse_args()
+    if args.decisions and (args.batch or args.demo):
+        parser.error("批处理请在各项目内分别放置 decisions.xlsx")
     if args.demo and args.batch:
         parser.error("--demo 与 --batch 请选择其一")
     if not args.demo and not args.project:
@@ -230,10 +245,11 @@ def main():
             entry = dest/"index.html"
             print(f"未完成项目 {failed} 个，详见汇总表")
         else:
-            dest=run(args.project,args.out)
+            dest=run(args.project,args.out,args.decisions)
             entry=dest/"dashboard.html"
             failed=0
-    except (ValueError,OSError,OverflowError,ImportError,csv.Error,zipfile.BadZipFile) as exc:
+            print(connect.contents(dest/"project.json")["status"])
+    except (ValueError,OSError,OverflowError,ImportError,csv.Error,zipfile.BadZipFile,KeyError,TypeError) as exc:
         print(f"未生成新报告。{exc}",file=sys.stderr)
         return 1
     print("打开本地看板",entry)
