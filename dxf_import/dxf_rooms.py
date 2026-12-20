@@ -46,7 +46,7 @@ if math.isfinite(a.scale) and a.scale > 0:
 
 for key in ("scale", "line_buf", "min_area", "wall_max", "close", "simplify_m"):
     value = getattr(a, key)
-    if not math.isfinite(value) or value < 0 or (not value and key not in ("close", "wall_max")):
+    if not math.isfinite(value) or value < 0 or (not value and key not in ("close", "wall_max", "simplify_m")):
         ap.error(f"Invalid --{key}")
 
 msp = doc.modelspace()

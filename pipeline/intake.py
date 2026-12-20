@@ -245,9 +245,9 @@ def geometry(src, dest, project, files, config):
             project["issues"].append([path.name,"专用规则按剖面采用米，原 DWG 单位标记为英寸，需确认"])
             project["dxf_profile"]={k:obj[k] for k in ("origin","section_levels","reference","source_units","assumed_unit")}
             (dest/"layout_from_dxf.json").write_text(json.dumps(obj,ensure_ascii=False),encoding="utf8")
-        elif path.suffix.lower()==".dxf":
-            revisions.load(path,dest/"drawing",config)
-            obj=json.loads((dest/"drawing/rooms.json").read_text(encoding="utf-8-sig"))
+        elif path.suffix.lower() in (".dxf",".dwg"):
+            import cad_auto
+            obj=cad_auto.load(path,dest,project,config)
             kind="rooms"
         else:
             obj=json.loads(path.read_text(encoding="utf-8-sig"))

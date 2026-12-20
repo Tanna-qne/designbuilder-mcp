@@ -27,7 +27,7 @@ def load(path, work, settings):
     if ext == ".dxf":
         command = [sys.executable, str(DXF/"dxf_rooms.py"), str(path.resolve()),
                    "--private", "--out", str(work), "--blocks", str(DXF/"block_rules.json")]
-        for k in ("wall", "bridge", "label", "scale"):
+        for k in ("wall", "bridge", "label", "scale", "close", "min_area", "wall_max", "simplify_m"):
             if settings.get(k) is not None:
                 command.extend(["--"+k, str(settings[k])])
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",

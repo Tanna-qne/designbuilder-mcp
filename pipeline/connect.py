@@ -43,7 +43,7 @@ def working_csv(path, fields, records):
 def stage(source, src, out, data, decisions=None):
     src.mkdir()
     cfg=contents(source/"settings.json") if (source/"settings.json").is_file() else {}
-    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor"}
+    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor","draft_height_m"}
     if not isinstance(cfg,dict) or set(cfg)-allowed or any(
             not isinstance(cfg.get(k,{}),dict) for k in ("columns","dxf","single_floor")):
         raise ValueError("settings.json 未识别的选项")
@@ -75,7 +75,7 @@ def stage(source, src, out, data, decisions=None):
                 raise ValueError("重复 dsbXML")
             shutil.copyfile(path,src/key)
         elif key in ("office-readback.csv","floor-readback.csv") or (
-                key not in KNOWN and ext in (".json",".hbjson",".dxf")):
+                key not in KNOWN and ext in (".json",".hbjson",".dxf",".dwg")):
             if ext==".csv" and any(s.endswith("-readback.csv") for s in files):
                 raise ValueError("逐层汇总重复")
             shutil.copyfile(path,src/key)
@@ -96,15 +96,20 @@ def stage(source, src, out, data, decisions=None):
         else:
             files[key]=[ext,None,"输入识别","","未识别","不支持的文件，请核对来源和格式"]
             project["issues"].append([key,"未识别，请检查输入格式"])
-    if sum(p.suffix.lower()==".dxf" for p in drawings)>1:
+    if sum(p.suffix.lower() in (".dxf",".dwg") for p in drawings)>1:
         raise ValueError("多份 DXF 需先按楼层对齐")
-    if cfg.get("dxf",{}).get("profile")!="dwglab_AB" and any(p.suffix.lower()==".dxf" for p in drawings) and len(drawings)>1:
+    if cfg.get("dxf",{}).get("profile")!="dwglab_AB" and any(p.suffix.lower() in (".dxf",".dwg") for p in drawings) and len(drawings)>1:
         raise ValueError("DXF 与其他几何并存，请核对输入版本后分别处理")
     model=out/"model"
     if not drawings:
         drawings=[p for p in src.glob("new.*") if p.suffix in (".json",".dxf")
                   and (p.suffix==".dxf" or all("polygon_m" in r for r in contents(p).get("rooms",[])))]
     geometry(src,model,project,drawings,cfg.get("dxf",{}))
+    if "draft_height_m" in cfg:
+        if "single_floor" in cfg or project.get("hb_source") or not project.get("cad"):
+            raise ValueError("draft_height_m 仅用于普通 CAD 图，不能叠加已有模型或其他拉伸选项")
+        import cad_auto
+        cad_auto.draft(project,model,number(cfg["draft_height_m"],"草模层高",positive=True))
     if "single_floor" in cfg:
         single_floor(model,project,cfg["single_floor"])
     for path in src.glob("*.dsb.xml"):
@@ -184,9 +189,15 @@ def stage(source, src, out, data, decisions=None):
             gross=math.fsum(math.hypot(e[4]-e[2],e[5]-e[3])*e[6] for e in edges)
             glass=math.fsum(e[-1] for e in edges)
             project["facade_totals"]=[gross,glass,glass/gross]
-            data["log"].append(["全楼窗墙比",f"模型开口 {glass:.2f} m² / 毛外墙 {gross:.2f} m² = {glass/gross:.2%}"])
+            if project.get("draft"):
+                project.pop("facade_totals")
+                data["log"].append(["草模外墙","未推断开窗，不计算窗墙比"])
+            else:
+                data["log"].append(["全楼窗墙比",f"模型开口 {glass:.2f} m² / 毛外墙 {gross:.2f} m² = {glass/gross:.2%}"])
             save(model/"hb_walls.csv",facade.FACES,edges)
-            if "north.txt" in files:
+            if project.get("draft"):
+                pass
+            elif "north.txt" in files:
                 save(src/"walls.csv",facade.FACES,edges)
             else:
                 project["issues"].append(["外墙","有外墙及窗面积，缺 north.txt 确认真北，暂停分向窗墙比"])
@@ -424,7 +435,7 @@ def package_geometry(src,model,project):
     from xml.etree import ElementTree as ET
     from review import run_dxf
     single="single_floor" in project["settings"]
-    base=model if project["settings"].get("build_geometry") or single else src
+    base=model if project["settings"].get("build_geometry") or single or project.get("draft") else src
     hb=Model.from_dict(contents(base/project["hb_source"]))
     hb.check_all()
     xml=(model/"geometry.xml").read_text(encoding="utf8") if single else model_to_gbxml(hb)
@@ -456,7 +467,8 @@ def package_geometry(src,model,project):
     run_dxf("check_gbxml.py",path)
     project["export"]=dict(spaces=len(ids),openings=len(hb.apertures)+len(hb.doors),
                            shades=len(hb.shades),extra=sorted(extra),file="model/geometry.xml",
-                           scope="几何和原有开口。复核参数另存，未写回原生模型")
+                           scope=("仅为无开窗草模，层高为假设值，未写回原生模型" if project.get("draft") else
+                                  "几何和原有开口。复核参数另存，未写回原生模型"))
 
 
 def finish(src,out,data,history_dir):

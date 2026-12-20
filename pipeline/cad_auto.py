@@ -1,0 +1,354 @@
+"""Evidence-based plan intake. No drawing names, supplier presets or coordinates."""
+from collections import defaultdict
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from unicodedata import normalize
+
+import revisions
+from prep_io import number, save
+
+
+def clean(value):
+    text=normalize("NFKC", value.replace(r"\U+00B2","²")).strip()
+    return " ".join(text.split())
+
+
+def level(layer):
+    match=re.search(r"(?:^|[-_ ])(?:F|L|LEVEL)[-_ ]?(\d{1,3})(?:$|[-_ ])|(\d{1,3})(?:階|层|層|F\b)",layer.upper())
+    return f'F{int(match[1] or match[2]):02}' if match else ""
+
+
+def role(layer):
+    name=clean(layer).upper()
+    if re.match(r"^(M|P|E|Q)[-_]",name):
+        return ""
+    if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法",name):
+        return ""
+    if re.search(r"部屋名|房间名|房間名|室名|ROOM.?NAME|IDENT|IDEN|(?:^|[-_ ])(?:ANNO|TEXT|NOTE|LABEL|TAG)(?:$|[-_ ])|名称|名稱",name):
+        return "label"
+    if re.search(r"間取り|房间|房間|空间|空間|面積|面积|(?:^|[-_ ])(?:ROOMS?|AREAS?|SPACES?|RM|ZONES?)(?:$|[-_ ])",name):
+        return "space"
+    if re.search(r"(?:^|[-_ ])(?:WALLS?|CUTLINE|PARTITIONS?|MURS?|WAND)(?:$|[-_ ])|墙|牆|壁",name):
+        return "wall"
+    if re.search(r"OPENING|GLAZ|HEADER|WINDOW|门窗|門窗|建具|窗",name):
+        return "bridge"
+    if re.search(r"DOOR|门|門",name):
+        return "door"
+    return ""
+
+
+def annotation(t):
+    m=re.fullmatch(r"(?:[SA]\s*[:=]\s*)?(\d+(?:[.,]\d+)?)\s*(M\^?2|SF|FT2|SQ\.?\s*FT|畳|帖|平米)",clean(t).upper())
+    if not m:
+        return None
+    v=float(m[1].replace(",","."))
+    if m[2] in ("畳","帖"):
+        return ("mat",v)
+    return ("m2",v*(.09290304 if 'F' in m[2] else 1))
+
+
+def read(path,config,dest,notes):
+    import ezdxf
+    if path.suffix.lower()==".dwg":
+        exe=os.environ.get("DBMCP_DWG2DXF")
+        if not exe or not Path(exe).is_absolute() or not Path(exe).is_file():
+            raise ValueError("DWG 需要已配置的本机 DBMCP_DWG2DXF，或先转成 DXF")
+        converted=dest/"converted.dxf"
+        try:
+            run=subprocess.run([exe,"-o",converted,path.resolve()],cwd=dest,capture_output=True,timeout=90)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("DWG 转换超时，需先离线另存 DXF") from exc
+        if run.returncode or not converted.is_file():
+            raise ValueError("DWG 转换失败，请核对版本或另存 DXF")
+        if run.stderr.strip():
+            notes.append("DWG 转换器有诊断信息，需核对是否漏读")
+            (dest/"conversion.txt").write_bytes(run.stderr)
+        path=converted
+    doc=ezdxf.readfile(path,encoding=config.get("encoding"))
+    if not config.get("encoding") and doc.dxfversion<"AC1021":
+        layers=[x.dxf.name for x in doc.layers]
+        if not any(map(role,layers)) and any(not t.isascii() for t in layers):
+            trials=[]
+            for encoding in ("cp932","gbk","big5"):
+                try:
+                    alternative=ezdxf.readfile(path,encoding=encoding)
+                    hits={role(e.dxf.name) for e in alternative.layers}-{""}
+                    trials.append((len(hits),alternative))
+                except (UnicodeError,ValueError):
+                    continue
+            trials.sort(key=lambda x:-x[0])
+            if trials and trials[0][0]>=2 and (len(trials)==1 or trials[0][0]>trials[1][0]):
+                doc=trials[0][1]
+                notes.append(f"图层语义推断编码 {doc.encoding}，需核对文字")
+    return path,doc
+
+
+def choose_scale(units,config,polys,notes):
+    from dxf_fixtures import UNITS
+    if "scale" in config:
+        return number(config["scale"],"dxf.scale",positive=True),"manual"
+    default=UNITS.get(units)
+    samples=[(poly.area,a[0]) for _,_,poly,_,a in polys if len(a)==1 and a[0][1]>0]
+    # Tatami is regional. Use only a broad magnitude check, never a fixed conversion.
+    def agrees(scale):
+        return sum((1.1<=area*scale**2/v<=2.2 if unit=="mat" else
+                    abs(area*scale**2-v)<=max(.025,.025*v)) for area,(unit,v) in samples)
+    if len(samples)>=3:
+        possible=[k for k in (.001,.01,.0254,.3048,1) if agrees(k)>=.8*len(samples)]
+        if len(possible)==1:
+            value=possible[0]
+            if default!=value:
+                notes.append(f"单位冲突或缺失，{agrees(value)}/{len(samples)} 项面积标注支持 {value:g} m/单位，仅作草模")
+            return value,"annotations" if value!=default else "header+annotations"
+        if default and agrees(default)<len(samples)/2:
+            raise ValueError("图面面积与单位不符，请核对已知尺寸并明确 dxf.scale")
+    if not default:
+        raise ValueError("无可靠单位依据，请核对已知尺寸并明确 dxf.scale（米/单位）")
+    return default,"header"
+
+
+def polygons(doc,roles,notes):
+    from shapely.geometry import Polygon,Point
+    labels=defaultdict(list)
+    shapes=[]
+    for e in doc.modelspace():
+        layer=e.dxf.layer
+        kind=roles.get(layer)
+        floor=level(layer)
+        if kind=="label" and e.dxftype() in ("TEXT","MTEXT"):
+            text=clean(e.plain_text())
+            if text:
+                labels[floor].append((text,Point(*tuple(e.dxf.insert)[:2])))
+        if kind!="space" or e.dxftype() not in ("LWPOLYLINE","POLYLINE"):
+            continue
+        if e.dxftype()=="LWPOLYLINE":
+            closed=e.closed
+            coords=[tuple(p) for p in e.get_points("xy")]
+            arc=e.has_arc
+        else:
+            closed=e.is_closed
+            coords=[tuple(v.dxf.location)[:2] for v in e.vertices]
+            arc=any(v.dxf.get("bulge",0) for v in e.vertices)
+        if len(coords)<3 or (not closed and coords[0]!=coords[-1]):
+            continue
+        if arc or tuple(e.dxf.extrusion)!=(0,0,1):
+            raise ValueError(f"{layer} 含曲边或倾斜轮廓，请另存平面直线边界")
+        g=Polygon(coords)
+        if not g.is_valid or g.is_empty:
+            raise ValueError(f"{layer} 闭合轮廓无效，实体 {e.dxf.handle}")
+        shapes.append((floor,e.dxf.handle,g))
+    rows=[]
+    for floor,handle,g in shapes:
+        strings=[s for s,p in labels[floor] if g.covers(p)]
+        names=list(dict.fromkeys(t for t in strings if not annotation(t)))
+        areas=[annotation(t) for t in strings if annotation(t)]
+        rows.append((floor,handle,g,names,areas))
+    return rows
+
+
+def boundary_rooms(rows,scale,notes,omitted):
+    from shapely.affinity import scale as resize
+    from shapely.ops import unary_union
+    from shapely import set_precision
+    from shapely.geometry import Polygon
+    floors=defaultdict(list)
+    for f,tag,g,names,areas in rows:
+        p=resize(g,xfact=scale,yfact=scale,origin=(0,0))
+        floors[f].append((tag,p,names,areas))
+    rooms=[]
+    for f,items in sorted(floors.items()):
+        indoor=[]
+        for tag,p,names,areas in items:
+            reason=None
+            label=" / ".join(names)
+            if re.search(r"吹抜|中空|挑空|VOID|OPEN TO BELOW|バルコニー|ポーチ|露台|阳台|陽台|BALCONY|PORCH|TERRACE",label,re.I):
+                reason="挑空或室外，核对其他同区标注"
+            elif not names and not areas and any(t[2] for t in items):
+                contacts=sum(q.boundary.intersection(p.boundary).length>.15 for _,q,l,_ in items if l and q!=p)
+                if contacts<2:
+                    reason="无标签且缺少室内相邻证据"
+            if reason:
+                omitted.append([f,tag,label,round(p.area,4),reason])
+                continue
+            indoor.append((tag,p,names,areas))
+        if not indoor:
+            raise ValueError(f"{f} 未找到可核对的室内轮廓")
+        ps=[x[1] for x in indoor]
+        if math.fsum(g.area for g in ps)-unary_union(ps).area>1e-5:
+            raise ValueError(f"{f} 同层房间轮廓相互重叠，请核对套图或楼层编号")
+        # Pair narrow gaps only on axis-aligned plans. Keep source polygons separately.
+        align={}
+        if all(all(x==u or y==v for (x,y),(u,v) in zip(p.exterior.coords,list(p.exterior.coords)[1:])) for p in ps):
+            for axis in (0,1):
+                coords=sorted({round(xy[axis],6) for p in ps for xy in p.exterior.coords})
+                for i,(a,b) in enumerate(zip(coords,coords[1:])):
+                    if not .055<=b-a<=.25 or (i and a-coords[i-1]<.26) or (i+2<len(coords) and coords[i+2]-b<.26):
+                        continue
+                    pairs=[]
+                    for j,g in enumerate(ps):
+                        pts=list(g.exterior.coords)
+                        pairs.extend((j,x[axis],sorted([x[1-axis],y[1-axis]])) for x,y in zip(pts,pts[1:])
+                                     if x[axis]==y[axis] and round(x[axis],6) in (a,b))
+                    for j,x,r in pairs:
+                        for k,y,s in pairs:
+                            if j!=k and x<y and min(r[1],s[1])-max(r[0],s[0])>.45 and ps[j].distance(ps[k])>=b-a-1e-6:
+                                align[axis,j,round(x,6)]=align[axis,k,round(y,6)]=(a+b)/2
+        if align:
+            notes.append(f"{f} 正交平面按窄缝中线配对，需确认墙厚和真实间隙")
+        for i,(tag,g,names,areas) in enumerate(indoor):
+            points=[tuple(align.get((k,i,round(v,6)),v) for k,v in enumerate(pt)) for pt in list(g.exterior.coords)[:-1]]
+            model=set_precision(Polygon(points),.00001)
+            if model.is_empty or model.geom_type!="Polygon" or not model.is_valid or not model.buffer(.0001).covers(g):
+                raise ValueError(f"{tag} 墙缝配对后几何无效")
+            name=" / ".join(names) or "Room_"+tag
+            vals=[v for unit,v in areas if unit=="m2"]
+            rooms.append(dict(room_id="H"+tag,floor=f,name=name,labels=names,polygon_m=list(model.exterior.coords)[:-1],
+                              area_m2=round(g.area,5),source_polygon_m=list(g.exterior.coords)[:-1],cad_area_labels=vals))
+    return rooms
+
+
+def load(path,dest,project,config):
+    if not set(config)<={"wall","bridge","label","scale","encoding","close","min_area","wall_max","simplify_m"}:
+        raise ValueError("请核对 dxf 配置中的未知选项")
+    sys.path.insert(0,str(revisions.DXF))
+    notes=[]
+    omitted=[]
+    drawing=dest/"drawing"
+    drawing.mkdir(exist_ok=True)
+    source,doc=read(path,config,drawing,notes)
+    roles={e.dxf.name:role(e.dxf.name) for e in doc.layers}
+    for e in doc.modelspace():
+        roles.setdefault(e.dxf.layer,role(e.dxf.layer))
+    layers=defaultdict(list)
+    for layer,key in roles.items():
+        if key:
+            layers[key].append(layer)
+    rows=polygons(doc,roles,notes) if not set(config)&{"wall","bridge","label"} else []
+    scale,basis=choose_scale(doc.units,config,rows,notes)
+    direct=len(rows)>=2 or (len(rows)==1 and (len(rows[0][3])==1 or not layers["wall"]))
+    if direct and len(rows)>1 and any(len(r[3])>4 for r in rows):
+        raise ValueError("房间层单一轮廓包含过多名称，可能为楼层外框，请核对")
+    if direct:
+        rooms=boundary_rooms(rows,scale,notes,omitted)
+        obj={"rooms":rooms,"scale":scale}
+        notes.append("采用房间层闭合线，净面积、墙中线及图块归属需复核")
+        if not any(r["labels"] for r in rooms):
+            notes.append("仅识别无标注轮廓，无法确认是否覆盖整层")
+        from block_hints import rules, assign
+        from shapely.geometry import Polygon
+        mappings=rules(revisions.DXF/"block_rules.json")
+        for f in {r["floor"] for r in rooms}:
+            group=[r for r in rooms if r["floor"]==f]
+            hints=[]
+            for e in doc.modelspace().query("INSERT"):
+                if level(e.dxf.layer)!=f:
+                    continue
+                match=next(((kind,w) for pattern,kind,w in mappings if pattern.search(e.dxf.name)),None)
+                if match:
+                    hints.append(dict(kind=match[0],watts=match[1],block=e.dxf.name,layer=e.dxf.layer,
+                                      x_m=e.dxf.insert.x*scale,y_m=e.dxf.insert.y*scale))
+            obj.setdefault("unassigned_blocks",[]).extend(assign(hints,[Polygon(r["source_polygon_m"]) for r in group],group,1))
+    else:
+        settings=dict(config,scale=scale)
+        for key in ("wall","bridge","label"):
+            values=list(layers[key])
+            if key=="bridge" and not any(re.search("HEADER|OPENING",v,re.I) for v in values):
+                values.extend(layers["door"])
+            if values and not any("," in v for v in values):
+                settings.setdefault(key,",".join(values))
+        if len({level(v) for v in layers["wall"] if level(v)})>1 and "wall" not in config:
+            raise ValueError("多层散线墙不能混算，请先分层或提供分层闭合线")
+        titles=[clean(e.plain_text()) for e in doc.modelspace() if e.dxftype() in ("TEXT","MTEXT") and
+                re.fullmatch(r"(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|[0-9]+(?:ST|ND|RD|TH)?) FLOOR",clean(e.plain_text()),re.I)]
+        if len(set(titles))>1:
+            raise ValueError("同图多张平面，请分开并对齐楼层后再建模 "+str(titles))
+        revisions.load(source,drawing,settings)
+        obj=json.loads((drawing/"rooms.json").read_text(encoding="utf-8-sig"))
+        rooms=obj["rooms"]
+        for i,r in enumerate(rooms,1):
+            r["cad_area_labels"]=[annotation(t)[1] for t in r["labels"] if annotation(t) and annotation(t)[0]=="m2"]
+            r["labels"]=list(dict.fromkeys(t for t in r["labels"] if not annotation(t)))
+            if r["labels"]:
+                r["name"]=" / ".join(r["labels"])
+            elif r["cad_area_labels"]:
+                r["name"]="Room_"+str(i)
+        notes.append("散线墙围合，核对门窗封口、合并空间和未闭合区域")
+    if not direct and "label" not in config:
+        found={clean(t) for r in rooms for t in r["labels"]}
+        for e in doc.modelspace():
+            if e.dxftype() not in ("TEXT","MTEXT") or roles.get(e.dxf.layer)!="label":
+                continue
+            t=clean(e.plain_text())
+            if t and not annotation(t) and t not in found and len(t)<45 and not t.replace(".","").isdigit():
+                notes.append("未匹配文字 "+t)
+    for r in rooms:
+        if len(r["labels"])!=1:
+            notes.append(r["name"]+" 需核对房名或开放式分区")
+        values=r["cad_area_labels"]
+        if values and abs(sum(values)-r["area_m2"])>max(.03,sum(values)*.02):
+            notes.append(f'{r["name"]} 标注合计 {sum(values):.2f} ㎡，图形 {r["area_m2"]:.2f} ㎡，需核对口径')
+    if omitted:
+        notes.append(f"共 {len(omitted)} 个轮廓未计入，请核对 model/excluded.csv")
+    save(dest/"excluded.csv",["楼层","图元","标签","面积 m²","排除原因"],omitted)
+    save(dest/"cad_check.csv",["楼层","房名","围合 m²","图面标注 m²","实体"],
+         ([r.get("floor"),r["name"],r["area_m2"],sum(r["cad_area_labels"]) or "",r.get("room_id")] for r in rooms))
+    project["cad"]=dict(method="closed" if direct else "walls",scale=scale,units=doc.units,
+                        basis=basis,encoding=doc.encoding,layers=dict(layers),omitted=len(omitted),notes=notes)
+    project["issues"].extend([path.name,n] for n in notes)
+    (drawing/"rooms.json").write_text(json.dumps(obj,ensure_ascii=False,indent=1),encoding="utf8")
+    return obj
+
+
+def draft(project,model,height):
+    """Optional uniform extrusion for geometry review only. Keep 2D data if rejected."""
+    from intake import honeybee, unique, compare
+    from shapely.geometry import Polygon
+    import tempfile
+    floors=defaultdict(list)
+    lookup={}
+    for i,(uid,r) in enumerate(project["rooms"].items(),1):
+        if r.get("holes_m"):
+            project["issues"].append([uid,"单室含内洞，停止草模，保留二维轮廓"])
+            return
+        key=f"CAD_{i:04}"
+        lookup[key]=uid
+        floors[r["floor"] or "F01"].append(dict(name=key,polygon=r["polygon_m"],source=uid))
+    if len(floors)>1 and sorted(floors)!=[f"F{i+1:02}" for i in range(len(floors))]:
+        project["issues"].append(["CAD","楼层不连续或标高不明，暂停叠层"])
+        return
+    plan=dict(name="CAD_Draft",unfenestrated_draft=True,floors=[
+        dict(label=f,level=i*height,height=height,rooms=group)
+        for i,(f,group) in enumerate(sorted(floors.items()))])
+    path=model/"draft_input.json"
+    path.write_text(json.dumps(plan,ensure_ascii=False),encoding="utf8")
+    with tempfile.TemporaryDirectory(dir=model) as tmp:
+        output=Path(tmp)/"draft"
+        proc=subprocess.run([os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
+            Path(__file__).resolve().parents[1]/"cad_zones.py",path,output],capture_output=True,
+            encoding="utf8",errors="replace")
+        if proc.returncode:
+            project["issues"].append(["草模","三维校验失败，保留二维，详见 model/draft_error.txt"])
+            (model/"draft_error.txt").write_text(proc.stderr[-2500:],encoding="utf8")
+            return
+        hb=json.loads((output/"geometry.json").read_text(encoding="utf8"))
+        mapped=unique(honeybee(hb),"name","HBJSON")
+        compare(mapped,lookup,"HBJSON","CAD")
+        for key,r in mapped.items():
+            item=project["rooms"][lookup[key]]
+            unmatched=Polygon(r["polygon"],r["holes_m"]).symmetric_difference(Polygon(item["polygon_m"])).area
+            if unmatched>.002:
+                project["issues"].append([key,f"三维轮廓不符 {unmatched:.5f} ㎡，只保留二维"])
+                return
+        for key,r in mapped.items():
+            item=project["rooms"][lookup[key]]
+            item.update(hb_id=r["hb_id"],walls=r["walls"],height_m=height,
+                        wall_exposure="外区" if r["walls"] else "内区")
+        output.rename(model/"draft")
+    project["hb_source"]="draft/geometry.json"
+    project["draft"]=dict(height_m=height,floors=len(floors),mapping=lookup)
+    project["issues"].append(["草模",f"层高假定 {height} m，仅几何核对，无门窗及设备，未写入正式模型"])
