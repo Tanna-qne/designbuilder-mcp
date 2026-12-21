@@ -89,3 +89,52 @@ class Drawings(unittest.TestCase):
         self.assertEqual(cad_auto.annotation("S = 13,2 m²"),("m2",13.2))
         self.assertAlmostEqual(cad_auto.annotation("100 SF")[1],9.290304)
         self.assertEqual(cad_auto.level("部屋名2階"),"F02")
+
+
+class OpenContours(unittest.TestCase):
+    def test_open_and_closed_with_same_labels(self):
+        import csv
+        for kind in ("LWPOLYLINE","POLYLINE"):
+            for state in ("gap","closed","repeated"):
+                with self.subTest(kind=kind,state=state), tempfile.TemporaryDirectory() as folder:
+                    src=Path(folder)
+                    doc=ezdxf.new()
+                    doc.units=4
+                    model=doc.modelspace()
+                    for layer in ("L1-ROOM","L1-ROOM-NAME","L2-ROOM-NAME"):
+                        doc.layers.add(layer)
+                    add=model.add_lwpolyline if kind=="LWPOLYLINE" else model.add_polyline2d
+                    for i,name in enumerate(("Office","Meeting","Storage")):
+                        x=3000*i
+                        pts=[(x,0),(x+3000,0),(x+3000,4000),(x,4000)]
+                        if i==2:
+                            pts.append((x,0 if state=="repeated" else 1))
+                        e=add(pts,close=i<2 or state=="closed",dxfattribs={"layer":"L1-ROOM"})
+                        for j,t in enumerate((name,"12 m²")):
+                            model.add_text(t,dxfattribs={"layer":"L1-ROOM-NAME","insert":(x+1200,1500-j*500)})
+                    model.add_text("Upstairs",dxfattribs={"layer":"L2-ROOM-NAME","insert":(7200,1500)})
+                    path=src/"drawing.dxf"
+                    doc.saveas(path)
+                    original=path.read_bytes()
+                    dst=flow.run(src)
+                    self.assertEqual(original,path.read_bytes())
+                    p=json.loads((dst/"project.json").read_text(encoding="utf8"))
+                    with (dst/"model/excluded.csv").open(encoding="utf-8-sig") as stream:
+                        excluded=list(csv.DictReader(stream))
+                    dashboard=(dst/"dashboard.html").read_text(encoding="utf8")
+                    gap=state=="gap"
+                    self.assertEqual(len(p["rooms"]),2 if gap else 3)
+                    self.assertAlmostEqual(sum(r["area_m2"] for r in p["rooms"].values()),24 if gap else 36)
+                    self.assertEqual(p["cad"]["omitted"],int(gap))
+                    self.assertEqual(len(excluded),int(gap))
+                    self.assertEqual("面积不完整" in dashboard,gap)
+                    if gap:
+                        row=excluded[0]
+                        self.assertEqual(row["面积 m²"],"")
+                        self.assertAlmostEqual(float(row["端点间隙 mm"]),1)
+                        self.assertNotIn("Upstairs",row["标签"])
+                        for t in ("F01","L1-ROOM",e.dxf.handle,"Storage","未闭合"):
+                            self.assertIn(t,str(row))
+                            self.assertIn(t,dashboard)
+                            self.assertIn(t,str(p["issues"]))
+                        self.assertIn("1 mm",dashboard)
