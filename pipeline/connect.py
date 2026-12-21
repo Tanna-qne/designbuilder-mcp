@@ -467,14 +467,18 @@ def package_geometry(src,model,project):
             raise ValueError("遮阳容器关联到了非遮阳表面")
         ids.remove("Detached_Shades")
     compare(ids,expected,"gbXML","HBJSON")
-    if len(ids)!=len(project["rooms"]) or len(root.findall(".//{*}Opening"))!=len(hb.apertures)+len(hb.doors):
+    count=len(hb.apertures)+len(hb.doors)
+    if "survey" in project:
+        import partitions
+        xml,count=partitions.check_openings(root,xml,project["survey"]["openings"],id_map,count)
+    if len(ids)!=len(project["rooms"]) or len(root.findall(".//{*}Opening"))!=count:
         raise ValueError("gbXML 空间或开口数量不符")
     path=model/"geometry.xml"
     path.write_text(xml,encoding="utf8")
     run_dxf("check_gbxml.py",path)
-    project["export"]=dict(spaces=len(ids),openings=len(hb.apertures)+len(hb.doors),
+    project["export"]=dict(spaces=len(ids),openings=count,
                            shades=len(hb.shades),extra=sorted(extra),file="model/geometry.xml",
-                           scope=("已写入经外墙匹配的测绘开口，垂直尺寸为假设" if "survey" in project else
+                           scope=("已核对内外墙开口，双面内门计一次，垂直尺寸为假设" if "survey" in project else
                                   "仅为无开窗草模，层高为假设值，未写回原生模型" if project.get("draft") else
                                   "几何和原有开口。复核参数另存，未写回原生模型"))
 

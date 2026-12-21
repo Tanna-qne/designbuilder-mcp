@@ -9,12 +9,13 @@ from honeybee.room import Room
 from honeybee.model import Model
 from honeybee.aperture import Aperture
 from honeybee.door import Door
+from honeybee.boundarycondition import boundary_conditions
 from ladybug_geometry.geometry3d import Point3D, Face3D, Polyface3D
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 
-def project(face,ends):
+def project(face,ends,tolerance=.52):
     vs=face.geometry.boundary
     base=min(p.z for p in vs)
     a,b=[p for p in vs if abs(p.z-base)<1e-5][:2]
@@ -26,7 +27,7 @@ def project(face,ends):
     cross=[(x-a.x)*dy-(y-a.y)*dx for x,y in ends]
     width=along[1]-along[0]
     limit=max(map(abs,cross))
-    if width<.35 or limit>.52 or abs(cross[1]-cross[0])>.14*width:return
+    if width<.35 or limit>tolerance or abs(cross[1]-cross[0])>.14*width:return
     start,end=max(.04,along[0]),min(length-.04,along[1])
     if end-start<.92*width:return
     return limit,start,end,[(a.x+dx*u,a.y+dy*u) for u in (start,end)],base
@@ -34,25 +35,40 @@ def project(face,ends):
 
 def place(hb,items):
     placed={}
+    faces={f.identifier:f for r in hb.rooms for f in r.faces}
     for row in sorted(items,key=lambda x:(x["type"]=="window",-x["width"])):
         row["status"]="未匹配外墙，可能为室内或边界不足"
+        interior=bool(row.get("cells")) or row["type"]=="slider"
+        if interior:
+            row["status"]="内门候选，未匹配共同分区面"
+        tolerance=.4 if interior else .52
+        if row["type"]=="gate":
+            if max(row.get("jamb_m",[1]))>.45:
+                row["status"]="大门缺少两侧墙端支持"
+                continue
+            tolerance=.8
         candidates=[]
         for r in hb.rooms:
             if r.story!=row["sheet"]:continue
             for face in r.faces:
-                if face.type.name!="Wall" or face.boundary_condition.name!="Outdoors":continue
-                result=project(face,row["ends"])
+                if face.type.name!="Wall":continue
+                if interior:
+                    if face.boundary_condition.name!="Surface":continue
+                    other=faces[face.boundary_condition.boundary_condition_objects[0]]
+                    if other.parent.story!=r.story or face.identifier>other.identifier:continue
+                elif face.boundary_condition.name!="Outdoors":continue
+                result=project(face,row["ends"],tolerance)
                 if result:
                     candidates.append((r.identifier,face,result))
         if len(candidates)!=1:
-            if candidates:row["status"]="外墙不唯一"
+            if candidates:row["status"]="匹配墙不唯一"
             continue
         name,face,(offset,start,end,xy,base)=candidates[0]
         spans=placed.setdefault(face.identifier,[])
         if any(start<b+.025 and end>a-.025 for a,b in spans):
             row["status"]="投影重叠，需核对门窗组合"
             continue
-        lo,hi={"gate":(.02,2.8),"door":(.02,2.1),"window":(.9,2.1)}[row["type"]]
+        lo,hi={"slider":(.02,2.8),"gate":(.02,2.8),"door":(.02,2.1),"window":(.9,2.1)}[row["type"]]
         if base+hi>max(p.z for p in face.geometry.boundary)-.04:
             row["status"]="假定高度超出墙面"
             continue
@@ -60,7 +76,16 @@ def place(hb,items):
         g=Face3D(pts)
         if g.normal.dot(face.geometry.normal)<0:g=Face3D(pts[::-1])
         uid="Op_"+row["id"]
-        if row["type"]=="window":face.add_aperture(Aperture(uid,g))
+        if interior:
+            other=faces[face.boundary_condition.boundary_condition_objects[0]]
+            # Add matching doors to both sides before restoring Surface adjacency.
+            face.boundary_condition=boundary_conditions.outdoors
+            other.boundary_condition=boundary_conditions.outdoors
+            face.add_door(Door(uid,g))
+            other.add_door(Door(uid+"_back",g.flip()))
+            face.set_adjacency(other)
+            row.update(peer=other.parent.identifier,peer_face=other.identifier)
+        elif row["type"]=="window":face.add_aperture(Aperture(uid,g))
         else:face.add_door(Door(uid,g))
         spans.append((start,end))
         row.update(status="写入草模",model_id=uid,host=name,face=face.identifier,offset=offset,

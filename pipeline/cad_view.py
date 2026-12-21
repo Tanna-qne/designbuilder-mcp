@@ -15,10 +15,10 @@ def preview(project):
     if project.get("survey"):
         parts=['<p>按同名十字点平移，图中为简化大区，未逐室划分。'
                '<a href="model/survey/registration.csv">配准</a> · <a href="model/survey/areas.csv">面积</a> · '
-               '<a href="model/survey/openings.csv">门窗清单</a></p>']
+               '<a href="model/survey/partitions.csv">隔墙线段</a> · <a href="model/survey/openings.csv">门窗清单</a></p>']
         if project.get("draft"):
             n=sum("model_id" in r for r in project["survey"]["openings"])
-            parts.append(f'<p>高度单元假定 {project["draft"]["height_m"]:g} m，夹层仅局部。外墙开口 {n} 个，垂直尺寸为假设。'
+            parts.append(f'<p>高度单元假定 {project["draft"]["height_m"]:g} m，夹层仅局部。实物开口 {n} 个，垂直尺寸为假设。'
                          '<a href="model/draft/Survey.xml">dsbXML</a> · <a href="model/draft/geometry.json">HBJSON</a></p>')
     elif project.get("draft"):
         parts.append(f'<p>三维草模 · 假设每层 {project["draft"]["height_m"]:g} m，不含门窗。'

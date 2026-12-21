@@ -62,3 +62,50 @@ class Survey(unittest.TestCase):
         sheet["labels"].append(("lift",Point(3,1)))
         with self.assertRaisesRegex(ValueError,"平屋面"):
             survey.crop_roof(sheet,box(0,0,10,10))
+
+    def test_mezzanine_keeps_side_lines(self):
+        # 5 cm between the measured edge and the facade. No radial widening.
+        poly=box(2,1,9.95,4)
+        _,fit=survey.mezzanine_cut(poly,box(0,0,10,10))
+        self.assertAlmostEqual(fit.area,24)
+        self.assertAlmostEqual(fit.symmetric_difference(poly).area,.15)
+        self.assertEqual(fit.bounds,(2,1,10,4))
+        with self.assertRaisesRegex(ValueError,"紧邻"):
+            survey.mezzanine_cut(box(2,1,9,4),box(0,0,10,10))
+
+    def test_internal_door_requires_two_connected_sides(self):
+        from partitions import detect
+        walls=[("cutline","left",[(5,0),(5,4)]),("cutline","right",[(5,5),(5,10)])]
+        door=dict(type="door",ends=[(5,4),(5,5)])
+        faces=detect("G",box(0,0,10,10),walls,[door])
+        self.assertEqual(len(faces),2)
+        self.assertEqual(len(set(door["cells"])),2)
+        # Removing one wall allows circulation around the end.
+        self.assertEqual(detect("G",box(0,0,10,10),walls[:1],[door]),[])
+        self.assertFalse(door["cells"])
+
+    def test_gap_supported_by_label(self):
+        from partitions import sliding
+        s=dict(group=[("cutline","A",LineString([(0,0),(5,0)])),
+                      ("cutline","B",LineString([(8,0),(12,0)]))])
+        self.assertEqual(list(sliding(s)),[])
+        s["labels"]=[("sliding door",Point(5,.5))]
+        door,=sliding(s)
+        self.assertAlmostEqual(door[2].length,3)
+        s["group"].append(("cutline","C",LineString([(5,0),(8,0)])))
+        self.assertEqual(list(sliding(s)),[])
+
+    def test_paired_doors_once_and_both_spaces(self):
+        from partitions import check_openings
+        from xml.etree import ElementTree as ET
+        xml=('<r><Surface><AdjacentSpaceId spaceIdRef="A"/><AdjacentSpaceId spaceIdRef="B"/>'
+             '<Opening id="door_back" openingType="NonSlidingDoor"/></Surface></r>')
+        rows=[dict(type="slider",model_id="door",host="a",peer="b")]
+        mapping={"a":"A","b":"B"}
+        result,n=check_openings(ET.fromstring(xml),xml,rows,mapping,2)
+        self.assertEqual(n,1)
+        self.assertIn('openingType="SlidingDoor"',result)
+        with self.assertRaisesRegex(ValueError,"面数"):
+            check_openings(ET.fromstring(xml),xml,rows,mapping,1)
+        with self.assertRaisesRegex(ValueError,"相邻"):
+            check_openings(ET.fromstring(xml),xml,rows,dict(mapping,b="C"),2)

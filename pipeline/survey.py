@@ -7,6 +7,7 @@ from shapely import affinity
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import split, unary_union
 from prep_io import save
+import partitions
 
 TITLES={"ground floor":"G","first floor":"L1","mezzanine":"M"}
 
@@ -231,6 +232,9 @@ def spans(sheet):
                 yield "gate",[h],LineString([a,b]),"长门线，疑似工业门"
 
 
+    yield from partitions.sliding(sheet)
+
+
 def similar(v,axis,gap):
     a,b=axis.coords
     c,d=v.coords
@@ -288,9 +292,44 @@ def transverse(g,s):
     parts=[g]
     for y in sorted(levels):
         axis=LineString([(g.bounds[0]-1,y),(g.bounds[2]+1,y)])
+        # Continue a nearly level return wall through its actual corner.
+        for a,b in zip(g.exterior.coords,list(g.exterior.coords)[1:]):
+            if (min(abs(a[1]-y),abs(b[1]-y))<.001 and abs(b[0]-a[0])>8
+                    and .001<abs(b[1]-a[1])<.10):
+                slope=(b[1]-a[1])/(b[0]-a[0])
+                start,end=sorted((a,b),key=lambda q:abs(q[1]-y))
+                x=g.bounds[0]-1 if end[0]>start[0] else g.bounds[2]+1
+                axis=LineString([(x,start[1]+slope*(x-start[0])),start])
+                break
         divided=[q for p in parts for q in split(p,axis).geoms]
         if len(divided)==len(parts)+1 and min(p.area for p in divided)>30:parts=divided
     return sorted(parts,key=lambda v:v.centroid.y)
+
+
+def mezzanine_cut(poly,ground):
+    """Cross the facade along the two existing side walls, keeping their slopes."""
+    pts=list(poly.exterior.coords)[:-1]
+    edge=ground.exterior
+    touches=[Point(p).distance(edge)<.15 for p in pts]
+    if sum(touches)!=2 or not any(a and b for a,b in zip(touches,touches[1:]+touches[:1])):
+        raise ValueError("夹层应有一条紧邻外墙的边，请核对配准")
+    extended=[]
+    for i,(x,y) in enumerate(pts):
+        if touches[i]:
+            a,b=pts[i-1] if not touches[i-1] else pts[(i+1)%len(pts)]
+            dist=math.hypot(x-a,y-b)
+            if dist<.5:
+                raise ValueError("夹层侧边过短")
+            x,y=x+.4*(x-a)/dist,y+.4*(y-b)/dist
+        extended.append((x,y))
+    cutter=Polygon(extended)
+    if not cutter.is_valid:
+        raise ValueError("夹层延长线交叉")
+    result=ground.intersection(cutter)
+    if (result.geom_type!="Polygon" or result.interiors or
+            result.symmetric_difference(poly).area>.02*poly.area):
+        raise ValueError("夹层外墙接边变化超过容限或不连续")
+    return cutter,result
 
 
 def decompose(sheets):
@@ -299,7 +338,6 @@ def decompose(sheets):
         s["outline"]=envelope(key,s)
     ground=sheets["G"]["outline"]
     upper=snap_edge(sheets["L1"]["outline"].simplify(.81),ground)
-    mezz=snap_edge(sheets["M"]["outline"],ground)
     # A short projection at an external wall is survey/model uncertainty.
     def fit(g):
         if g.difference(ground).area>.03*g.area:
@@ -307,21 +345,14 @@ def decompose(sheets):
         clipped=g.intersection(ground).simplify(.001)
         if clipped.geom_type!="Polygon":raise ValueError("叠层不连续，请检查配准")
         return clipped
-    upper,mezz=fit(upper),fit(mezz)
-    # Clip through (not tangentially along) a matched facade to avoid zero-width spikes.
-    def extend(p):
-        mid=p.centroid
-        return Polygon([(x+.12*(x-mid.x),y+.12*(y-mid.y))
-                        if Point(x,y).distance(ground.exterior)<.001 else (x,y)
-                        for x,y in list(p.exterior.coords)[:-1]])
-    cutter=extend(mezz)
-    mezz=cutter.intersection(ground)
-    if mezz.geom_type!="Polygon" or abs(mezz.area-sheets["M"]["outline"].area)>2:
-        raise ValueError("夹层外墙裁剪异常")
+    upper=fit(upper)
+    cutter,mezz=mezzanine_cut(sheets["M"]["outline"],ground)
     parts=transverse(ground,sheets["G"])
-    levels=[a[1] for p in parts for a,b in zip(p.exterior.coords,list(p.exterior.coords)[1:])
-            if abs(a[1]-b[1])<.0001 and abs(a[0]-b[0])>5]
+    runs=[(a,b) for p in parts for a,b in zip(p.exterior.coords,list(p.exterior.coords)[1:])
+          if abs(a[1]-b[1])<.15 and abs(a[0]-b[0])>5]
     def align(x,y):
+        levels=[a[1]+(b[1]-a[1])*(x-a[0])/(b[0]-a[0]) for a,b in runs
+                if min(a[0],b[0])-.1<=x<=max(a[0],b[0])+.1]
         near=[v for v in levels if abs(v-y)<.05]
         if near and Point(x,y).distance(ground.exterior)>.01:
             return x,min(near,key=lambda v:abs(v-y))
@@ -343,7 +374,7 @@ def decompose(sheets):
     return zones
 
 
-def draw_split(target,key,s,items):
+def draw_split(target,key,s,items,faces):
     import ezdxf
     d=ezdxf.new()
     d.units=6
@@ -352,8 +383,16 @@ def draw_split(target,key,s,items):
         d.layers.add(layer,color=color)
     for kind,_,g in s["group"]:
         model.add_lwpolyline(list(affinity.translate(g,*s["shift"]).coords),dxfattribs={"layer":kind})
+    for layer,color in (("PARTITION-FACE",3),("INSIDE-DOOR",6),("GATE",5)):
+        d.layers.add(layer,color=color)
+    for face in faces:
+        model.add_line(*face["ends"],dxfattribs={"layer":"PARTITION-FACE"})
     for row in items:
-        if row["type"]=="door":
+        if row.get("cells"):
+            model.add_line(*row["ends"],dxfattribs={"layer":"INSIDE-DOOR"})
+        elif row["type"] in ("gate","slider"):
+            model.add_line(*row["ends"],dxfattribs={"layer":"GATE"})
+        elif row["type"]=="door":
             model.add_line(*row["ends"],dxfattribs={"layer":"SWING-CLOSED"})
     model.add_circle((0,0),.15,dxfattribs={"layer":"BASE"})
     d.saveas(target/(key+".dxf"))
@@ -367,6 +406,7 @@ def takeoff(doc,dest,project):
     anchors=[]
     openings=[]
     traces={}
+    partitions_found=[]
     for key,s in sheets.items():
         shift=s["shift"]
         delta=[v+w for v,w in zip(shift,sheets["G"]["center"].coords[0])]
@@ -376,7 +416,10 @@ def takeoff(doc,dest,project):
         for i,(kind,ids,g,evidence) in enumerate(spans(s),1):
             local.append(dict(id=f"{key}_{i:03}",sheet=key,type=kind,handles=ids,
                       ends=list(affinity.translate(g,*shift).coords),width=g.length,evidence=evidence))
-        draw_split(target,key,s,local)
+        extent=unary_union([p for floor,_,p,_,_ in zones if floor==key])
+        faces=partitions.detect(key,extent,traces[key],local)
+        partitions_found.extend(faces)
+        draw_split(target,key,s,local,faces)
         openings.extend(local)
     rooms=[]
     for i,(floor,title,poly,z,multiplier) in enumerate(zones,1):
@@ -394,7 +437,9 @@ def takeoff(doc,dest,project):
     notes=["按同方向的标记圆心作平移，未估计旋转。源图 Z 不作标高。",
            "分区为测绘轮廓简化后的大区，非逐房结果。墙线缺口和平台边界待核对。",
            "夹层只占局部，地面层其余部分跨两个高度单元。净高、窗台和门窗高度未实测。"]
-    project["survey"]=dict(anchors=anchors,areas=totals,openings=openings)
+    save(target/"partitions.csv",["楼层","墙线句柄","段序","内侧 A","内侧 B","线段 m","对齐端点"],
+         ([r["sheet"],r["handle"],r["index"],*r["cells"],r["length"],str(r["ends"])] for r in partitions_found))
+    project["survey"]=dict(anchors=anchors,areas=totals,openings=openings,partitions=partitions_found)
     project["cad"]=dict(method="survey",scale=1,basis="header",units=6,encoding=doc.encoding,
                         layers={"墙":["cutline"],"门":["doors"],"窗":["windows"]},omitted=0,notes=notes)
     project["issues"].extend(["测绘图",t] for t in notes)
@@ -442,18 +487,20 @@ def export(project,model,height):
     items=read("openings")
     placed=sum("model_id" in row for row in items)
     dsb=ET.parse(out/"Survey.xml")
-    if len(dsb.findall(".//{*}Zone"))!=len(zones) or len(dsb.findall(".//{*}Opening"))!=placed:
+    paired=sum("peer" in row for row in items)
+    if len(dsb.findall(".//{*}Zone"))!=len(zones) or len(dsb.findall(".//{*}Opening"))!=placed+paired:
         raise ValueError("dsbXML 热区或开口数量改变")
     survey.update(openings=items,checks=read("checks"))
     project["draft"]=dict(height_m=height,floors=len(survey["anchors"]),mapping=lookup)
     project["hb_source"]="draft/geometry.json"
     project["issues"].append(["草模",f"高度单元假定 {height:g} m。窗高程 0.9–2.1 m，门 0.02–2.1 m，大门 0.02–2.8 m。"
-                              f"共 {len(items)} 个门窗候选，{placed} 个投影到外墙，其余仅留清单。"])
+                              f"共 {len(items)} 个门窗候选，{placed} 个写入，其中 {paired} 个为两区共用门。"])
     opening_table(model/"survey",items)
 
 
 def opening_table(target,items):
-    save(target/"openings.csv",["编号","图纸","类型","图元句柄","依据","平面端点 m","图宽 m","处理","热区","墙","最大偏移 m","投影宽 m","标高 m"],
+    save(target/"openings.csv",["编号","图纸","类型","图元句柄","依据","平面端点 m","图宽 m","处理","热区","墙","最大偏移 m","投影宽 m","标高 m","相邻区","内侧 A","内侧 B","距墙端 m"],
          ([r["id"],r["sheet"],r["type"]," ".join(r["handles"]),r["evidence"],str(r["ends"]),r["width"],
-           r.get("status","仅二维"),r.get("host"),r.get("face"),r.get("offset"),r.get("model_width"),str(r.get("z",""))]
+           r.get("status","仅二维"),r.get("host"),r.get("face"),r.get("offset"),r.get("model_width"),str(r.get("z","")),r.get("peer"),
+           *(r.get("cells") or ["",""]),str(r.get("jamb_m",""))]
           for r in items))
