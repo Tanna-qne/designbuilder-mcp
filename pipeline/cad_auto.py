@@ -112,10 +112,11 @@ def choose_scale(units,config,polys,notes):
     return default,"header"
 
 
-def polygons(doc,roles,notes):
+def polygons(doc,roles,notes,unclosed=None):
     from shapely.geometry import Polygon,Point
     labels=defaultdict(list)
     shapes=[]
+    pending=[]
     for e in doc.modelspace():
         layer=e.dxf.layer
         kind=roles.get(layer)
@@ -134,7 +135,10 @@ def polygons(doc,roles,notes):
             closed=e.is_closed
             coords=[tuple(v.dxf.location)[:2] for v in e.vertices]
             arc=any(v.dxf.get("bulge",0) for v in e.vertices)
-        if len(coords)<3 or (not closed and coords[0]!=coords[-1]):
+        if not closed and len(coords)>=2 and coords[0]!=coords[-1]:
+            pending.append((floor,layer,e.dxf.handle,coords))
+            continue
+        if len(coords)<3:
             continue
         if arc or tuple(e.dxf.extrusion)!=(0,0,1):
             raise ValueError(f"{layer} 含曲边或倾斜轮廓，请另存平面直线边界")
@@ -143,6 +147,15 @@ def polygons(doc,roles,notes):
             raise ValueError(f"{layer} 闭合轮廓无效，实体 {e.dxf.handle}")
         shapes.append((floor,e.dxf.handle,g))
     rows=[]
+    if unclosed is not None:
+        # Read all labels first. The envelope is a search box only, never a room.
+        for floor,layer,handle,coords in pending:
+            xs,ys=zip(*coords)
+            bounds=min(xs),min(ys),max(xs),max(ys)
+            hints=list(dict.fromkeys(t for t,p in labels[floor]
+                        if bounds[0]<=p.x<=bounds[2] and bounds[1]<=p.y<=bounds[3]))
+            unclosed.append(dict(floor=floor,layer=layer,handle=handle,
+                                 gap=math.dist(coords[0],coords[-1]),hints=hints))
     for floor,handle,g in shapes:
         strings=[s for s,p in labels[floor] if g.covers(p)]
         names=list(dict.fromkeys(t for t in strings if not annotation(t)))
@@ -234,7 +247,8 @@ def load(path,dest,project,config):
         if texts.count("match point")>=2:
             import survey
             return survey.takeoff(doc,dest,project)
-    rows=polygons(doc,roles,notes) if not set(config)&{"wall","bridge","label"} else []
+    unclosed=[]
+    rows=polygons(doc,roles,notes,unclosed) if not set(config)&{"wall","bridge","label"} else []
     scale,basis=choose_scale(doc.units,config,rows,notes)
     direct=len(rows)>=2 or (len(rows)==1 and (len(rows[0][3])==1 or not layers["wall"]))
     if direct and len(rows)>1 and any(len(r[3])>4 for r in rows):
@@ -298,13 +312,21 @@ def load(path,dest,project,config):
         values=r["cad_area_labels"]
         if values and abs(sum(values)-r["area_m2"])>max(.03,sum(values)*.02):
             notes.append(f'{r["name"]} 标注合计 {sum(values):.2f} ㎡，图形 {r["area_m2"]:.2f} ㎡，需核对口径')
+    omitted=[[*row,"",""] for row in omitted]
+    for item in unclosed:
+        label=" / ".join(item["hints"])
+        gap=item["gap_mm"]=item.pop("gap")*scale*1000
+        reason=item["reason"]="房间轮廓未闭合"
+        omitted.append([item["floor"],item["handle"],label,"",reason,item["layer"],gap])
+        notes.append(f'面积不完整 · {item["floor"] or "楼层未知"} · {item["layer"]} · 图元 {item["handle"]} · '
+                     f'{reason} · 端点间隙 {gap:.6g} mm · 范围内文字待核 {label or "无"}')
     if omitted:
         notes.append(f"共 {len(omitted)} 个轮廓未计入，请核对 model/excluded.csv")
-    save(dest/"excluded.csv",["楼层","图元","标签","面积 m²","排除原因"],omitted)
+    save(dest/"excluded.csv",["楼层","图元","标签","面积 m²","排除原因","图层","端点间隙 mm"],omitted)
     save(dest/"cad_check.csv",["楼层","房名","围合 m²","图面标注 m²","实体"],
          ([r.get("floor"),r["name"],r["area_m2"],sum(r["cad_area_labels"]) or "",r.get("room_id")] for r in rooms))
     project["cad"]=dict(method="closed" if direct else "walls",scale=scale,units=doc.units,
-                        basis=basis,encoding=doc.encoding,layers=dict(layers),omitted=len(omitted),notes=notes)
+                        basis=basis,encoding=doc.encoding,layers=dict(layers),omitted=len(omitted),unclosed=unclosed,notes=notes)
     project["issues"].extend([path.name,n] for n in notes)
     (drawing/"rooms.json").write_text(json.dumps(obj,ensure_ascii=False,indent=1),encoding="utf8")
     return obj
