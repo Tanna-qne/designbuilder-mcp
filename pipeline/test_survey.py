@@ -109,3 +109,54 @@ class Survey(unittest.TestCase):
             check_openings(ET.fromstring(xml),xml,rows,mapping,1)
         with self.assertRaisesRegex(ValueError,"相邻"):
             check_openings(ET.fromstring(xml),xml,rows,dict(mapping,b="C"),2)
+
+
+class RoomSubdivision(unittest.TestCase):
+    def test_shared_edge_and_door(self):
+        import survey_rooms
+        plan=box(0,0,10,8)
+        cells={"left":box(.2,.2,4.8,7.8),"right":box(5.2,.2,9.8,7.8)}
+        d=dict(ends=[(5,3),(5,4)],width=1,cells=["right","left"])
+        result=survey_rooms.divide(plan,cells,[d])
+        left,right=result["left"],result["right"]
+        self.assertAlmostEqual(left.area+right.area,plan.area)
+        self.assertAlmostEqual(left.intersection(right).area,0)
+        shared=left.boundary.intersection(right.boundary)
+        self.assertTrue(shared.buffer(.01).covers(LineString(d["ends"])))
+
+    def test_ambiguous_drawing_does_not_create_rooms(self):
+        import survey_rooms
+        with self.assertRaisesRegex(ValueError,"两个"):
+            survey_rooms.refine("L1",[("cutline","a",[(0,0),(5,0)])],[],{1:box(0,0,5,4)})
+
+    def test_mezzanine_kept_as_one_local_space(self):
+        import survey_rooms
+        p=box(1,2,5,6)
+        result=survey_rooms.refine("M",[("cutline","a",[(1,2),(5,2)])],[],{1:p})
+        self.assertEqual(set(result),{"M_C01"})
+        self.assertTrue(result["M_C01"].equals(p))
+
+    def test_reexport_requires_both_geometry_and_openings(self):
+        import survey_readback
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        xml=('<Root><Zone><Body><Attributes><Attribute key="Title">Room1</Attribute></Attributes>'
+             '<Vertices><Point3D>0;0;0</Point3D><Point3D>3;2;3</Point3D></Vertices>'
+             '<Opening type="Door"><Polygon><Vertices><Point3D>0;0;0</Point3D>'
+             '<Point3D>0;0;2</Point3D><Point3D>0;1;2</Point3D></Vertices></Polygon></Opening>'
+             '</Body></Zone></Root>')
+        with TemporaryDirectory() as folder:
+            a,b=Path(folder)/"a.xml",Path(folder)/"b.xml"
+            a.write_text(xml)
+            b.write_text(xml.replace("Room1","G"))
+            result=survey_readback.compare_xml(a,b)
+            self.assertEqual(result["zone_names"],{"Room1":"G"})
+            self.assertEqual(result["faces"],{"Door":1})
+            b.write_text(xml.replace("0;1;2","0;1.1;2"))
+            with self.assertRaisesRegex(ValueError,"偏差"):
+                survey_readback.compare_xml(a,b)
+
+            # In native exports a single default zone can use the block title.
+            inherited=xml.replace("<Root>",'<Root><BuildingBlock><Attributes><Attribute key="Title">M</Attribute></Attributes>').replace("</Root>","</BuildingBlock></Root>")
+            b.write_text(inherited.replace('<Attribute key="Title">Room1</Attribute>',""))
+            self.assertEqual(survey_readback.compare_xml(a,b)["zone_names"],{"Room1":"M"})

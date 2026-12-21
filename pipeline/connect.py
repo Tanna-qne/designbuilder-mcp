@@ -43,11 +43,11 @@ def working_csv(path, fields, records):
 def stage(source, src, out, data, decisions=None):
     src.mkdir()
     cfg=contents(source/"settings.json") if (source/"settings.json").is_file() else {}
-    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor","draft_height_m"}
+    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor","draft_height_m","survey_rooms"}
     if not isinstance(cfg,dict) or set(cfg)-allowed or any(
             not isinstance(cfg.get(k,{}),dict) for k in ("columns","dxf","single_floor")):
         raise ValueError("settings.json 未识别的选项")
-    if any(type(cfg[k]) is not bool for k in ("gbxml","remember","build_geometry") if k in cfg):
+    if any(type(cfg[k]) is not bool for k in ("gbxml","remember","build_geometry","survey_rooms") if k in cfg):
         raise ValueError("settings.json 开关应为 true 或 false")
     project=data["project"]=dict(schema=1, project=cfg.get("project",source.name), files={},
         rooms={},area_audit=[],unmatched=[],issues=[],conversions=[],units="m",settings=cfg)
@@ -105,6 +105,8 @@ def stage(source, src, out, data, decisions=None):
         drawings=[p for p in src.glob("new.*") if p.suffix in (".json",".dxf")
                   and (p.suffix==".dxf" or all("polygon_m" in r for r in contents(p).get("rooms",[])))]
     geometry(src,model,project,drawings,cfg.get("dxf",{}))
+    if cfg.get("survey_rooms") and ("survey" not in project or "draft_height_m" not in cfg):
+        raise ValueError("survey_rooms 需要带十字定位点的测绘图和 draft_height_m")
     if "draft_height_m" in cfg:
         if "single_floor" in cfg or project.get("hb_source") or not project.get("cad"):
             raise ValueError("draft_height_m 仅用于普通 CAD 图，不能叠加已有模型或其他拉伸选项")

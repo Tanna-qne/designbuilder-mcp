@@ -421,9 +421,14 @@ def takeoff(doc,dest,project):
         partitions_found.extend(faces)
         draw_split(target,key,s,local,faces)
         openings.extend(local)
+    detailed=project["settings"].get("survey_rooms",False)
+    clues={}
+    if detailed:
+        from survey_rooms import room_plan
+        zones,clues=room_plan(zones,traces,openings,sheets)
     rooms=[]
     for i,(floor,title,poly,z,multiplier) in enumerate(zones,1):
-        rooms.append(dict(name=title,room_id=f"Z{i:02}",floor=floor,labels=[],polygon_m=list(poly.exterior.coords)[:-1],
+        rooms.append(dict(name=title,room_id=title if detailed else f"Z{i:02}",floor=floor,labels=clues.get(title,[]),polygon_m=list(poly.exterior.coords)[:-1],
                           level_factor=z,height_factor=multiplier,cad_area_labels=[]))
     totals=[]
     for key,s in sheets.items():
@@ -437,9 +442,11 @@ def takeoff(doc,dest,project):
     notes=["按同方向的标记圆心作平移，未估计旋转。源图 Z 不作标高。",
            "分区为测绘轮廓简化后的大区，非逐房结果。墙线缺口和平台边界待核对。",
            "夹层只占局部，地面层其余部分跨两个高度单元。净高、窗台和门窗高度未实测。"]
+    if detailed:
+        notes[1]="隔墙按原图和门两侧的连通空间推断，一室一热区。未确认时不合并系统，不按房名推断设备。"
     save(target/"partitions.csv",["楼层","墙线句柄","段序","内侧 A","内侧 B","线段 m","对齐端点"],
          ([r["sheet"],r["handle"],r["index"],*r["cells"],r["length"],str(r["ends"])] for r in partitions_found))
-    project["survey"]=dict(anchors=anchors,areas=totals,openings=openings,partitions=partitions_found)
+    project["survey"]=dict(anchors=anchors,areas=totals,openings=openings,partitions=partitions_found,detailed=detailed)
     project["cad"]=dict(method="survey",scale=1,basis="header",units=6,encoding=doc.encoding,
                         layers={"墙":["cutline"],"门":["doors"],"窗":["windows"]},omitted=0,notes=notes)
     project["issues"].extend(["测绘图",t] for t in notes)
@@ -458,13 +465,15 @@ def export(project,model,height):
     from intake import honeybee,unique,compare
     survey=project["survey"]
     lookup={f"Zone_{i}":uid for i,uid in enumerate(project["rooms"],1)}
+    if survey.get("detailed"):
+        lookup={r["name"]:uid for uid,r in project["rooms"].items()}
     zones=[]
     for key,uid in lookup.items():
         r=project["rooms"][uid]
         zones.append(dict(sheet=r["floor"],key=key,polygon=r["polygon_m"],
                           base=r["level_factor"]*height,height=r["height_factor"]*height))
     src=model/"draft_input.json"
-    src.write_text(json.dumps(dict(zones=zones,items=survey["openings"])),encoding="utf8")
+    src.write_text(json.dumps(dict(zones=zones,items=survey["openings"],detailed=survey.get("detailed"))),encoding="utf8")
     out=model/"draft"
     proc=subprocess.run([os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
                          Path(__file__).with_name("survey_model.py"),src,out],
@@ -485,6 +494,15 @@ def export(project,model,height):
         row.update(hb_id=key,walls=hb["walls"],height_m=zone["height"],level_m=zone["base"],
                    wall_exposure="外区" if hb["walls"] else "内区")
     items=read("openings")
+    if survey.get("detailed"):
+        for row in items:
+            if row.get("cells") and set(row["cells"])!={row.get("host"),row.get("peer")}:
+                raise ValueError("内门两侧与原图不符 "+row["id"])
+        save(model/"survey"/"thermal.csv",["热区","楼层","外区或核心区","图面文字线索","轮廓面积 m²","门相连热区","内门编号"],
+             ([key,r["floor"],"外区" if r["walls"] else "核心区"," / ".join(r["labels"]),r["area_m2"],
+               " ".join(sorted({o["host"] if o["host"]!=key else o["peer"] for o in items if "peer" in o and key in (o["host"],o["peer"])})),
+               " ".join(o["id"] for o in items if "peer" in o and key in (o["host"],o["peer"]))]
+              for key,uid in lookup.items() for r in [project["rooms"][uid]]))
     placed=sum("model_id" in row for row in items)
     dsb=ET.parse(out/"Survey.xml")
     paired=sum("peer" in row for row in items)

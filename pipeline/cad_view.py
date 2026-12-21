@@ -16,6 +16,8 @@ def preview(project):
         parts=['<p>按同名十字点平移，图中为简化大区，未逐室划分。'
                '<a href="model/survey/registration.csv">配准</a> · <a href="model/survey/areas.csv">面积</a> · '
                '<a href="model/survey/partitions.csv">隔墙线段</a> · <a href="model/survey/openings.csv">门窗清单</a></p>']
+        if project["survey"].get("detailed"):
+            parts[0]=parts[0].replace("简化大区，未逐室划分",'<a href="model/survey/thermal.csv">推断房间和独立热区</a>')
         if project.get("draft"):
             n=sum("model_id" in r for r in project["survey"]["openings"])
             parts.append(f'<p>高度单元假定 {project["draft"]["height_m"]:g} m，夹层仅局部。实物开口 {n} 个，垂直尺寸为假设。'

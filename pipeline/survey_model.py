@@ -15,7 +15,7 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 
-def project(face,ends,tolerance=.52):
+def project(face,ends,tolerance=.52,detailed=False):
     vs=face.geometry.boundary
     base=min(p.z for p in vs)
     a,b=[p for p in vs if abs(p.z-base)<1e-5][:2]
@@ -29,11 +29,14 @@ def project(face,ends,tolerance=.52):
     limit=max(map(abs,cross))
     if width<.35 or limit>tolerance or abs(cross[1]-cross[0])>.14*width:return
     start,end=max(.04,along[0]),min(length-.04,along[1])
+    if detailed and end-start<.92*width and width<=length and width-(end-start)<.20:
+        start=max(.04,min(length-.04-width,along[0]))
+        end=min(length-.04,start+width)
     if end-start<.92*width:return
     return limit,start,end,[(a.x+dx*u,a.y+dy*u) for u in (start,end)],base
 
 
-def place(hb,items):
+def place(hb,items,detailed=False):
     placed={}
     faces={f.identifier:f for r in hb.rooms for f in r.faces}
     for row in sorted(items,key=lambda x:(x["type"]=="window",-x["width"])):
@@ -57,7 +60,9 @@ def place(hb,items):
                     other=faces[face.boundary_condition.boundary_condition_objects[0]]
                     if other.parent.story!=r.story or face.identifier>other.identifier:continue
                 elif face.boundary_condition.name!="Outdoors":continue
-                result=project(face,row["ends"],tolerance)
+                if detailed and row.get("cells") and set(row["cells"])!={r.identifier,other.parent.identifier}:
+                    continue
+                result=project(face,row["ends"],tolerance,detailed)
                 if result:
                     candidates.append((r.identifier,face,result))
         if len(candidates)!=1:
@@ -65,7 +70,15 @@ def place(hb,items):
             continue
         name,face,(offset,start,end,xy,base)=candidates[0]
         spans=placed.setdefault(face.identifier,[])
-        if any(start<b+.025 and end>a-.025 for a,b in spans):
+        for a,b in spans if detailed else ():
+            u,v=start,end
+            if abs(b-start)<.025:
+                start=b+.03
+            elif abs(a-end)<.025:
+                end=a-.03
+            if (u,v)!=(start,end):
+                xy=[tuple(x+(y-x)*(t-u)/(v-u) for x,y in zip(*xy)) for t in (start,end)]
+        if (detailed and end-start<.90*row['width']) or any(start<b+.025 and end>a-.025 for a,b in spans):
             row["status"]="投影重叠，需核对门窗组合"
             continue
         lo,hi={"slider":(.02,2.8),"gate":(.02,2.8),"door":(.02,2.1),"window":(.9,2.1)}[row["type"]]
@@ -107,7 +120,7 @@ def build(plan,out):
         outlines.append(Polygon(r["polygon"]))
     hb=Model("Survey_Draft",rooms,units="Meters",tolerance=.001,angle_tolerance=.1)
     hb.solve_adjacency(intersect=True,tolerance=.001,angle_tolerance=.1)
-    place(hb,plan["items"])
+    place(hb,plan["items"],plan.get("detailed",False))
     hb.check_all()
     areas={}
     matches=[]
@@ -121,6 +134,10 @@ def build(plan,out):
     expected=unary_union(outlines).area
     if abs(expected-areas.get("RoofCeiling-Outdoors",0))>.01 or areas.get("Floor-Outdoors",0)>.01:
         raise ValueError("层间接触面未配对 "+str(areas)+" expected "+str(expected))
+    if plan.get("detailed"):
+        for room in hb.rooms:
+            exterior=any(f.type.name=="Wall" and f.boundary_condition.name=="Outdoors" for f in room.faces)
+            room.display_name=room.identifier+(" Perimeter" if exterior else " Core")
     massing.model_to_dsbxml_file(hb,str(out/"Survey.xml"))
     for name,data in (("geometry",hb.to_dict()),("openings",plan["items"]),("checks",dict(areas=areas,matched=matches,roof=expected))):
         (out/(name+".json")).write_text(json.dumps(data,ensure_ascii=False),encoding="utf8")
