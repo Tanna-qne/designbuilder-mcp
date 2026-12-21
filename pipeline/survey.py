@@ -423,13 +423,19 @@ def takeoff(doc,dest,project):
         openings.extend(local)
     detailed=project["settings"].get("survey_rooms",False)
     clues={}
+    symbols={}
     if detailed:
         from survey_rooms import room_plan
         zones,clues=room_plan(zones,traces,openings,sheets)
+        if project["settings"].get("activity_preview"):
+            from survey_evidence import fixtures
+            symbols=fixtures(doc,sheets,zones)
     rooms=[]
     for i,(floor,title,poly,z,multiplier) in enumerate(zones,1):
         rooms.append(dict(name=title,room_id=title if detailed else f"Z{i:02}",floor=floor,labels=clues.get(title,[]),polygon_m=list(poly.exterior.coords)[:-1],
                           level_factor=z,height_factor=multiplier,cad_area_labels=[]))
+        if title in symbols:
+            rooms[-1]["symbols"]=symbols[title]
     totals=[]
     for key,s in sheets.items():
         ps=[p for k,_,p,_,_ in zones if k==key]

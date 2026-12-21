@@ -130,6 +130,7 @@ def room_plan(zones,lines,openings,sheets):
         spaces.update(cells)
     adjusted=coordinate(spaces,anchors,openings)
     output=[]
+    from survey_evidence import LABELS, NOTES
     labels={}
     for name,p in adjusted.items():
         k,z,h=profiles[name]
@@ -137,9 +138,8 @@ def room_plan(zones,lines,openings,sheets):
                 p.symmetric_difference(spaces[name]).area>.10*p.area):
             raise ValueError("隔墙接边后房间面积异常 "+name)
         sheet=sheets[k]
-        labels[name]=sorted({t for t,pt in sheet.get("labels",[]) if t in (
-            "lift","kitchen","plant room","office","offices","storeroom","fire escape","loading bay pit",
-            "travelling crane overhead") and p.covers(affinity.translate(pt,*sheet["shift"]))})
+        labels[name]=sorted({t for t,pt in sheet.get("labels",[]) if (t in LABELS or t in NOTES)
+                             and p.contains(affinity.translate(pt,*sheet["shift"]))})
         output.append((k,name,p,z,h))
     for key in lines:
         before=unary_union([p for k,_,p,_,_ in zones if k==key])

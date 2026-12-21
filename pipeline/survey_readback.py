@@ -61,3 +61,37 @@ def compare_xml(source,readback):
         if remaining:
             raise ValueError("原生开口增加 "+key)
     return dict(rooms=len(native),partitions=actual,faces=dict(counts),max_error_m=maximum,zone_names=mapped)
+
+
+def survey_net_table(project, matched, areas, dest):
+    """Generate zones.csv from a paired export and the measured net-area audit."""
+    import csv
+    from prep_io import number, save
+
+    with areas.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.reader(stream, strict=True))
+    if not rows or rows[0][:4] != ["區名", "輪廓 m²", "內表面 m²", "原生回讀 m²"]:
+        raise ValueError("請提供逐區原生面積核對表")
+    by_title = {}
+    for row in rows[1:]:
+        if len(row) != len(rows[0]) or not row[0] or row[0] in by_title:
+            raise ValueError("面積表區名重複或缺欄")
+        by_title[row[0]] = [number(v, row[0], positive=True) for v in row[1:4]]
+    names = matched["zone_names"]
+    if set(names.values()) != set(by_title) or len(names) != len(by_title):
+        raise ValueError("原生回讀與面積表區名不一致")
+    output = []
+    used = set()
+    for uid, room in project["rooms"].items():
+        key = room["name"] + (" Perimeter" if room["walls"] else " Core")
+        if key in used or key not in names:
+            raise ValueError("無法唯一對應原生熱區 "+uid)
+        used.add(key)
+        actual = names[key]
+        gross, inner, net = by_title[actual]
+        if abs(inner-net) >= .001 or abs(gross-room["model_area_m2"]) >= .001 or net > gross+.001:
+            raise ValueError("面積或模型版本不一致 "+uid)
+        output.append([uid, room["name"], net, actual, room["model_area_m2"]])
+    if not used or used != set(names):
+        raise ValueError("原生回讀與房間數量不一致")
+    save(dest, ["room_id", "name", "area_m2", "native_title", "model_area_check"], output)
