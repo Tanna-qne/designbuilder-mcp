@@ -2,13 +2,15 @@
 
 **2026-12-20 更新。暂停所有新模拟，直到用户明确恢复。** 这轮只做代码整合、文件转换、静态核对和离线测试。不要启动 DesignBuilder、EnergyPlus、IES VE 或其他求解器，不要重跑办公楼、批量生成模拟结果、做参数扫描或校准。任何步骤缺数据，就标明缺什么、阻塞哪一步。不要用演示结果补真实项目的空缺。
 
-## 本轮优先修复｜CAD 房间轮廓漏计未列入排除表
+## 本轮复核｜面积差阈值
 
-2026-12-21 · [Issue #2，含可运行的 DXF 对照样例](https://github.com/Tanna-qne/designbuilder-mcp/issues/2) · 在 `codex/survey-floors` 继续。审查基线 `5d8d757` 通过 85 项已有离线检查，新增对照仍能复现遗漏。
+在 `codex/survey-activity` 继续。[Issue #3](https://github.com/Tanna-qne/designbuilder-mcp/issues/3) 含离线复现与验收条件。基线 `4491419` 的 103 项离线检查通过，但面积差恰为 0.001 m² 时，12 与 12.001 放行，20 与 20.001 被拦截。按[现有约定](docs/survey-activity.md)，两组都应暂停。
 
-三间各 12 m² 的房间中，Storage 轮廓首尾相差 1 mm 且未闭合时，只计入 24 m²。当前 `cad.omitted` 为 0，`model/excluded.csv` 只有表头，通用复核提醒没有定位到缺失图元。只将第三条多段线标为闭合，即恢复 36 m²。
+先在 [test_activity.py](pipeline/test_activity.py) 覆盖临界值两侧，再统一 [survey_readback.py](pipeline/survey_readback.py) 与 [survey_activity.py](pipeline/survey_activity.py) 的面积差比较。保留原始精度，避免先对差值做粗略舍入。只需临时表格和已有模板测试，不启动求解器。
 
-先在 [CAD 测试](pipeline/test_cad_auto.py) 固定对照，再检查 [polygons](pipeline/cad_auto.py) 跳过未闭合线的分支。记录楼层、图层、句柄、端点间隙和原因，让复核表与看板能指出面积不完整。保留原图，未经确认不封口、不补面积。用 `python pipeline/check_offline.py` 验收，不运行模拟。
+## 已复测通过｜未闭合的 CAD 房间轮廓
+
+[Issue #2](https://github.com/Tanna-qne/designbuilder-mcp/issues/2) 已在 `bea5f7a` 修复。保留 [两类多段线测试](pipeline/test_cad_auto.py)。1 mm 缺口应计入排除表，标明面积不完整，未闭合时计 24 m²，确认闭合后恢复 36 m²。见[回归记录](docs/open-contour-checks.md)。
 
 ## 已复测通过｜房间与热区重名
 
