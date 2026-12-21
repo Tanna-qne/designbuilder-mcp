@@ -2,15 +2,17 @@
 
 **2026-12-20 更新。暂停所有新模拟，直到用户明确恢复。** 这轮只做代码整合、文件转换、静态核对和离线测试。不要启动 DesignBuilder、EnergyPlus、IES VE 或其他求解器，不要重跑办公楼、批量生成模拟结果、做参数扫描或校准。任何步骤缺数据，就标明缺什么、阻塞哪一步。不要用演示结果补真实项目的空缺。
 
-## 本轮优先修复｜系统负荷随房间行序改变
+## 本轮优先修复｜CAD 房间轮廓漏计未列入排除表
 
-2026-12-21 · P0 · [Issue #1，含完整 CSV、复现命令与验收条件](https://github.com/Tanna-qne/designbuilder-mcp/issues/1)
+2026-12-21 · [Issue #2，含可运行的 DXF 对照样例](https://github.com/Tanna-qne/designbuilder-mcp/issues/2) · 在 `codex/survey-floors` 继续。审查基线 `5d8d757` 通过 85 项已有离线检查，新增对照仍能复现遗漏。
 
-继续在 `codex/offline-integration` 处理。基线 `73369ed` 通过了已有 71 项离线检查。新增用例中，全楼合计始终为 23 kW，但系统 S2 会消失。先在 [集成测试](pipeline/test_integration.py) 复现，再改 [load_links](pipeline/connect.py)。
+三间各 12 m² 的房间中，Storage 轮廓首尾相差 1 mm 且未闭合时，只计入 24 m²。当前 `cad.omitted` 为 0，`model/excluded.csv` 只有表头，通用复核提醒没有定位到缺失图元。只将第三条多段线标为闭合，即恢复 36 m²。
 
-- 房间 R01 对应热区 R02、系统 S1，房间 R02 对应热区 Z2、系统 S2。负荷列按热区 R02、Z2 分别给 16、7 kW。当前按上述顺序得到 S1 为 23 kW，交换两行才正确。
-- 保留独立的房间和热区映射，避免写入热区时覆盖同名房间。遇到两种解释均成立且归属不同，提示歧义，暂停汇总。
-- 验收时调换房间顺序和负荷列顺序。冷、热表都要按系统名核对 S1 为 16 kW、S2 为 7 kW。运行 `python pipeline/check_offline.py`，回报结果及提交号。不启动模拟。
+先在 [CAD 测试](pipeline/test_cad_auto.py) 固定对照，再检查 [polygons](pipeline/cad_auto.py) 跳过未闭合线的分支。记录楼层、图层、句柄、端点间隙和原因，让复核表与看板能指出面积不完整。保留原图，未经确认不封口、不补面积。用 `python pipeline/check_offline.py` 验收，不运行模拟。
+
+## 已复测通过｜房间与热区重名
+
+[Issue #1](https://github.com/Tanna-qne/designbuilder-mcp/issues/1) 已在 `262f0b7` 修复，随 `08dc7de` 合入本分支。12 种冷热表及行列顺序组合均保持 S1 为 16 kW、S2 为 7 kW、合计 23 kW。保留歧义拦截及共享热区跨系统测试。见[复测记录](docs/system-id-checks.md)。
 
 ## 上轮已修复｜房间漏算与清单冲突
 
