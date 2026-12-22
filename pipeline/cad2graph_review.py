@@ -166,6 +166,9 @@ def compare(data, scale, root, engines=('rgp',), max_segments=2500):
                 polys, stats = contours(root,engine,lines,hints,automatic)
                 record(name,polys,stats=stats)
         out[method] = dict(segments=len(walls),trials=trials)
+        if 'cdt_auto' in trials and 'rgp_auto' in trials:
+            from cad_span_review import supplement
+            out[method]['supplement'] = supplement(data,trials['cdt_auto'],trials['rgp_auto'])
     return dict(review_only=True,ready_3d=False,scale=scale,views=out)
 
 
