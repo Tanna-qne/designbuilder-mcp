@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from cad_calibration import calibrate, evidence
+from cad_partitions import refine
+
 from shapely import STRtree
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
@@ -99,7 +102,7 @@ def extract(source):
             notes.append("圖塊展開超過上限，只檢查模型空間直接線條")
             visit(doc.modelspace())
         return dict(lines=lines, labels=labels, arcs=arcs, counts=dict(kinds),
-                    scale=UNITS.get(doc.units), notes=notes)
+                    scale=UNITS.get(doc.units), notes=notes, evidence=evidence(doc))
 
 def axes(data):
     """Choose the dominant orthogonal frame. Inputs stay in drawing units."""
@@ -306,7 +309,8 @@ def export_view(folder, data, result, view):
     import ezdxf
     x,y,u,v = view["bounds"]
     frame = (x-.4,y-.4,u+.4,v+.4)
-    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x-.4} {-v-.4} {u-x+.8} {v-y+.8}" style="background:white">']
+    # Local SVG coordinates preserve thin lines on sheets far from the origin.
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {u-x+.8} {v-y+.8}" style="background:white">']
     doc = ezdxf.new("R2010")
     doc.units = 6 if not result["scale_unconfirmed"] else 0
     model = doc.modelspace()
@@ -318,7 +322,7 @@ def export_view(folder, data, result, view):
                        ("CANDIDATE","#83d8be") if n==1 else ("CONFLICT","#fa92a2"))
         path = []
         for idx,ring in enumerate([r["ring"]]+r["holes"]):
-            path.append("M"+" L".join(f"{a:.7f},{-b:.7f}" for a,b in ring)+" Z")
+            path.append("M"+" L".join(f"{a-frame[0]:.7f},{frame[3]-b:.7f}" for a,b in ring)+" Z")
             model.add_lwpolyline(ring[:-1],close=True,dxfattribs={"layer":"VOID" if idx else layer})
         svg.append(f'<path fill-rule="evenodd" d="{" ".join(path)}" fill="{color}"><title>{escape(" / ".join(r["labels"]))}</title></path>')
     clip = box(*frame)
@@ -330,7 +334,7 @@ def export_view(folder, data, result, view):
         a,b = line.coords[0]
         h,k = line.coords[-1]
         color = "#bdb9b3" if filtered else "#284254"
-        svg.append(f'<path d="M{a:.7f},{-b:.7f}L{h:.7f},{-k:.7f}" stroke="{color}" stroke-width=".018"/>')
+        svg.append(f'<path d="M{a-frame[0]:.7f},{frame[3]-b:.7f}L{h-frame[0]:.7f},{frame[3]-k:.7f}" stroke="{color}" stroke-width=".018"/>')
         model.add_line((a,b),(h,k),dxfattribs={"layer":"REF-FILTERED" if filtered else "TRACE"})
     svg.append("</svg>")
     folder.with_suffix(".svg").write_text("".join(svg),"utf8")
@@ -344,11 +348,13 @@ def review(source, folder, reason):
         return None
     folder.mkdir(parents=True,exist_ok=True)
     scale = result["scale"]
-    mismatch = scale != result["header_scale"]
+    calibration = result["calibration"] = calibrate(data, result)
+    mismatch = calibration["state"] not in ("supported", "header")
+    refine(data, result, project_lines)
     result["scale_unconfirmed"] = mismatch
     result["review_only"] = True
     result["reason"] = reason
-    summary = "比例與圖頭不符或圖頭無單位，僅示意" if mismatch else "沿用圖頭單位，請用已知尺寸複核"
+    summary = calibration["note"] + ("，比例未定，僅供檢查" if mismatch else "，請用已知尺寸複核")
     doc = ['''<!doctype html><html lang="zh-Hant"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>分圖複核</title><style>body{font:16px/1.65 "Microsoft JhengHei",sans-serif;background:#f1f5f3;margin:3% auto;padding:15px;max-width:1040px;color:#193741}header{background:#163844;color:white;border-radius:14px;padding:22px}h1,h2,p{margin:5px 0}article{background:white;border-radius:14px;padding:22px;margin-top:18px}img{width:100%;max-height:610px;object-fit:contain}a{color:#03665d}b{color:#ffd390}small{color:#51656d}</style>''',
            f'<header><h1>{escape(source.name)}　候選平面複核</h1><p>{escape(reason)}</p><p><b>{summary}。不得直接計入整層面積或熱區。</b></p>',
@@ -359,7 +365,7 @@ def review(source, folder, reason):
         name = f"part-{i:02}"
         export_view(folder/name,data,result,view)
         doc.append(f'<article><h2>局部 {i}　{len(view["rooms"])} 個候選區</h2>'
-                   f'<p>單一房名 {view["single"]}　疑似門弧 {view["arcs"]}　<a href="{name}.dxf">另存線稿 DXF</a></p>'
+                   f'<p>單一房名 {view["single"]}　疑似門弧 {view["arcs"]}　待核分隔 {len(view["cuts"])}　<a href="{name}.dxf">另存線稿 DXF</a></p>'
                    f'<a href="{name}.svg"><img loading="lazy" src="{name}.svg" alt="局部 {i}"></a>'
                    '<small>DXF 僅含截取的直線和候選輪廓，方向已校正。原圖文字、圖塊、曲線及尺寸請查原始 CAD。</small></article>')
     (folder/"views.json").write_text(json.dumps(result,ensure_ascii=False,allow_nan=False),"utf8")
