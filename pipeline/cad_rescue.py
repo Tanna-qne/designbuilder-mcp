@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+from cad_detail_layers import FURNITURE_DETAIL, DIMENSION_DETAIL
 from tempfile import TemporaryDirectory
 
 from cad_calibration import calibrate, evidence
@@ -17,8 +18,8 @@ from shapely.ops import unary_union
 
 EXCLUDE = {
     "mep": r"^(?:E|M|P|Q)[-_]|CONDUIT|WIRING|ELECTR|POWER|LIGHT(?:ING| LOAD)|CABLE|CABOS|SWITCH[ _-]*BOARD|SOCKET|ELETRO|FIAC|FIAÇ|TOMADAS|HVAC|配線|電氣|电气|給排水|给排水|風管|风管",
-    "furniture": r"FURN|FIXTUR|MOBIL|MUEBL|CHAIR|TABLE|BEDFRAME|SOFA|SINK|DESK|SANITAR|CABINET|家具|傢俱|沙發|沙发|桌椅",
-    "annotation": r"(?:^|[_ -])MA(?:ß|SS)E(?:$|[_ -])|DIM|GRIDS?|RASTER AUSSTELLUNG|SCHRAFFUR|ハッチ|避難経路|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
+    "furniture": FURNITURE_DETAIL + r"|FURN|FIXTUR|MOBIL(?!WAND|E[-_ ]?WALL)|MUEBL|CHAIR|TABLE|BEDFRAME|SOFA|SINK|DESK|SANITAR|CABINET|家具|傢俱|沙發|沙发|桌椅",
+    "annotation": DIMENSION_DETAIL + r"|(?:^|[_ -])MA(?:ß|SS)E(?:$|[_ -])|DIM|GRIDS?|RASTER AUSSTELLUNG|SCHRAFFUR|ハッチ|避難経路|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
 }
 ROOM = re.compile(r"\b(?:bed(?:room)?|living|toilet|wc|bath(?:room)?|store|garage|kitchen|study|hall|lobby|office|dining|laundry|corridor|lounge|sala|quarto|cocina|bed\s*room|room|balcony|closet|utility|pantry|foyer|stairs?)\b|卧室|臥室|客厅|客廳|厨房|廚房|辦公|办公|会議室|事務室|控室|機械室|楽屋|倉庫|便所|更衣室|舞台(?!機構|設備)|ホール|廊下|研修室|会議場|회의실|사무실", re.I)
 TITLE = re.compile(r"\b(?:(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|\d+(?:ST|ND|RD|TH)?)\s+FLOOR|FLOOR PLAN|ELEVATION|SECTION|ROOF PLAN|CEILING PLAN|ELECTRICAL PLAN)\b|平面圖|平面图|平面図|断面図", re.I)
@@ -31,7 +32,7 @@ def category(layer):
     return "other"
 
 
-def extract(source, *, allow_incomplete=False):
+def extract(source, *, allow_incomplete=False, trace_blocks=False):
     import flow  # Initialise project import paths for batch runs.
     import cad_auto
     import sys
@@ -54,10 +55,11 @@ def extract(source, *, allow_incomplete=False):
                 notes.append("依多處日文房名推斷 CP932，請複核")
         lines, labels, arcs = [], [], []
         sources = []
+        instances, owners = [], []
         missing = Counter()
         kinds = Counter()
 
-        def visit(entities, parent="0", depth=0, inherited="other"):
+        def visit(entities, parent="0", depth=0, inherited="other", owner=None):
             for e in entities:
                 if len(lines) >= 120000:
                     raise OverflowError("線條過多，需先指定圖面範圍")
@@ -71,7 +73,12 @@ def extract(source, *, allow_incomplete=False):
                     children = e.multi_insert() if e.mcount > 1 else [e]
                     for child in children:
                         block = category(e.dxf.name) if kind == "other" else kind
-                        visit(child.virtual_entities(), layer, depth+1, block)
+                        current = None
+                        if trace_blocks:
+                            current = len(instances)
+                            instances.append(dict(parent=owner,definition=e.dxf.name,layer=layer,
+                                                  handle=e.dxf.handle))
+                        visit(child.virtual_entities(), layer, depth+1, block, current)
                     continue
                 if typ in ("TEXT", "MTEXT"):
                     if kind in ("mep", "furniture"):
@@ -108,6 +115,8 @@ def extract(source, *, allow_incomplete=False):
                 for p,q in zip(points,points[1:]):
                     if abs(p.z-q.z)<1e-6 and math.hypot(q.x-p.x,q.y-p.y)>1e-7:
                         lines.append([p.x,p.y,q.x,q.y,name,layer])
+                        if trace_blocks:
+                            owners.append(owner)
                         kinds[name] += 1
         expand = True
         try:
@@ -117,6 +126,8 @@ def extract(source, *, allow_incomplete=False):
             lines.clear()
             labels.clear()
             sources.clear()
+            instances.clear()
+            owners.clear()
             arcs.clear()
             kinds.clear()
             notes.append("圖塊展開超過上限，只檢查模型空間直接線條")
@@ -124,6 +135,7 @@ def extract(source, *, allow_incomplete=False):
         if missing:
             notes.append("圖塊定義缺失，僅可診斷線稿，禁用於建模")
         return dict(lines=lines, labels=labels, arcs=arcs, counts=dict(kinds),
+                    **(dict(instances=instances,line_owners=owners) if trace_blocks else {}),
                     incomplete=dict(missing),label_sources=sources,
                     scale=UNITS.get(doc.units), notes=notes, evidence=evidence(doc))
 

@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+from cad_detail_layers import FURNITURE_DETAIL, DIMENSION_DETAIL
 import subprocess
 import sys
 from unicodedata import normalize
@@ -28,6 +29,8 @@ def role(layer):
     # Discipline numbers sometimes abut the architectural layer name.
     name=re.sub(r"^\d+(?=(?:WALLS?|WAENDE|WÄNDE|WAND|MUROS?|MURS?|PAREDES?)(?:$|[-_ ]))","",name)
     if re.match(r"^(M|P|E|Q)[-_]",name):
+        return ""
+    if re.search(FURNITURE_DETAIL, name) or re.search(DIMENSION_DETAIL, name):
         return ""
     if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法|ハッチ|SCHRAFFUR",name):
         return ""
