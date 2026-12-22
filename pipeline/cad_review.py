@@ -7,6 +7,16 @@ from survey_evidence import LABELS
 from prep_io import save
 
 WORDS = {
+    "bed room":"臥室","master bed room":"臥室","m. bed":"臥室","m.bed":"臥室",
+    "double bedroom":"臥室","guest bedroom":"臥室","drawing room":"客廳",
+    "bath":"衛浴","bath / wc":"衛浴","bath/wc":"衛浴","living":"客廳","store":"儲藏",
+    "dining":"餐廳","dining area":"餐廳","dining room":"餐廳","living cum dining room":"客餐廳",
+    "kitchen":"廚房","open kitchen":"廚房","utility":"家務間","puja room":"祈禱室",
+    "guard room":"警衛室","server room":"機房","study room":"書房","hr room":"辦公",
+    "sala":"客廳","cocina":"廚房","comedor":"餐廳","dormitorio":"臥室","baño":"衛浴",
+    "cozinha":"廚房","quarto":"臥室","banheiro":"衛浴","casa de banho":"衛浴",
+    "schlafen":"臥室","küche":"廚房","wohnen":"客廳","flur":"走廊","bad":"衛浴",
+    "slaapkamer":"臥室","keuken":"廚房","woonkamer":"客廳","badkamer":"衛浴",
     **LABELS, "bed":"臥室", "toilet":"廁所", "store room":"儲藏", "living room":"客廳", "meeting":"會議", "conference":"會議", "会议":"會議", "會議":"會議",
     "open plan office":"辦公", "open office":"辦公", "open space":"開放空間",
     "soggiorno-pranzo":"客餐廳", "cucina":"廚房", "disimpegno":"走廊", "rip.":"儲藏",
@@ -30,7 +40,8 @@ TEMPLATES = {"辦公":["Office - enclosed","Office - open plan"],"走廊":["Corr
 
 
 def hint(room):
-    labels = list(dict.fromkeys(room.get("labels",[])))
+    from cad_text import parts
+    labels = list(dict.fromkeys(s for raw in room.get("labels",[]) for s in parts(raw)))
     choices = set()
     for raw in labels:
         text = normalize("NFKC",raw).casefold().strip()

@@ -24,7 +24,7 @@ def level(layer):
 
 
 def role(layer):
-    name=clean(layer).upper()
+    name=re.sub(r"^\d+\s*[.)：:]\s*","",clean(layer).upper())
     if re.match(r"^(M|P|E|Q)[-_]",name):
         return ""
     if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法",name):
@@ -33,11 +33,11 @@ def role(layer):
         return "label"
     if re.search(r"間取り|房间|房間|空间|空間|面積|面积|(?:^|[-_ ])(?:ROOMS?|AREAS?|SPACES?|RM|ZONES?)(?:$|[-_ ])",name):
         return "space"
-    if re.search(r"(?:^|[-_ ])(?:WALLS?|ARWALL|MUROS?|CUTLINE|PARTITIONS?|MURS?|WAND)(?:$|[-_ ])|墙|牆|壁",name):
+    if re.search(r"(?:^|[-_ ])(?:WALLS?|ARWALL|MUROS?|CUTLINE|PARTITIONS?|MURS?|WAND|WÄNDE|WAENDE|PAREDES?|STENI|MUREN)(?:$|[-_ ])|墙|牆|壁",name):
         return "wall"
-    if re.search(r"OPENING|GLAZ|HEADER|WINDOW|(?:^|[-_ ])WIND(?:$|[-_ ])|VENTANAS?|门窗|門窗|建具|窗",name):
+    if re.search(r"OPENING|GLAZ|HEADER|WINDOW|FENSTER|JANELA|(?:^|[-_ ])RAMEN(?:$|[-_ ])|(?:^|[-_ ])WIND(?:$|[-_ ])|VENTANAS?|门窗|門窗|建具|窗",name):
         return "bridge"
-    if re.search(r"DOOR|PUERTA|门|門",name):
+    if re.search(r"DOOR|PUERTA|(?:^|[-_ ])(?:PORTAS?|DEUREN|TÜREN|TUEREN)(?:$|[-_ ])|门|門",name):
         return "door"
     return ""
 
@@ -241,7 +241,8 @@ def load(path,dest,project,config):
             import survey
             return survey.takeoff(doc,dest,project)
     roles={}
-    from cad_layers import category_map, wall_rooms, discover, names_on_mixed_layer, mixed_rooms
+    from cad_layers import category_map, wall_rooms, discover, names_on_mixed_layer, mixed_rooms, label_layers
+    from cad_text import parts
     discover(doc,roles,notes)
     levels=category_map(doc,config,roles,notes)
     layers=defaultdict(list)
@@ -282,6 +283,8 @@ def load(path,dest,project,config):
             obj.setdefault("unassigned_blocks",[]).extend(assign(hints,[Polygon(r["source_polygon_m"]) for r in group],group,1))
     else:
         settings=dict(config,scale=scale)
+        if not set(config)&{"label","layer_roles"}:
+            label_layers(doc,roles,layers,levels,notes)
         mixed=None
         if not set(config)&{"wall","bridge","label","layer_roles","layer_floors"}:
             mixed=names_on_mixed_layer(doc,roles)
@@ -315,7 +318,10 @@ def load(path,dest,project,config):
             obj=wall_rooms(source,drawing,settings,layers,levels,notes)
         rooms=obj["rooms"]
         for i,r in enumerate(rooms,1):
-            raw=[clean(t) for label in r["labels"] for t in label.splitlines() if clean(t)]
+            original=r["labels"]
+            raw=[clean(t) for label in original for t in parts(label)]
+            if original!=raw:
+                r["cad_raw_labels"]=original
             r["labels"]=[s for s in raw if not re.fullmatch(r"(?:[DW]-\d{2,4}|[±+]\d+[.,]\d+)",s,re.I)]
             if not r["labels"]:
                 r["name"]="Room_"+str(i)
@@ -331,9 +337,9 @@ def load(path,dest,project,config):
         for e in doc.modelspace():
             if e.dxftype() not in ("TEXT","MTEXT") or roles.get(e.dxf.layer)!="label":
                 continue
-            t=clean(e.plain_text())
-            if t and not annotation(t) and t not in found and len(t)<45 and not t.replace(".","").isdigit():
-                notes.append("未匹配文字 "+t)
+            for t in parts(e.plain_text()):
+                if not annotation(t) and t not in found and len(t)<45 and not t.replace(".","").isdigit():
+                    notes.append("未匹配文字 "+t)
         if len([s for s in notes if s.startswith("未匹配文字 ")])>=2:
             notes.insert(0,"部分文字未落入房間，可能漏間，禁止把合計當整層面積。")
     for r in rooms:

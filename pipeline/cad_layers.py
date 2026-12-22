@@ -87,9 +87,30 @@ def discover(doc, roles, notes):
         notes.append("整張圖位於圖塊內，按插入變換展開牆線。")
 
 
+def label_layers(doc,roles,layers,levels,notes):
+    """Require independent room-name evidence before accepting an unmarked label layer."""
+    from cad_review import hint
+    from cad_text import parts
+    evidence=defaultdict(set)
+    if not layers["wall"]:
+        return
+    for e in doc.modelspace():
+        layer=e.dxf.layer
+        if e.dxftype() not in ("TEXT","MTEXT") or roles.get(layer) not in ("","wall"):
+            continue
+        if re.search("FURN|DIM|TITLE|HATCH|ELEC|SYMBOL|LEGEND|家具|尺寸",layer,re.I):
+            continue
+        text=parts(e.plain_text())
+        if len(text)==1 and hint({"labels":text})["use"]:
+            evidence[layer].add(text[0].casefold())
+    for layer,labels in evidence.items():
+        if len(labels)>=3 and levels[layer] in {levels[l] for l in layers["wall"]}:
+            layers["label"].append(layer)
+            notes.append(f"依 {len(labels)} 個相異房名補入文字圖層 {layer}，需核對")
+
+
 def names_on_mixed_layer(doc, roles):
     """Avoid treating title blocks, unlabelled line soups or electrical tags as rooms."""
-    from cad_auto import clean
     from cad_review import hint
     if any(k in roles.values() for k in ("wall","space")):
         return None
@@ -100,9 +121,9 @@ def names_on_mixed_layer(doc, roles):
         if roles.get(layer):
             continue
         if e.dxftype() in ("TEXT","MTEXT"):
-            label=clean(e.plain_text())
+            label=e.plain_text()
             if hint({"labels":[label]})["use"]:
-                names[layer].add(label)
+                names[layer].add(tuple(hint({"labels":[label]})["labels"]))
         if e.dxftype() in ("LINE","LWPOLYLINE","POLYLINE"):
             counts[layer]+=1
     matches=[k for k,v in names.items() if len(v)>=3 and 10<=counts[k]<=6000]

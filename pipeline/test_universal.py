@@ -187,3 +187,34 @@ class GenericDrawings(unittest.TestCase):
     def test_mixed_layer_requires_recognisable_names(self):
         self.add_level("0","0",["Office","Kitchen","Bedroom"])
         self.assertEqual(len(self.load()),3)
+
+    def test_dimension_aware_mixed_labels(self):
+        from cad_text import parts
+        from cad_review import hint
+        for value,expected in [
+                ("Bed Room \n12'-6\" x 10'","Bed Room"),
+                ("主臥室 3.5 × 4 m","主臥室"),
+                ("Kitchen\\P3500X3000","Kitchen"),
+                ("Living\nRoom\n4x3 m","Living Room"),
+                ("TOILET 4' X 7'","TOILET")]:
+            self.assertEqual(parts(value),[expected])
+        self.assertEqual(parts("12.5 m²"),["12.5 m2"])
+        self.assertEqual(parts("OFFICE 02"),["OFFICE 02"])
+        self.assertEqual(hint({"labels":["Bed Room\n3500x3200"]})["use"],"臥室")
+        self.assertFalse(hint({"labels":["Kitchen\nOffice"]})["use"])
+
+    def test_numbered_walls_and_unmarked_label_layer(self):
+        from cad_auto import role
+        self.assertEqual(role("1)Walls"),"wall")
+        self.assertEqual(role("ARQ-PAREDES"),"wall")
+        self.assertEqual(role("A_Fenster"),"bridge")
+        self.assertEqual(role("WINDOW DIMENSION"),"")
+        self.add_level("1.WALL","0",["Bedroom","Kitchen","Office"])
+        rooms=self.load()
+        self.assertEqual({r["name"] for r in rooms},{"Bedroom","Kitchen","Office"})
+
+    def test_mixed_with_dimensions(self):
+        self.add_level("0","0",["Bed Room 4x4 m","Kitchen 4x4 m","Living Room 4x4 m"])
+        rooms=self.load()
+        self.assertEqual({r["name"] for r in rooms},{"Bed Room","Kitchen","Living Room"})
+        self.assertTrue(all("cad_raw_labels" in r for r in rooms))
