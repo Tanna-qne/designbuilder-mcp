@@ -86,47 +86,58 @@ def close_gaps(runs, hinges, glazing, dedicated):
     return out, edits
 
 
-def trials(data, scale):
+def networks(data, scale):
     if not isfinite(scale) or scale<=0:
         raise ValueError('Invalid scale')
     clean, symbols, removed = context(data, scale)
     angle, dedicated, runs = wf.axes(clean, scale)
     frame = dict(angle=angle,scale=scale)
     labels = [(project(frame,x,y),t) for x,y,k,t in data['labels'] if k=='room']
-    names = STRtree([p for p,_ in labels])
     hinges = [(project(frame,x,y),r*scale) for x,y,r in data['arcs'] if .45<=r*scale<=1.65]
     glazing = [LineString([project(frame,x,y),project(frame,u,v)]) for x,y,u,v,*_ in symbols]
     centers, widths = wf.centerlines(runs)
     edges = {k:[(a,b,.10) for a,b in spans] for k,spans in runs.items()}
     for method, raw in [('edge',edges),('center',centers)]:
-        network, edits = close_gaps(wf.extend(raw), hinges, glazing, dedicated)
-        faces, dangles = wf.faces(network)
-        used, rooms, rejected = set(), [], Counter()
-        cuts = STRtree([line for line,_ in edits])
-        for p in faces:
-            ids = sorted(map(int,names.query(p,predicate='contains')))
-            linked = [int(i) for i in cuts.query(p.exterior,predicate='intersects')
-                      if edits[i][1]!='draft_gap' and
-                      p.exterior.intersection(edits[i][0]).length >= .4]
-            if not ids and not (dedicated and linked):
-                rejected['no_identity'] += 1
-                continue
-            if not dedicated and not linked:
-                rejected['generic_without_closure'] += 1
-                continue
-            used.update(ids)
-            rooms.append(dict(id=len(rooms)+1,ring=list(p.exterior.coords),
-                              holes=[list(h.coords) for h in p.interiors],
-                              labels=[labels[i][1] for i in ids],area=round(p.area,3),
-                              opening_hint=bool(linked),closure_ids=sorted(linked)))
-        yield dict(**frame, method=method,dedicated=dedicated,scale_unconfirmed=True,
-                   hidden_segments=removed, widths=widths, dangles=dangles,
-                   closures=dict(Counter(r for _,r in edits)),faces=len(faces),
-                   repairs=[dict(reason=r,points=list(line.coords)) for line,r in edits],
-                   rejected=dict(rejected),rooms=rooms,
-                   named=sum(len(r['labels'])==1 for r in rooms),
-                   conflicts=sum(len(r['labels'])>1 for r in rooms),
-                   unassigned=[t for i,(_,t) in enumerate(labels) if i not in used])
+        source = wf.extend(raw)
+        network, edits = close_gaps(source, hinges, glazing, dedicated)
+        meta = dict(**frame, method=method,dedicated=dedicated,scale_unconfirmed=True,
+                    hidden_segments=removed, widths=widths)
+        yield meta, labels, source, network, edits
+
+
+def score_faces(meta, labels, edits, faces, dangles):
+    """Use identical label, opening and acceptance tests for all contour engines."""
+    dedicated = meta['dedicated']
+    names = STRtree([p for p,_ in labels])
+    used, rooms, rejected = set(), [], Counter()
+    cuts = STRtree([line for line,_ in edits])
+    for p in faces:
+        ids = sorted(map(int,names.query(p,predicate='contains')))
+        linked = [int(i) for i in cuts.query(p.exterior,predicate='intersects')
+                  if edits[i][1]!='draft_gap' and
+                  p.exterior.intersection(edits[i][0]).length >= .4]
+        if not ids and not (dedicated and linked):
+            rejected['no_identity'] += 1
+            continue
+        if not dedicated and not linked:
+            rejected['generic_without_closure'] += 1
+            continue
+        used.update(ids)
+        rooms.append(dict(id=len(rooms)+1,ring=list(p.exterior.coords),
+                          holes=[list(h.coords) for h in p.interiors],
+                          labels=[labels[i][1] for i in ids],area=round(p.area,3),
+                          opening_hint=bool(linked),closure_ids=sorted(linked)))
+    return dict(**meta, dangles=dangles, closures=dict(Counter(r for _,r in edits)),
+                faces=len(faces), repairs=[dict(reason=r,points=list(line.coords)) for line,r in edits],
+                rejected=dict(rejected),rooms=rooms,
+                named=sum(len(r['labels'])==1 for r in rooms),
+                conflicts=sum(len(r['labels'])>1 for r in rooms),
+                unassigned=[t for i,(_,t) in enumerate(labels) if i not in used])
+
+
+def trials(data, scale):
+    for meta, labels, _, network, edits in networks(data, scale):
+        yield score_faces(meta, labels, edits, *wf.faces(network))
 
 
 def passage_candidates(result):
@@ -186,6 +197,8 @@ def combine(data):
 
 def check_view(data, result):
     """Only independently scaled, unambiguous views may try an isolated 3D draft."""
+    if result.get('review_only'):
+        raise ValueError('Comparison geometry cannot authorize a draft')
     from cad_calibration import calibrate
     from shapely.ops import unary_union
     if result['status']!='review' or not result['rooms'] or data.get('incomplete'):
