@@ -88,7 +88,7 @@ def entities(items, parent_layer="0", stack=(), counted=False):
                 yield from entities(ref.virtual_entities(), layer, stack + (e.dxf.name,),
                                     counted or matched)
                 yield from entities(ref.attribs, layer, stack)
-        elif e.dxftype() in ("LINE", "LWPOLYLINE", "POLYLINE", "TEXT", "MTEXT", "ATTRIB"):
+        elif e.dxftype() in ("LINE", "LWPOLYLINE", "POLYLINE", "SPLINE", "TEXT", "MTEXT", "ATTRIB"):
             yield e, layer.casefold()
 
 
@@ -118,6 +118,9 @@ def to_lines(e):
         if pts and e.is_closed:
             pts.append(pts[0])
         return [LineString(pts)] if len(pts) > 1 else []
+    if t == "SPLINE":
+        pts = [(v.x,v.y) for v in e.flattening(.003/a.scale)]
+        return [LineString(pts)] if len(pts)>1 else []
     if t == "ARC":
         return []  # door swings, ignore
     return []

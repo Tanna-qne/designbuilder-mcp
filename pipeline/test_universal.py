@@ -138,3 +138,52 @@ class GenericDrawings(unittest.TestCase):
         self.assertFalse(list((dest/"model"/"draft").glob("*.xml")))
         if "gem" in project["cad_delivery"]:
             self.assertEqual(len({r["gem_id"] for r in rooms}),4)
+
+    def test_openings_with_nested_and_rotated_blocks(self):
+        from cad_drop import build
+        self.add_level("A-WALL","ROOM-NAME",["Office","Hall"])
+        block=self.doc.blocks.new("Swing")
+        block.add_arc((0,0),.9,0,90)
+        self.m.add_blockref("Swing",(4,1),dxfattribs={"layer":"A-DOOR"})
+        sash=self.doc.blocks.new("Sash")
+        for y in (-.075,0,.075):
+            sash.add_line((0,y),(1.6,y))
+        self.m.add_blockref("Sash",(0,1),dxfattribs={"layer":"A-WIND","rotation":90})
+        self.m.add_arc((2,2),.7,0,90,dxfattribs={"layer":"FURNITURE"})
+        self.doc.saveas(self.path)
+        dest=build(self.path,self.root/"results")
+        obj=json.loads((dest/"project.json").read_text("utf8"))
+        op=obj["cad_openings"]
+        self.assertEqual(len(op),2)
+        self.assertEqual(sum("peer" in r for r in op),1)
+        self.assertEqual(sum(r["type"]=="window" and "model_id" in r for r in op),1)
+        self.assertEqual(obj["export"]["openings"],2)
+        zones=json.loads((dest/"model/draft/zones.json").read_text("utf8"))
+        self.assertEqual(sum(z["windows"] for z in zones),1)
+        self.assertEqual(sum(z["doors"] for z in zones),2)
+        self.assertTrue((dest/"model"/"openings.csv").exists())
+
+    def test_corner_arc_is_ambiguous(self):
+        from cad_drop import build
+        self.add_level("A-WALL","ROOM-NAME",["Office","Hall"])
+        self.m.add_arc((0,0),.9,0,90,dxfattribs={"layer":"A-DOOR"})
+        self.doc.saveas(self.path)
+        dest=build(self.path,self.root/"results")
+        obj=json.loads((dest/"project.json").read_text("utf8"))
+        self.assertNotIn("model_id",obj["cad_openings"][0])
+        self.assertEqual(obj["export"]["openings"],0)
+
+    def test_layout_inside_single_insert(self):
+        block=self.doc.blocks.new("Sheet")
+        for x in (0,4,8):
+            block.add_line((x,0),(x,4),dxfattribs={"layer":"MUROS"})
+        for y in (0,4):
+            block.add_line((0,y),(8,y),dxfattribs={"layer":"MUROS"})
+        self.m.add_blockref("Sheet",(12,13))
+        rooms=self.load()
+        self.assertEqual(len(rooms),2)
+        self.assertGreater(min(x for r in rooms for x,y in r["polygon_m"]),11)
+
+    def test_mixed_layer_requires_recognisable_names(self):
+        self.add_level("0","0",["Office","Kitchen","Bedroom"])
+        self.assertEqual(len(self.load()),3)

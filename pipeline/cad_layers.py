@@ -64,6 +64,83 @@ def category_map(doc, config, roles, notes):
     return levels
 
 
+def discover(doc, roles, notes):
+    """Read only layers actually referenced through INSERTs, including layer 0 inheritance."""
+    from cad_auto import role
+    visited=set()
+    def scan(items,parent,depth):
+        for e in items:
+            layer=parent if e.dxf.layer=="0" else e.dxf.layer
+            if layer not in roles:
+                roles[layer]=role(layer)
+            if e.dxftype()!="INSERT" or depth>=12:
+                continue
+            key=(e.dxf.name,layer)
+            if key in visited:
+                continue
+            visited.add(key)
+            block=e.block()
+            if block is not None:
+                scan(block,layer,depth+1)
+    scan(doc.modelspace(),"0",0)
+    if len(doc.modelspace())==1 and visited:
+        notes.append("整張圖位於圖塊內，按插入變換展開牆線。")
+
+
+def names_on_mixed_layer(doc, roles):
+    """Avoid treating title blocks, unlabelled line soups or electrical tags as rooms."""
+    from cad_auto import clean
+    from cad_review import hint
+    if any(k in roles.values() for k in ("wall","space")):
+        return None
+    names=defaultdict(set)
+    counts=defaultdict(int)
+    for e in doc.modelspace():
+        layer=e.dxf.layer
+        if roles.get(layer):
+            continue
+        if e.dxftype() in ("TEXT","MTEXT"):
+            label=clean(e.plain_text())
+            if hint({"labels":[label]})["use"]:
+                names[layer].add(label)
+        if e.dxftype() in ("LINE","LWPOLYLINE","POLYLINE"):
+            counts[layer]+=1
+    matches=[k for k,v in names.items() if len(v)>=3 and 10<=counts[k]<=6000]
+    return matches[0] if len(matches)==1 else None
+
+
+def mixed_rooms(source,drawing,settings,layer,notes):
+    import revisions
+    from cad_review import hint
+    from tempfile import TemporaryDirectory
+    best=None
+    attempts=[]
+    radii=[settings["close"]] if "close" in settings else [r/settings["scale"] for r in (.5,.7,.9,1.1)]
+    for radius in radii:
+        chosen={"wall":[layer],"label":[layer],"bridge":[]}
+        with TemporaryDirectory(dir=drawing) as work:
+            from pathlib import Path
+            tmp=Path(work)
+            try:
+                revisions.load(source,tmp,dict(settings,close=radius,exact_layers=chosen))
+            except ValueError:
+                continue
+            obj=json.loads((tmp/"rooms.json").read_text("utf8"))
+        score=0
+        for room in obj["rooms"]:
+            hits=sum(bool(hint({"labels":[s]})["use"]) for s in room["labels"])
+            score+=1 if hits==1 else -hits
+        attempts.append((round(radius*settings["scale"],3),score))
+        if best is None or score>best[0]:
+            best=(score,radius,obj)
+    if best is None or best[0]<3:
+        raise ValueError("混合圖層無法分離至少三個已命名的空間，需核定牆線及比例")
+    _,radius,obj=best
+    notes.append(f"混合圖層 {layer} 以獨立房名數選取封口半徑 {radius*settings['scale']:.3g} m，"
+                 f"請核對尺度、夾縫及誤合併。各半徑評分 {attempts}")
+    return obj
+
+
 def wall_rooms(source, drawing, settings, layers, levels, notes):
     import revisions
     floors=sorted({levels[v] for v in layers["wall"]})

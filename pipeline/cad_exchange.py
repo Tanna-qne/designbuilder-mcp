@@ -101,7 +101,9 @@ def gem_file(folder, project):
 
 
 def export(project,out):
+    import cad_openings
     model = out/"model"
+    cad_openings.report(project,model)
     status = {"floors": plan_files(model,project)}
     if project.get("draft"):
         try:

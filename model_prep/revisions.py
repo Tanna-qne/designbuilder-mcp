@@ -38,7 +38,7 @@ def load(path, work, settings):
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         if result.returncode:
             raise ValueError(f"{path.name} 识别失败，请检查图层、单位及 DXF 依赖。\n"+
-                             (result.stderr or result.stdout)[-900:])
+                             (result.stderr or result.stdout).strip().split("dxf_rooms.py: error: ")[-1][-900:])
         if result.stderr:
             (work/"warnings.txt").write_text(result.stderr, encoding="utf-8")
         path = work/"rooms.json"

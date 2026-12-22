@@ -7,7 +7,7 @@ from survey_evidence import LABELS
 from prep_io import save
 
 WORDS = {
-    **LABELS, "meeting":"會議", "conference":"會議", "会议":"會議", "會議":"會議",
+    **LABELS, "bed":"臥室", "toilet":"廁所", "store room":"儲藏", "living room":"客廳", "meeting":"會議", "conference":"會議", "会议":"會議", "會議":"會議",
     "open plan office":"辦公", "open office":"辦公", "open space":"開放空間",
     "soggiorno-pranzo":"客餐廳", "cucina":"廚房", "disimpegno":"走廊", "rip.":"儲藏",
     "bagno":"衛浴", "camera matrimoniale":"臥室", "camera":"臥室", "bedroom":"臥室",
@@ -76,13 +76,13 @@ def report(project,out):
     for path,label in [("model/geometry.gem","GEM 草模"),("model/geometry.xml","gbXML"),
                        ("model/draft/geometry.json","HBJSON"),("model/room-map.csv","編號表"),("model/zones.csv","熱區建議"),
                        ("review/room_review.xlsx","人工確認表"),("model/excluded.csv","排除清單"),
-                       ("model/survey/openings.csv","門窗明細"),("model/survey/thermal.csv","內門連通"),
+                       ("model/openings.csv","門窗明細"),("model/survey/openings.csv","門窗明細"),("model/survey/thermal.csv","內門連通"),
                        ("dashboard.html","詳細檢查")]:
         if (out/path).is_file() or path=="dashboard.html":
             links.append((path,label))
     for d in project["cad_delivery"]["floors"]:
         links.append((d["file"],d["floor"]+" DXF"))
-    content = dict(title=project["project"], openings=project.get("survey",{}).get("openings",[]), rows=rows,links=links, method=project["cad"]["method"],
+    content = dict(title=project["project"], openings=project.get("survey",{}).get("openings",project.get("cad_openings",[])), rows=rows,links=links, method=project["cad"]["method"],
                    scale=project["cad"]["scale"], basis=project["cad"]["basis"],
                    warnings=project["cad"]["notes"]+[v for k,v in project["issues"] if k in ("CAD","草模","GEM","参数","新风")])
     text = json.dumps(content,ensure_ascii=False,allow_nan=False).replace("<","\\u003c")

@@ -53,6 +53,7 @@ def place(hb,items,detailed=False):
         for r in hb.rooms:
             if r.story!=row["sheet"]:continue
             for face in r.faces:
+                if row.get("host_face") and row["host_face"]!=face.identifier:continue
                 if face.type.name!="Wall":continue
                 if interior:
                     if face.boundary_condition.name!="Surface":continue
@@ -61,7 +62,7 @@ def place(hb,items,detailed=False):
                 elif face.boundary_condition.name!="Outdoors":continue
                 if detailed and row.get("cells") and set(row["cells"])!={r.identifier,other.parent.identifier}:
                     continue
-                result=project(face,row["ends"],tolerance,detailed)
+                result=project(face,row.get("fit_span",row["ends"]),tolerance,detailed)
                 if result:
                     candidates.append((r.identifier,face,result))
         if len(candidates)!=1:

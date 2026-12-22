@@ -207,7 +207,7 @@ def stage(source, src, out, data, decisions=None):
             project["facade_totals"]=[gross,glass,glass/gross]
             if project.get("draft"):
                 project.pop("facade_totals")
-                data["log"].append(["草模外墙","仅核对候选开口，未确定立面尺寸" if "survey" in project else "未推断开窗，不计算窗墙比"])
+                data["log"].append(["草模外墙","仅核对候选开口，未确定立面尺寸" if "survey" in project or project.get("cad_openings") else "未推断开窗，不计算窗墙比"])
             else:
                 data["log"].append(["全楼窗墙比",f"模型开口 {glass:.2f} m² / 毛外墙 {gross:.2f} m² = {glass/gross:.2%}"])
             save(model/"hb_walls.csv",facade.FACES,edges)
@@ -488,9 +488,10 @@ def package_geometry(src,model,project):
         ids.remove("Detached_Shades")
     compare(ids,expected,"gbXML","HBJSON")
     count=len(hb.apertures)+len(hb.doors)
-    if "survey" in project:
+    if "survey" in project or project.get("cad_openings"):
         import partitions
-        xml,count=partitions.check_openings(root,xml,project["survey"]["openings"],id_map,count)
+        rows=project["survey"]["openings"] if "survey" in project else project["cad_openings"]
+        xml,count=partitions.check_openings(root,xml,rows,id_map,count)
     if len(ids)!=len(project["rooms"]) or len(root.findall(".//{*}Opening"))!=count:
         raise ValueError("gbXML 空间或开口数量不符")
     path=model/"geometry.xml"
@@ -498,7 +499,7 @@ def package_geometry(src,model,project):
     run_dxf("check_gbxml.py",path)
     project["export"]=dict(spaces=len(ids),openings=count,
                            shades=len(hb.shades),extra=sorted(extra),file="model/geometry.xml",
-                           scope=("已核对内外墙开口，双面内门计一次，垂直尺寸为假设" if "survey" in project else
+                           scope=("已核对内外墙开口，双面内门计一次，垂直尺寸为假设" if "survey" in project or project.get("cad_openings") else
                                   "仅为无开窗草模，层高为假设值，未写回原生模型" if project.get("draft") else
                                   "几何和原有开口。复核参数另存，未写回原生模型"))
 

@@ -29,15 +29,15 @@ def role(layer):
         return ""
     if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法",name):
         return ""
-    if re.search(r"部屋名|房间名|房間名|室名|ROOM.?NAME|IDENT|IDEN|(?:^|[-_ ])(?:ANNO|TEXT|NOTE|LABEL|TAG)(?:$|[-_ ])|名称|名稱",name):
+    if re.search(r"部屋名|房间名|房間名|室名|ROOM.?NAME|IDENT|IDEN|(?:^|[-_ ])(?:ANNO|TEXT|NOTE|LABEL|TAG|TEXTOS?|ARNAME)(?:$|[-_ ])|名称|名稱",name):
         return "label"
     if re.search(r"間取り|房间|房間|空间|空間|面積|面积|(?:^|[-_ ])(?:ROOMS?|AREAS?|SPACES?|RM|ZONES?)(?:$|[-_ ])",name):
         return "space"
-    if re.search(r"(?:^|[-_ ])(?:WALLS?|CUTLINE|PARTITIONS?|MURS?|WAND)(?:$|[-_ ])|墙|牆|壁",name):
+    if re.search(r"(?:^|[-_ ])(?:WALLS?|ARWALL|MUROS?|CUTLINE|PARTITIONS?|MURS?|WAND)(?:$|[-_ ])|墙|牆|壁",name):
         return "wall"
-    if re.search(r"OPENING|GLAZ|HEADER|WINDOW|门窗|門窗|建具|窗",name):
+    if re.search(r"OPENING|GLAZ|HEADER|WINDOW|(?:^|[-_ ])WIND(?:$|[-_ ])|VENTANAS?|门窗|門窗|建具|窗",name):
         return "bridge"
-    if re.search(r"DOOR|门|門",name):
+    if re.search(r"DOOR|PUERTA|门|門",name):
         return "door"
     return ""
 
@@ -241,9 +241,8 @@ def load(path,dest,project,config):
             import survey
             return survey.takeoff(doc,dest,project)
     roles={}
-    for e in doc.modelspace():
-        roles.setdefault(e.dxf.layer,role(e.dxf.layer))
-    from cad_layers import category_map, wall_rooms
+    from cad_layers import category_map, wall_rooms, discover, names_on_mixed_layer, mixed_rooms
+    discover(doc,roles,notes)
     levels=category_map(doc,config,roles,notes)
     layers=defaultdict(list)
     for layer,key in roles.items():
@@ -283,6 +282,18 @@ def load(path,dest,project,config):
             obj.setdefault("unassigned_blocks",[]).extend(assign(hints,[Polygon(r["source_polygon_m"]) for r in group],group,1))
     else:
         settings=dict(config,scale=scale)
+        mixed=None
+        if not set(config)&{"wall","bridge","label","layer_roles","layer_floors"}:
+            mixed=names_on_mixed_layer(doc,roles)
+            if not layers["wall"] and not mixed:
+                raise ValueError("未找到可分辨的牆線圖層，請核對用途與比例。圖層 "+", ".join(list(roles)[:12]))
+            for name in layers["space"]:
+                if any(e.dxf.layer==name and e.dxftype() in ("TEXT","MTEXT") for e in doc.modelspace()):
+                    layers["label"].append(name)
+        if layers["wall"] and not set(config)&{"wall","bridge","label"}:
+            settings["exact_layers"]={k:layers[k][:] for k in ("wall","bridge","label")}
+            if not any(re.search("HEADER|OPENING",v,re.I) for v in layers["bridge"]):
+                settings["exact_layers"]["bridge"].extend(layers["door"])
         for key in ("wall","bridge","label"):
             values=list(layers[key])
             if key=="bridge" and not any(re.search("HEADER|OPENING",v,re.I) for v in values):
@@ -290,20 +301,24 @@ def load(path,dest,project,config):
             if values and not any("," in v for v in values):
                 settings.setdefault(key,",".join(values))
         settings["manual_keys"]=list(config)
-        if "layer_roles" in config and not set(config)&{"wall","bridge","label"}:
-            if not layers["wall"]:
-                raise ValueError("未识别墙线，请核对 layer_roles")
-            selected={k:layers[k][:] for k in ("wall","bridge","label")}
-            if not any(re.search("HEADER|OPENING",v,re.I) for v in selected["bridge"]):
-                selected["bridge"].extend(layers["door"])
-            settings["exact_layers"]=selected
+        if "layer_roles" in config and not layers["wall"] and "wall" not in config:
+            raise ValueError("未识别墙线，请核对 layer_roles")
         titles=[clean(e.plain_text()) for e in doc.modelspace() if e.dxftype() in ("TEXT","MTEXT") and
                 re.fullmatch(r"(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|[0-9]+(?:ST|ND|RD|TH)?) FLOOR",clean(e.plain_text()),re.I)]
         if len(set(titles))>1:
             raise ValueError("同图多张平面，请分开并对齐楼层后再建模 "+str(titles))
-        obj=wall_rooms(source,drawing,settings,layers,levels,notes)
+        if mixed:
+            obj=mixed_rooms(source,drawing,settings,mixed,notes)
+            layers["wall"].append(mixed)
+            layers["label"].append(mixed)
+        else:
+            obj=wall_rooms(source,drawing,settings,layers,levels,notes)
         rooms=obj["rooms"]
         for i,r in enumerate(rooms,1):
+            raw=[clean(t) for label in r["labels"] for t in label.splitlines() if clean(t)]
+            r["labels"]=[s for s in raw if not re.fullmatch(r"(?:[DW]-\d{2,4}|[±+]\d+[.,]\d+)",s,re.I)]
+            if not r["labels"]:
+                r["name"]="Room_"+str(i)
             r["cad_area_labels"]=[annotation(t)[1] for t in r["labels"] if annotation(t) and annotation(t)[0]=="m2"]
             r["labels"]=list(dict.fromkeys(t for t in r["labels"] if not annotation(t)))
             if r["labels"]:
@@ -319,6 +334,8 @@ def load(path,dest,project,config):
             t=clean(e.plain_text())
             if t and not annotation(t) and t not in found and len(t)<45 and not t.replace(".","").isdigit():
                 notes.append("未匹配文字 "+t)
+        if len([s for s in notes if s.startswith("未匹配文字 ")])>=2:
+            notes.insert(0,"部分文字未落入房間，可能漏間，禁止把合計當整層面積。")
     for r in rooms:
         if len(r["labels"])!=1:
             notes.append(r["name"]+" 需核对房名或开放式分区")
@@ -338,6 +355,11 @@ def load(path,dest,project,config):
     save(dest/"excluded.csv",["楼层","图元","标签","面积 m²","排除原因","图层","端点间隙 mm"],omitted)
     save(dest/"cad_check.csv",["楼层","房名","围合 m²","图面标注 m²","实体"],
          ([r.get("floor"),r["name"],r["area_m2"],sum(r["cad_area_labels"]) or "",r.get("room_id")] for r in rooms))
+    if project.get("settings",{}).get("cad_package") or project.get("settings",{}).get("activity_preview"):
+        from cad_openings import symbols
+        floors={r.get("floor") or "F01" for r in rooms}
+        project["cad_openings"]=symbols(doc.modelspace(),roles,levels,scale,
+                                        next(iter(floors)) if len(floors)==1 else "")
     project["cad"]=dict(method="closed" if direct else "walls",scale=scale,units=doc.units,
                         basis=basis,encoding=doc.encoding,layers=dict(layers),layer_floors=levels,omitted=len(omitted),unclosed=unclosed,notes=notes)
     project["issues"].extend([path.name,n] for n in notes)
@@ -386,6 +408,9 @@ def draft(project,model,height):
             project["issues"].append(["草模","三维校验失败，保留二维，详见 model/draft_error.txt"])
             (model/"draft_error.txt").write_text(proc.stderr[-2500:],encoding="utf8")
             return
+        if portable and project.get("cad_openings"):
+            import cad_openings
+            cad_openings.apply(project, output/"geometry.json")
         hb=json.loads((output/"geometry.json").read_text(encoding="utf8"))
         mapped=unique(honeybee(hb),"name","HBJSON")
         compare(mapped,lookup,"HBJSON","CAD")
@@ -402,4 +427,4 @@ def draft(project,model,height):
         output.rename(model/"draft")
     project["hb_source"]="draft/geometry.json"
     project["draft"]=dict(height_m=height,floors=len(floors),mapping=lookup)
-    project["issues"].append(["草模",f"层高假定 {height} m，仅几何核对，无门窗及设备，未写入正式模型"])
+    project["issues"].append(["草模",f"层高假定 {height} m，仅几何核对，未配置设备，未写入正式模型"])

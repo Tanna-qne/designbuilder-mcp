@@ -25,7 +25,7 @@ def preview(project):
                          +legacy+'<a href="model/draft/geometry.json">HBJSON</a></p>')
     elif project.get("draft"):
         legacy='' if project.get("cad_review") else '<a href="model/draft/CAD_Draft.xml">dsbXML</a> · '
-        parts.append(f'<p>三维草模 · 假设每层 {project["draft"]["height_m"]:g} m，不含门窗。'
+        parts.append(f'<p>三维草模 · 假设每层 {project["draft"]["height_m"]:g} m，门窗以开口清单为准。'
                      +legacy+'<a href="model/draft/geometry.json">HBJSON</a></p>')
     for f,rooms in sorted(groups.items()):
         shape=unary_union([g for _,_,g in rooms])
