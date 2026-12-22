@@ -18,9 +18,9 @@ from shapely.ops import unary_union
 EXCLUDE = {
     "mep": r"^(?:E|M|P|Q)[-_]|CONDUIT|WIRING|ELECTR|POWER|LIGHT(?:ING| LOAD)|CABLE|CABOS|SWITCH[ _-]*BOARD|SOCKET|ELETRO|FIAC|FIAÇ|TOMADAS|HVAC|配線|電氣|电气|給排水|给排水|風管|风管",
     "furniture": r"FURN|FIXTUR|MOBIL|MUEBL|CHAIR|TABLE|BEDFRAME|SOFA|SINK|DESK|SANITAR|CABINET|家具|傢俱|沙發|沙发|桌椅",
-    "annotation": r"DIM|GRIDS?|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
+    "annotation": r"DIM|GRIDS?|RASTER AUSSTELLUNG|SCHRAFFUR|ハッチ|避難経路|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
 }
-ROOM = re.compile(r"\b(?:bed(?:room)?|living|toilet|wc|bath(?:room)?|store|garage|kitchen|study|hall|lobby|office|dining|laundry|corridor|lounge|sala|quarto|cocina|bed\s*room|room|balcony|closet|utility|pantry|foyer|stairs?)\b|卧室|臥室|客厅|客廳|厨房|廚房|辦公|办公", re.I)
+ROOM = re.compile(r"\b(?:bed(?:room)?|living|toilet|wc|bath(?:room)?|store|garage|kitchen|study|hall|lobby|office|dining|laundry|corridor|lounge|sala|quarto|cocina|bed\s*room|room|balcony|closet|utility|pantry|foyer|stairs?)\b|卧室|臥室|客厅|客廳|厨房|廚房|辦公|办公|会議室|事務室|控室|機械室|楽屋|ホール|廊下|研修室|会議場|회의실|사무실", re.I)
 TITLE = re.compile(r"\b(?:(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|\d+(?:ST|ND|RD|TH)?)\s+FLOOR|FLOOR PLAN|ELEVATION|SECTION|ROOF PLAN|CEILING PLAN|ELECTRICAL PLAN)\b|平面圖|平面图", re.I)
 
 
@@ -378,6 +378,7 @@ def try_review(source, output, reason):
     import tempfile
     from cad_failure_audit import stage
     from shapely.errors import GEOSException
+    from ezdxf import DXFError
     if stage(reason) == "unknown":
         return None, ""
     try:
@@ -388,5 +389,7 @@ def try_review(source, output, reason):
             folder.rmdir()
             return None, "未找到足夠的平行牆線與房名、門弧證據"
         return info, folder/"index.html"
+    except DXFError as exc:
+        return None, f"CAD 結構異常，停止此圖複核（{type(exc).__name__}）"
     except (OSError, ValueError, RuntimeError, OverflowError, GEOSException) as exc:
         return None, "分圖檢查未完成 " + str(exc)[:100]

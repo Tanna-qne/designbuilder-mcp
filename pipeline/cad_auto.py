@@ -25,9 +25,11 @@ def level(layer):
 
 def role(layer):
     name=re.sub(r"^\d+\s*[.)：:]\s*","",clean(layer).upper())
+    # Discipline numbers sometimes abut the architectural layer name.
+    name=re.sub(r"^\d+(?=(?:WALLS?|WAENDE|WÄNDE|WAND|MUROS?|MURS?|PAREDES?)(?:$|[-_ ]))","",name)
     if re.match(r"^(M|P|E|Q)[-_]",name):
         return ""
-    if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法",name):
+    if re.search(r"DIM|PATT|HATCH|FURN|GRID|TITLE|尺寸|家具|寸法|ハッチ|SCHRAFFUR",name):
         return ""
     if re.search(r"部屋名|房间名|房間名|室名|ROOM.?NAME|IDENT|IDEN|(?:^|[-_ ])(?:ANNO|TEXT|NOTE|LABEL|TAG|TEXTOS?|ARNAME)(?:$|[-_ ])|名称|名稱",name):
         return "label"
