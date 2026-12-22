@@ -40,6 +40,7 @@ def main():
         root.destroy()
         if not args.drawing:
             return 0
+    opts = {}
     try:
         opts = json.loads(args.mapping.read_text(encoding="utf-8-sig")) if args.mapping else {}
         if not isinstance(opts,dict):
@@ -63,6 +64,13 @@ def main():
             opts["scale"] = value
             dest = build(args.drawing,args.out,args.height,opts,args.decisions)
     except (OSError, ValueError, RuntimeError) as exc:
+        if not args.no_open and not args.mapping and not args.decisions and args.scale is None and not opts:
+            from cad_rescue import try_review
+            partial, detail = try_review(Path(args.drawing), args.out, str(exc))
+            if partial:
+                print(detail)
+                webbrowser.open(detail.resolve().as_uri())
+                return 0
         print("未生成草模。",exc,file=sys.stderr)
         return 1
     page = dest/"rooms.html"

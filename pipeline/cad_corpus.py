@@ -16,6 +16,7 @@ ENTRY=Path(__file__).with_name("cad_drop.py")
 
 def run_one(file, folder):
     path=folder/file.stem
+    result=None
     try:
         result=subprocess.run([sys.executable,str(ENTRY),"--no-open","--out",str(path),str(file)],
                               capture_output=True,encoding="utf8",errors="replace",timeout=180)
@@ -43,11 +44,21 @@ def run_one(file, folder):
                     unmatched=len(openings)-len(placed),gem="gem" in obj.get("cad_delivery",{}),
                     gbxml=obj.get("export",{}).get("openings"),note=" ".join(warnings) or "範圍及尺度待核")
     except (OSError,ValueError,IndexError,KeyError,subprocess.TimeoutExpired) as e:
-        return dict(status="停止",note=str(e)[:250])
+        reason = str(e)[:250]
+        if isinstance(e, ValueError) and result is not None and result.returncode:
+            from cad_rescue import try_review
+            partial, detail = try_review(file, path, reason)
+            if partial:
+                return dict(status="局部", **partial,
+                            page=detail.relative_to(folder.parent).as_posix(),
+                            note="只供核對、未建模。"+reason)
+            if detail:
+                reason += " / " + detail
+        return dict(status="停止",note=reason)
 
 
 def report(folder,rows):
-    fields=["group","file","status","rooms","doors","windows","paired","candidates","unmatched","gbxml","gem","note","sha256","page"]
+    fields=["group","file","status","rooms","doors","windows","paired","candidates","unmatched","gbxml","gem","note","sha256","page","views","regions","single","scale_review"]
     with (folder/"audit.csv").open("w",encoding="utf-8-sig",newline="") as stream:
         writer=csv.DictWriter(stream,fieldnames=fields)
         writer.writeheader()
@@ -62,7 +73,7 @@ def report(folder,rows):
     a{color:#046860;font-weight:650}small{color:#506878}b{color:#a45114}td:last-child{min-width:220px;max-width:350px}
     td:first-child{min-width:140px}td{overflow-wrap:anywhere}tr:hover{background:#fff7dc}</style>
     <h1>跨來源 CAD 測試</h1><p>點選圖名檢查平面與分層軸測。3D 只代表輸出幾何，未驗證整層完整性或 VE 匯入。
-    高度單元預設 3 m。內門計一次，已含在門數中。<a href="audit.csv">下載逐圖結果</a></p>''']
+    「局部」僅為自動分圖的候選輪廓，不能當成房間數或熱區。高度單元預設 3 m。內門計一次，已含在門數中。<a href="audit.csv">下載逐圖結果</a></p>''']
     for group in dict.fromkeys(r["group"] for r in rows):
         group_rows=[r for r in rows if r["group"]==group]
         n=sum(r["status"]=="3D" for r in group_rows)
