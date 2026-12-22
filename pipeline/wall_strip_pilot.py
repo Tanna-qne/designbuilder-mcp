@@ -39,7 +39,10 @@ def split_samples(rows, split, limit):
     return pairs
 
 
-def main(root, source, output, steps):
+def main(root, source, output, steps, focus=False, rank_weight=0.):
+    prompt_text = PROMPT
+    if focus:
+        from wall_strip_focus import PROMPT as prompt_text
     if output.exists():
         raise FileExistsError(output)
     rows = [json.loads(s) for s in (source/'samples.jsonl').read_text('utf8').splitlines()]
@@ -56,7 +59,7 @@ def main(root, source, output, steps):
     if not all(len(row)==1 for row in digits):
         raise ValueError('Expected single-token answers')
     ids = [r[0] for r in digits]
-    msg = [{'role':'user','content':[{'type':'image'},{'type':'text','text':PROMPT}]}]
+    msg = [{'role':'user','content':[{'type':'image'},{'type':'text','text':prompt_text}]}]
     prompt = proc.apply_chat_template(msg,tokenize=False,add_generation_prompt=True)
     q = BitsAndBytesConfig(load_in_4bit=True,bnb_4bit_compute_dtype=torch.float16,
         bnb_4bit_quant_type='nf4',bnb_4bit_use_double_quant=True)
@@ -110,16 +113,24 @@ def main(root, source, output, steps):
         return result
     before = measure('before')
     losses = []
+    checkpoints = {}
     for i,pair in enumerate(train,1):
         opt.zero_grad(set_to_none=True)
         logits,y = score(pair)
         loss = torch.nn.functional.cross_entropy(logits,y)
+        if rank_weight:
+            # Relative preference between the true wall and its displaced twin.
+            margins = logits[:,1]-logits[:,0]
+            ranking = torch.nn.functional.cross_entropy(margins[None,:],y.argmax().view(1))
+            loss = loss + rank_weight * ranking
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(list(trainable.values()),1.,error_if_nonfinite=True)
         opt.step()
         losses.append(float(loss.detach()))
         if i==1 or i%4==0:
             print('step',i,'loss',losses[-1],'norm',float(norm),flush=True)
+        if focus and i==24 and len(train)>24:
+            checkpoints['step24'] = measure('step24')
     after = measure('after')
     changed = sum(not torch.equal(snapshot[k],v.detach().cpu()) for k,v in trainable.items())
     if not changed:
@@ -132,7 +143,7 @@ def main(root, source, output, steps):
             if not torch.equal(weights[key.removesuffix('.weight')+'.default.weight'].detach().cpu(),f.get_tensor(key)):
                 raise ValueError('Saved adapter mismatch')
     report = dict(before=before,after=after,steps=len(losses),loss=losses,changed=changed,matched=matched,
-        prompt=PROMPT,training=[p[0]['pair'] for p in train],validation=[p[0]['pair'] for p in val],
+        prompt=prompt_text,rank_weight=rank_weight,checkpoints=checkpoints,training=[p[0]['pair'] for p in train],validation=[p[0]['pair'] for p in val],
         parent_sha256=hashlib.sha256(adapter.read_bytes()).hexdigest(),research_only=True,
         peak_allocated_MiB=torch.cuda.max_memory_allocated()//1048576)
     (output/'metrics.json').write_text(json.dumps(report,indent=2),'utf8')
@@ -144,5 +155,7 @@ if __name__=='__main__':
     for key in ['root','source','output']:
         cli.add_argument(key,type=Path)
     cli.add_argument('--steps',type=int,default=24)
+    cli.add_argument('--focus',action='store_true')
+    cli.add_argument('--rank-weight',type=float,default=0.)
     args = cli.parse_args()
-    main(args.root,args.source,args.output,args.steps)
+    main(args.root,args.source,args.output,args.steps,args.focus,args.rank_weight)
