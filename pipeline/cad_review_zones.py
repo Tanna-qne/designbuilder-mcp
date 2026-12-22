@@ -1,5 +1,6 @@
 """Explicit geometry trial on one complete single-label view. No simulation export."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -57,13 +58,19 @@ def centre_lines(polys):
 
 
 def plan_for(data, number=1, height=3.):
-    if (data.get("scale_unconfirmed", True) or data["calibration"]["state"]!="supported"
-            or data["calibration"]["metres_per_unit"]!=data["scale"]):
-        raise ValueError("Independent scale evidence required")
     if not math.isfinite(height) or height<=0 or not 1<=number<=len(data["views"]):
         raise ValueError("Invalid height or view")
     view = data["views"][number-1]
+    local = view.get("calibration")
+    if local is None and len(data["views"])==1 and not data.get("scale_unconfirmed",True):
+        local = data.get("calibration")
+    if (not local or local["state"]!="supported" or local["metres_per_unit"]!=data["scale"]
+            or data.get("calibration",{}).get("metres_per_unit") not in (None,data["scale"])):
+        raise ValueError("Independent local scale evidence required")
     rooms = view["rooms"]
+    if (view.get("unassigned") or view.get("total_labels",len(rooms))!=len(rooms)
+            or view.get("lost_contours")):
+        raise ValueError("Unaccounted room evidence")
     if (len(rooms)<2 or view.get("cuts") or any(len(r["labels"])!=1 or r["holes"] for r in rooms)):
         raise ValueError("Ambiguous room boundaries")
     x0, y0 = view["bounds"][:2]
@@ -83,22 +90,36 @@ def verify(model, plan):
     rooms = model["rooms"]
     if len(rooms)!=len(plan["floors"][0]["rooms"]):
         raise ValueError("Room count changed")
+    from cad_room_topology import adjacent
+    expected = {r["name"]:Polygon(r["polygon"]) for r in plan["floors"][0]["rooms"]}
+    topology = adjacent(expected)
+    if (len(expected)!=len(rooms) or topology["overlaps"]
+            or set(expected)!={r.get("identifier") for r in rooms}):
+        raise ValueError("Room identifiers or geometry changed")
     links = {}
     for r in rooms:
         for f in r["faces"]:
             bc = f["boundary_condition"]
             if bc["type"]=="Surface" and f["face_type"]=="Wall":
                 face, room = bc["boundary_condition_objects"]
-                links[(f["identifier"],r["identifier"])] = (face,room)
+                key = f["identifier"],r["identifier"]
+                if key in links:
+                    raise ValueError("Duplicate wall")
+                links[key] = (face,room)
     if not links or any(k[1]==v[1] or links.get(v)!=k for k,v in links.items()):
         raise ValueError("Missing or asymmetric shared walls")
     pairs = {tuple(sorted((k[1], v[1]))) for k,v in links.items()}
+    if pairs!=set(topology["contacts"]):
+        raise ValueError("Shared walls disagree with 2D room contacts")
     return dict(zones=len(rooms), shared_faces=len(links)//2, neighbours=sorted(pairs))
 
 
 def build(data, output, number=1, height=3.):
+    if output.exists():
+        raise FileExistsError(output)
     plan = plan_for(data, number, height)
-    with TemporaryDirectory() as td:
+    output.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as td:
         temp = Path(td)
         source = temp/"plan.json"
         source.write_text(json.dumps(plan,ensure_ascii=False),"utf8")
@@ -108,10 +129,21 @@ def build(data, output, number=1, height=3.):
             raise ValueError(proc.stderr.decode("utf8","replace")[-500:])
         hb = json.loads((temp/"geometry.json").read_text("utf8"))
         report = verify(hb, plan)
-        output.mkdir(parents=True,exist_ok=True)
+        view = data["views"][number-1]
+        payload = json.dumps(data,ensure_ascii=False,sort_keys=True,allow_nan=False).encode("utf8")
+        report.update(review_only=True,view=number,height=height,
+                      calibration=view.get("calibration") or data["calibration"],
+                      input_sha256=hashlib.sha256(payload).hexdigest())
+        ready = temp/"checked"
+        ready.mkdir()
         for name in ("plan.json","geometry.json","zones.json"):
-            (output/name).write_bytes((temp/name).read_bytes())
-        (output/"checks.json").write_text(json.dumps(report,indent=2),"utf8")
+            content = (temp/name).read_bytes()
+            json.loads(content)
+            (ready/name).write_bytes(content)
+        (ready/"checks.json").write_text(json.dumps(report,indent=2),"utf8")
+        if output.exists():
+            raise FileExistsError(output)
+        ready.rename(output)
         return report
 
 

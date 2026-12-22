@@ -65,3 +65,32 @@ class RescueTests(unittest.TestCase):
         self.plan(0,"FURNITURE")
         self.doc.saveas(self.file)
         self.assertFalse(analyse(extract(self.file))["views"])
+
+    def test_repeated_label_does_not_erase_room(self):
+        from cad_calibration import calibrate
+        from cad_review_zones import plan_for
+        self.plan(0)
+        for x in (2,6,10):
+            self.m.add_text("3.8m X 5.8m",dxfattribs={"insert":(x,2)})
+        self.m.add_text("Office",dxfattribs={"insert":(2,4)})
+        self.doc.saveas(self.file)
+        data = extract(self.file)
+        result = analyse(data)
+        view = result["views"][0]
+        self.assertEqual(len(view["rooms"]),3)
+        self.assertEqual(view["total_labels"],4)
+        self.assertEqual(len(view["label_records"]),4)
+        self.assertEqual(view["unassigned"],[])
+        self.assertAlmostEqual(view["coverage"],.9183)
+        self.assertTrue(any(r["missing"] for r in view["radii"]))
+        result["calibration"] = calibrate(data,result)
+        self.assertEqual(view["calibration"]["state"],"supported")
+        with self.assertRaises(ValueError):
+            plan_for(result)
+
+    def test_service_text_cannot_supply_room_names(self):
+        self.plan(0,labels=False)
+        for x in (2,6,10):
+            self.m.add_text("Office",dxfattribs={"insert":(x,3),"layer":"E-WIRE"})
+        self.doc.saveas(self.file)
+        self.assertFalse(extract(self.file)["labels"])

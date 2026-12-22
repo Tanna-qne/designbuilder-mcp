@@ -62,10 +62,25 @@ def matches(shape, sides, tolerance):
 
 
 def calibrate(data, result):
+    # Dimension handles without placement cannot authorize another view.
+    views = result["views"]
+    for view in views:
+        local = data
+        if len(views)>1:
+            local = dict(data,evidence=dict(data.get("evidence",{}),dims=[]))
+        view["calibration"] = _check(local,dict(result,views=[view]))
+    summary = _check(data,result)
+    if len(views)>1 and any(v["calibration"]["state"]!="supported" for v in views):
+        if summary["state"]=="supported":
+            summary.update(state="hold",metres_per_unit=None,note="局部定尺不一致，請逐圖檢查")
+    return summary
+
+
+def _check(data, result):
     k, header = result["scale"], result["header_scale"]
     src = data.get("evidence", {})
     imperial, named, implied, frames, units = {}, set(), set(), set(), Counter()
-    partial = set()
+    partial, conflicts = set(), set()
     for handle, raw, factor, style, override, printed in src.get("dims", []):
         # Exclude manual overrides, unitless decimals and scaled/negative paper-space dimensions.
         if (raw > 0 and style in (3, 4) and factor == 1 and override in ("", "<>", None)
@@ -79,7 +94,7 @@ def calibrate(data, result):
         for explicit, sides in sizes(text):
             p = project(result, x, y)
             for i, (frame, rooms) in enumerate(views):
-                if explicit and matches(frame, sides, .015):
+                if explicit and frame.covers(p) and matches(frame, sides, .015):
                     frames.add(i)
                 if not frame.covers(p):
                     continue
@@ -91,13 +106,17 @@ def calibrate(data, result):
                         partial.add((i, j))
                     if matches(poly, sides, .13 if explicit else .09):
                         (named if explicit else implied).add((i, j))
+                    elif explicit and not matches(frame,sides,.015):
+                        conflicts.add((i,j))
     detail = dict(dimension_count=len(src.get("dims", [])), inch_lengths=len(imperial),
                   inch_handles=list(imperial.values())[:3], explicit_rooms=len(named),
-                  inferred_rooms=len(implied), frame_matches=len(frames),
+                  conflict_rooms=len(conflicts), inferred_rooms=len(implied), frame_matches=len(frames),
                   one_side=len(partial), unit_notes=units[k], hinges=sum(v["arcs"] for v in result["views"]))
     state, note, chosen = "hold", "缺少可對位的實際尺寸", None
     if len(imperial) >= 2 and k != .0254:
         state, note, chosen = "reject", "英制尺寸反駁目前輪廓比例，須重建", .0254
+    elif conflicts:
+        state, note = "reject", "房內明示尺寸與輪廓衝突，須逐圖核對"
     elif len(imperial) >= 2:
         state, note, chosen = "supported", "不同長度的原生英制尺寸相符", k
     elif len(named) >= 2:

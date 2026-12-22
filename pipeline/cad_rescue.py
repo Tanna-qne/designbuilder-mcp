@@ -18,10 +18,10 @@ from shapely.ops import unary_union
 EXCLUDE = {
     "mep": r"^(?:E|M|P|Q)[-_]|CONDUIT|WIRING|ELECTR|POWER|LIGHT(?:ING| LOAD)|CABLE|CABOS|SWITCH[ _-]*BOARD|SOCKET|ELETRO|FIAC|FIAÇ|TOMADAS|HVAC|配線|電氣|电气|給排水|给排水|風管|风管",
     "furniture": r"FURN|FIXTUR|MOBIL|MUEBL|CHAIR|TABLE|BEDFRAME|SOFA|SINK|DESK|SANITAR|CABINET|家具|傢俱|沙發|沙发|桌椅",
-    "annotation": r"DIM|GRIDS?|RASTER AUSSTELLUNG|SCHRAFFUR|ハッチ|避難経路|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
+    "annotation": r"(?:^|[_ -])MA(?:ß|SS)E(?:$|[_ -])|DIM|GRIDS?|RASTER AUSSTELLUNG|SCHRAFFUR|ハッチ|避難経路|TEXT|ANNO|LEGEND|HATCH|TITLE|PATT|BORDER|CENTERLINE|AXIS|SYMBOL|尺寸|標註|标注|圖框|图框",
 }
-ROOM = re.compile(r"\b(?:bed(?:room)?|living|toilet|wc|bath(?:room)?|store|garage|kitchen|study|hall|lobby|office|dining|laundry|corridor|lounge|sala|quarto|cocina|bed\s*room|room|balcony|closet|utility|pantry|foyer|stairs?)\b|卧室|臥室|客厅|客廳|厨房|廚房|辦公|办公|会議室|事務室|控室|機械室|楽屋|ホール|廊下|研修室|会議場|회의실|사무실", re.I)
-TITLE = re.compile(r"\b(?:(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|\d+(?:ST|ND|RD|TH)?)\s+FLOOR|FLOOR PLAN|ELEVATION|SECTION|ROOF PLAN|CEILING PLAN|ELECTRICAL PLAN)\b|平面圖|平面图", re.I)
+ROOM = re.compile(r"\b(?:bed(?:room)?|living|toilet|wc|bath(?:room)?|store|garage|kitchen|study|hall|lobby|office|dining|laundry|corridor|lounge|sala|quarto|cocina|bed\s*room|room|balcony|closet|utility|pantry|foyer|stairs?)\b|卧室|臥室|客厅|客廳|厨房|廚房|辦公|办公|会議室|事務室|控室|機械室|楽屋|倉庫|便所|更衣室|舞台(?!機構|設備)|ホール|廊下|研修室|会議場|회의실|사무실", re.I)
+TITLE = re.compile(r"\b(?:(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|\d+(?:ST|ND|RD|TH)?)\s+FLOOR|FLOOR PLAN|ELEVATION|SECTION|ROOF PLAN|CEILING PLAN|ELECTRICAL PLAN)\b|平面圖|平面图|平面図|断面図", re.I)
 
 
 def category(layer):
@@ -31,7 +31,7 @@ def category(layer):
     return "other"
 
 
-def extract(source):
+def extract(source, *, allow_incomplete=False):
     import flow  # Initialise project import paths for batch runs.
     import cad_auto
     import sys
@@ -41,8 +41,20 @@ def extract(source):
     from cad_text import parts
     with TemporaryDirectory() as folder:
         notes = []
-        _, doc = cad_auto.read(source, {}, Path(folder), notes)
+        path, doc = cad_auto.read(source, {}, Path(folder), notes)
+        # Older drawings can have ASCII layer names and Shift-JIS room text.
+        if doc.dxfversion < "AC1021" and doc.encoding.lower() != "cp932":
+            with path.open("rb") as stream:
+                raw = stream.read(16 * 1024 * 1024)
+            jp = raw.decode("cp932", errors="replace")
+            terms = re.findall("会議室|事務室|廊下|楽屋|ホール|階段|舞台|便所|機械室|倉庫", jp)
+            if len(terms) >= 3 and len(set(terms)) >= 2 and jp.count("\ufffd") < 3:
+                import ezdxf
+                doc = ezdxf.readfile(path, encoding="cp932")
+                notes.append("依多處日文房名推斷 CP932，請複核")
         lines, labels, arcs = [], [], []
+        sources = []
+        missing = Counter()
         kinds = Counter()
 
         def visit(entities, parent="0", depth=0, inherited="other"):
@@ -53,18 +65,25 @@ def extract(source):
                 kind = category(layer) if inherited == "other" else inherited
                 typ = e.dxftype()
                 if typ == "INSERT" and depth < 6 and expand:
+                    if allow_incomplete and e.block() is None:
+                        missing["undefined_inserts"] += 1
+                        continue
                     children = e.multi_insert() if e.mcount > 1 else [e]
                     for child in children:
                         block = category(e.dxf.name) if kind == "other" else kind
                         visit(child.virtual_entities(), layer, depth+1, block)
                     continue
                 if typ in ("TEXT", "MTEXT"):
+                    if kind in ("mep", "furniture"):
+                        continue
                     value = " ".join(parts(e.plain_text())).strip()
                     value = re.sub(r"[{}]", "", value).strip()
                     if 1 < len(value) <= 65:
                         tag = "title" if TITLE.search(value) else "room" if ROOM.search(value) else ""
                         if tag:
                             labels.append([e.dxf.insert.x,e.dxf.insert.y,tag,value])
+                            sources.append(dict(index=len(labels)-1,layer=layer,handle=e.dxf.handle,
+                                                origin="block" if depth else "model",entity=typ))
                     continue
                 if typ == "ARC" and kind == "other":
                     angle = (e.dxf.end_angle-e.dxf.start_angle)%360
@@ -97,11 +116,15 @@ def extract(source):
             expand = False
             lines.clear()
             labels.clear()
+            sources.clear()
             arcs.clear()
             kinds.clear()
             notes.append("圖塊展開超過上限，只檢查模型空間直接線條")
             visit(doc.modelspace())
+        if missing:
+            notes.append("圖塊定義缺失，僅可診斷線稿，禁用於建模")
         return dict(lines=lines, labels=labels, arcs=arcs, counts=dict(kinds),
+                    incomplete=dict(missing),label_sources=sources,
                     scale=UNITS.get(doc.units), notes=notes, evidence=evidence(doc))
 
 def axes(data):
@@ -241,18 +264,28 @@ def for_scale(data,theta,scale,bars):
     swings = [pt(x,y) for x,y,r in data["arcs"] if .58<r*scale<1.32]
     for mass,count in clusters(bars):
         frame = box(*mass.bounds)
-        inside = [(p,t) for p,tag,t in texts if tag=="room" and frame.covers(p)]
+        source = data.get("label_sources",[])
+        records = [(i,p,t) for i,(p,tag,t) in enumerate(texts) if tag=="room" and frame.covers(p)]
+        inside = [(p,t) for i,p,t in records]
         hinges = sum(p.distance(mass)<.35 for p in swings if frame.covers(p))
         options = []
         for radius in (.12,.38,.55,.68,.85):
             parts = rooms_for(mass,inside,radius)
             single = sum(len(labels)==1 for _,labels in parts)
-            conflicts = sum(len(labels)>1 for _,labels in parts)
-            score = 4*single-2*conflicts+sum(min(1,p.area/9) for p,_ in parts)
-            options.append((score,radius,parts))
+            assigned = sum(len(labels) for _,labels in parts)
+            area = sum(p.area for p,_ in parts)
+            options.append(((assigned,single,round(area,3)),radius,parts))
+        # Do not reward closing a room out of existence to eliminate conflicts.
         score,radius,parts = max(options,key=lambda row:row[0])
-        if len(parts)<2 or len(parts)>120:
+        if not 2<=len(parts)<=120:
             continue
+        reference = options[0][2]
+        audit = []
+        for (hits,_,area),rad,cells in options:
+            lost = [list(poly.bounds) for poly,_ in reference
+                    if not any(q.covers(poly.representative_point()) for q,_ in cells)]
+            audit.append(dict(radius=rad,area=area,count=len(cells),missing=len(inside)-hits,
+                              lost_contours=lost))
         single = sum(len(labels)==1 for _,labels in parts)
         fraction = sum(p.area for p,_ in parts)/frame.area
         # Require independent evidence local to the view.
@@ -264,7 +297,11 @@ def for_scale(data,theta,scale,bars):
         if fraction<.09 or (single<2 and hinges<2 and not strong):
             continue
         result["views"].append(dict(bounds=mass.bounds,pairs=count,arcs=hinges,local_counts=dict(local),
-            total_labels=len(inside),
+            total_labels=len(inside),radii=audit,
+            lost_contours=next(a["lost_contours"] for a in audit if a["radius"]==radius),
+            label_records=[dict(source[i] if i<len(source) else {"index":i},x=p.x,y=p.y,text=t)
+                           for i,p,t in records],
+            unassigned=[i for i,p,t in records if not any(q.contains(p) for q,_ in parts)],
             single=single,coverage=round(fraction,4),radius=radius,
             rooms=[dict(ring=list(p.exterior.coords),holes=[list(r.coords) for r in p.interiors],
                         labels=labels) for p,labels in parts]))
@@ -363,7 +400,8 @@ def review(source, folder, reason):
     doc.extend(f'<p>{escape(s)}</p>' for s in result["notes"])
     for i,view in enumerate(result["views"],1):
         name = f"part-{i:02}"
-        export_view(folder/name,data,result,view)
+        export_view(folder/name,data,dict(result,scale_unconfirmed=view["calibration"]["state"]!="supported"),view)
+        doc.append(f'<p>局部 {i}　{escape(view["calibration"]["note"])}　未歸屬房名 {len(view["unassigned"])}</p>')
         doc.append(f'<article><h2>局部 {i}　{len(view["rooms"])} 個候選區</h2>'
                    f'<p>單一房名 {view["single"]}　疑似門弧 {view["arcs"]}　待核分隔 {len(view["cuts"])}　<a href="{name}.dxf">另存線稿 DXF</a></p>'
                    f'<a href="{name}.svg"><img loading="lazy" src="{name}.svg" alt="局部 {i}"></a>'

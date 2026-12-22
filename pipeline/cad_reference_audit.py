@@ -1,5 +1,6 @@
 """Reproduce the local reference and LoRA smoke checks without model dependencies."""
 import argparse
+import math
 import hashlib
 from itertools import combinations
 import json
@@ -54,22 +55,59 @@ def references(archive):
 
 
 def smoke(text):
-    """Audit completed segments even when generation stops inside an object."""
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
-    rows = []
+    """Read the top-level walls array. Recover only its complete prefix on EOF."""
+    raw = text.strip()
+    fenced = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}",raw,re.S|re.I)
+    body = fenced[1] if fenced else raw
     decoder = json.JSONDecoder()
-    for start in re.finditer(r'\{\s*"id"\s*:', text):
+    valid, truncated, rows = False,False,[]
+    try:
+        obj = json.loads(body)
+        valid = True
+        if isinstance(obj,dict) and isinstance(obj.get("walls"),list):
+            rows = obj["walls"]
+    except ValueError:
+        # Parse keys and values, skipping escaped strings and nested metadata.
+        def space(i):
+            while i<len(body) and body[i].isspace():
+                i+=1
+            return i
+        i=1
         try:
-            item, _ = decoder.raw_decode(text, start.start())
+            while body.startswith("{"):
+                key,i=decoder.raw_decode(body,space(i))
+                i=space(i)
+                if not isinstance(key,str) or not body.startswith(":",i):
+                    break
+                i=space(i+1)
+                if key=="walls" and body.startswith("[",i):
+                    i=space(i+1)
+                    while i<len(body) and body[i]!="]":
+                        try:
+                            row,i=decoder.raw_decode(body,i)
+                        except ValueError:
+                            truncated=body[i]=="{"
+                            break
+                        rows.append(row)
+                        i=space(i)
+                        if not body.startswith(",",i):
+                            break
+                        i=space(i+1)
+                    break
+                _,i=decoder.raw_decode(body,i)
+                i=space(i)
+                if not body.startswith(",",i):
+                    break
+                i+=1
         except ValueError:
-            continue
-        if "start" in item and "end" in item:
-            rows.append(item)
-    return dict(json_valid=data is not None, complete_segments=len(rows),
-                zero_length=[row["id"] for row in rows if row["start"] == row["end"]])
+            pass
+    segments = [r for r in rows if isinstance(r,dict) and "id" in r
+                and all(isinstance(r.get(k),list) and len(r[k])==2
+                        and all(type(n) in (int,float) and math.isfinite(n) for n in r[k])
+                        for k in ("start","end"))]
+    return dict(json_valid=valid and fenced is None, fenced=bool(fenced), parsed=valid,
+                complete_segments=len(segments), truncated_segment=truncated,
+                zero_length=[r["id"] for r in segments if r["start"]==r["end"]])
 
 
 if __name__ == "__main__":
