@@ -256,7 +256,28 @@ def load(path,dest,project,config):
             layers[key].append(layer)
     unclosed=[]
     rows=polygons(doc,roles,notes,unclosed,levels) if not set(config)&{"wall","bridge","label"} else []
-    scale,basis=choose_scale(doc.units,config,rows,notes)
+    proof = None
+    try:
+        scale,basis=choose_scale(doc.units,config,rows,notes)
+    except ValueError:
+        if unclosed or "scale" in config:
+            raise
+        from cad_net_check import inspect, OPEN_SPACE
+        from dxf_fixtures import UNITS
+        scale = UNITS.get(doc.units)
+        proof = inspect(doc,roles,rows,scale)
+        if not proof:
+            raise
+        basis = "header+centreline+net"
+        proof["excluded"] = [tag for _,tag,_,names,_ in rows if OPEN_SPACE.search(names[0])]
+        for f,tag,g,names,_ in rows:
+            if tag in proof["excluded"]:
+                omitted.append([f,tag,names[0],round(g.area*scale**2,4),"開放車棚待核，不計入室內"])
+        rows = [row for row in rows if row[1] not in proof["excluded"]]
+        if len(rows)<2:
+            raise
+        (drawing/"centreline_check.json").write_text(json.dumps(proof,ensure_ascii=False,indent=1),"utf8")
+        notes.append("牆中線成環與逐室淨面積核對通過。草模採中線面積，虛擬邊界待核，不作實體牆依據。")
     direct=len(rows)>=2 or (len(rows)==1 and (len(rows[0][3])==1 or not layers["wall"]))
     if direct and len(rows)>1 and any(len(r[3])>4 for r in rows):
         raise ValueError("房间层单一轮廓包含过多名称，可能为楼层外框，请核对")
@@ -337,6 +358,10 @@ def load(path,dest,project,config):
             elif r["cad_area_labels"]:
                 r["name"]="Room_"+str(i)
         notes.append("散线墙围合，核对门窗封口、合并空间和未闭合区域")
+    if proof:
+        verified = {"H"+r["handle"]:r for r in proof["rooms"]}
+        for room in rooms:
+            room["net_area_m2"] = verified[room["room_id"]]["net_m2"]
     if not direct and "label" not in config:
         found={clean(t) for r in rooms for t in r["labels"]}
         for e in doc.modelspace():
@@ -351,7 +376,7 @@ def load(path,dest,project,config):
         if len(r["labels"])!=1:
             notes.append(r["name"]+" 需核对房名或开放式分区")
         values=r["cad_area_labels"]
-        if values and abs(sum(values)-r["area_m2"])>max(.03,sum(values)*.02):
+        if values and abs(sum(values)-r.get("net_area_m2",r["area_m2"]))>max(.03,sum(values)*.02):
             notes.append(f'{r["name"]} 标注合计 {sum(values):.2f} ㎡，图形 {r["area_m2"]:.2f} ㎡，需核对口径')
     omitted=[[*row,"",""] for row in omitted]
     for item in unclosed:
@@ -371,6 +396,9 @@ def load(path,dest,project,config):
         floors={r.get("floor") or "F01" for r in rooms}
         project["cad_openings"]=symbols(doc.modelspace(),roles,levels,scale,
                                         next(iter(floors)) if len(floors)==1 else "")
+        if proof:
+            from cad_net_check import constrain_openings
+            constrain_openings(proof,project["cad_openings"])
     project["cad"]=dict(method="closed" if direct else obj.get("reconstruction", "walls"),scale=scale,units=doc.units,
                         basis=basis,encoding=doc.encoding,layers=dict(layers),layer_floors=levels,omitted=len(omitted),unclosed=unclosed,notes=notes)
     project["issues"].extend([path.name,n] for n in notes)
