@@ -366,7 +366,7 @@ def load(path,dest,project,config):
         floors={r.get("floor") or "F01" for r in rooms}
         project["cad_openings"]=symbols(doc.modelspace(),roles,levels,scale,
                                         next(iter(floors)) if len(floors)==1 else "")
-    project["cad"]=dict(method="closed" if direct else "walls",scale=scale,units=doc.units,
+    project["cad"]=dict(method="closed" if direct else obj.get("reconstruction", "walls"),scale=scale,units=doc.units,
                         basis=basis,encoding=doc.encoding,layers=dict(layers),layer_floors=levels,omitted=len(omitted),unclosed=unclosed,notes=notes)
     project["issues"].extend([path.name,n] for n in notes)
     (drawing/"rooms.json").write_text(json.dumps(obj,ensure_ascii=False,indent=1),encoding="utf8")
@@ -381,6 +381,9 @@ def draft(project,model,height):
     if "survey" in project:
         import survey
         return survey.export(project,model,height)
+    if project.get("cad", {}).get("method") == "net_faces":
+        project["issues"].append(["CAD", "僅有牆面淨輪廓，須核對共牆和門窗後再生成熱區草模"])
+        return
     floors=defaultdict(list)
     lookup={}
     for i,(uid,r) in enumerate(project["rooms"].items(),1):

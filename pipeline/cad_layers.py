@@ -166,8 +166,17 @@ def wall_rooms(source, drawing, settings, layers, levels, notes):
     import revisions
     floors=sorted({levels[v] for v in layers["wall"]})
     if len(floors)<=1:
-        revisions.load(source,drawing,settings)
-        obj=json.loads((drawing/"rooms.json").read_text(encoding="utf-8-sig"))
+        try:
+            revisions.load(source,drawing,settings)
+        except ValueError as exc:
+            from cad_faces import recover
+            obj = recover(source, settings, str(exc))
+            if obj is None:
+                raise
+            notes.append("中心線重建失敗，保留封閉牆面的室內淨輪廓。未推定熱區鄰接或合併門窗。"
+                         f"低於面積門檻的封閉區共 {len(obj['small_faces'])} 個。")
+        else:
+            obj=json.loads((drawing/"rooms.json").read_text(encoding="utf-8-sig"))
         if floors and floors[0]:
             for room in obj["rooms"]:
                 room["floor"]=floors[0]
