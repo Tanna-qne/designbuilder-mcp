@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CAD 房間檢查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#1d3543;font:15px/1.55 system-ui,"Microsoft JhengHei",sans-serif}
+header,nav,.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header{padding:17px 3%;background:#172f3e;color:white}header b{font-size:22px}header small{letter-spacing:.14em;color:#91e7d9}
+main{margin:18px 3%}nav{margin:12px 0}a{color:#065b63;font-weight:600;text-underline-offset:4px;padding:3px}
+section,aside{background:white;border:1px solid #d6e0e4;border-radius:12px;overflow:hidden}
+article{display:grid;grid-template-columns:minmax(0,1fr) 345px;gap:16px}
+.bar,aside{padding:15px}button,select,input{color:inherit;font:inherit;padding:6px 11px;border:1px solid #c4d3da;background:white;border-radius:6px}
+button,select,.shape{cursor:pointer}button:hover,.active{background:#19675f;color:white}
+#plan{display:block;width:100%;height:62vh;min-height:340px;background:radial-gradient(#dae2e7 .85px,transparent 1px) 0 0 / 18px 18px,#f9fbfc;touch-action:none}
+.shape:hover path,.shape:focus path{stroke:#142c37;stroke-width:3}
+h2,p{margin:6px 0 12px}h2{font-size:20px;overflow-wrap:anywhere}
+#list button{display:block;text-align:left;width:100%;margin:4px 0}
+#list{max-height:25vh;overflow:auto}#search{width:100%}
+dl{display:grid;grid-template-columns:92px 1fr;margin:8px 0}dt{color:#567281}dd{margin:0;overflow-wrap:anywhere}dd,dt{padding:4px 0;border-bottom:1px solid #ebf0f1}
+#note{color:#814d1e;background:#fff4dc;border-radius:8px;padding:12px;margin-top:14px}
+#note p{margin:4px}#summary{margin-left:auto}small{color:#536a77}
+@media(max-width:850px){article{grid-template-columns:1fr}#plan{height:47vh}#summary{margin-left:0}}
+</style>
+<header><small>CAD / 01　離線檢查</small><b id="title"></b><span id="summary"></span></header>
+<main><nav id="links"></nav>
+<article><section><div class="bar"><select id="level" aria-label="樓層"></select><button id="flat">平面</button><button id="iso">分層軸測</button><button id="home">全圖</button><small>滾輪縮放 · 拖曳平移 · 點選房間</small></div>
+<svg id="plan" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="bar"><b style="color:#087669">● 有房名用途線索</b><b style="color:#af540c">● 衝突</b><b style="color:#627888">● 其他待核</b><small id="method"></small></div></section>
+<aside><h2 id="name"></h2><dl id="info"></dl><input id="search" placeholder="搜尋房名、編號或「衝突」" aria-label="篩選房間"><div id="list"></div></aside></article>
+<div id="note">樓高及樓層對齊需核實。用途只是線索。<span id="openInfo"></span>面積為平面輪廓，未經 VE 驗證。軸測圖加大了層間距。</div></main>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id), svg=$('plan'), rows=data.rows;
+function add(el,tag,text){const n=document.createElement(tag);n.textContent=text;el.append(n);return n}
+function draw(el,tag,attrs){const n=document.createElementNS(svg.namespaceURI,tag);for(const k in attrs)n.setAttribute(k,attrs[k]);el.append(n);return n}
+const floors=[...new Set([...rows].sort((a,b)=>a.z-b.z).map(r=>r.floor))], n=x=>x==null?'待核':Number(Number(x).toFixed(2));
+let chosen=rows[0], iso=false, box, drag;
+$('title').textContent=document.title=data.title+' · 房間檢查';
+$('summary').textContent=floors.length+' 層　'+rows.length+' 間　'+n(rows.reduce((s,r)=>s+r.area,0))+' m²';
+$('method').textContent=(data.method==='survey'?'實測圖配準':data.method==='walls'?'牆線圍合':'閉合輪廓')+' · '+data.scale+' m/圖面單位 · '+data.basis;
+const holes=data.openings||[], placed=holes.filter(h=>h.model_id).length;
+$('openInfo').textContent=holes.length?'藍色為窗，紫色為門，橙色虛線為未放置候選。已放置 '+placed+' / '+holes.length+'，其餘 '+(holes.length-placed)+' 處待核。':'一般圖未補畫門窗。';
+data.links.forEach(([ref,label])=>add($('links'),'a',label).href=ref);
+data.warnings.forEach(w=>add($('note'),'p',w));
+floors.forEach(f=>add($('level'),'option',f));
+$('level').value=chosen.floor;
+$('iso').disabled=!rows.every(r=>r.height);
+function details(){
+ const r=chosen;
+ $('name').textContent=r.name+' · '+r.tag;
+ $('info').replaceChildren();
+ for(const [label,value] of [
+ ['樓層',r.floor+'　標高 '+n(r.z)+' m　高 '+n(r.height)+' m'],
+ ['圖面 / 模型',n(r.source)+' / '+n(r.area)+' m²'],
+ ['圖面文字',r.labels.join(' / ')],['用途線索',r.state+'　'+r.candidates.join(' / ')],
+ ['人工指定',r.manual||'未指定'],['工具分類',r.reviewed||'待核'],
+ ['人數 / 新風',n(r.people)+' 人　'+n(r.air)+' L/s'],
+ ['照明',n(r.light)+' W'],['缺項',r.missing.join('、')||'—'],
+ ['鄰接',Array.isArray(r.adjacent)?r.adjacent.join('、'):r.adjacent],['分區',r.exposure==='内区'?'核心區':r.exposure],['已放開口',holes.length?String(holes.filter(h=>h.host===r.hb||h.peer===r.hb).length):'—'],['GEM',r.gem]]){
+ add($('info'),'dt',label);add($('info'),'dd',value||'—')}
+ const list=$('list'), q=$('search').value.toLowerCase();
+ list.replaceChildren();
+ for(const t of rows.filter(t=>[t.tag,t.floor,t.name,t.state,...t.labels,...t.candidates].join(' ').toLowerCase().includes(q))){
+ const b=add(list,'button',t.tag+'　'+t.name+' · '+n(t.area)+' m²');b.classList.toggle('active',t===r);b.onclick=()=>select(t)}
+}
+function select(t){const fit=!iso&&chosen.floor!==t.floor;chosen=t;$('level').value=t.floor;render(fit)}
+function show(){svg.setAttribute('viewBox',box.join(' '))}
+function render(fit){
+ details();svg.replaceChildren();
+ $('iso').classList.toggle('active',iso);$('flat').classList.toggle('active',!iso);
+ const visible=rows.filter(r=>iso||r.floor===chosen.floor);
+ const extent=pts=>pts.reduce(([a,b,c,d],[x,y])=>[Math.min(a,x),Math.min(b,y),Math.max(c,x),Math.max(d,y)],[Infinity,Infinity,-Infinity,-Infinity]);
+ const [a,b,c,d]=extent(visible.flatMap(r=>r.coords[0])), span=Math.max(c-a,d-b);
+ let all=[];
+ for(const f of floors){
+ const group=visible.filter(r=>r.floor===f);
+ const proj=([x,y],z)=>iso?[(x-a+y-b)*.866,(x-a-y+b)*.5-z-floors.indexOf(f)*span*1.12]:[x-a,b-y];
+ function path(rings,z){return rings.map(ring=>'M'+ring.map(p=>proj(p,z).join(',')).join('L')+'Z').join(' ')}
+ if(iso)for(const r of group){
+ const base=r.coords[0].map(p=>proj(p,r.z));
+ all=all.concat(base);
+ draw(svg,'path',{d:path(r.coords,r.z),fill:'#93b2bb',stroke:'#698490','vector-effect':'non-scaling-stroke'});
+ for(let i=0;i<base.length;i++){
+ const j=(i+1)%base.length;
+ draw(svg,'polygon',{points:[base[i],base[j],proj(r.coords[0][j],r.z+r.height),proj(r.coords[0][i],r.z+r.height)].join(' '),fill:'#7896a5','fill-opacity':.38,stroke:'#566e79','stroke-width':.6,'vector-effect':'non-scaling-stroke'})}}
+ for(const r of group){
+ const z=iso?r.z+r.height:0, [x,y]=proj(r.point,z);
+ all=all.concat(r.coords[0].map(p=>proj(p,z)));
+ const g=draw(svg,'g',{class:'shape',role:'button',tabindex:0,'aria-label':r.name});
+ g.onclick=()=>{if(!drag?.moved)select(r)};g.onkeydown=e=>{if(e.key==='Enter')select(r)};
+ draw(g,'title',{}).textContent=r.tag+' '+r.name+' · '+n(r.area)+' m²';
+ draw(g,'path',{d:path(r.coords,z),fill:r===chosen?'#176d69':r.state==='房名線索'?'#ace1d5':r.state==='衝突或多名'?'#ffce92':'#d5e1e8','fill-rule':'evenodd',stroke:r===chosen?'#053f41':'#466676','stroke-width':r===chosen?2.6:1.1,'vector-effect':'non-scaling-stroke'});
+ draw(g,'text',{x,y,fill:r===chosen?'white':'#132e39','font-size':Math.min(span*.021,Math.sqrt(r.area)*.18),'text-anchor':'middle','dominant-baseline':'central','font-weight':650,'pointer-events':'none'}).textContent=r.tag.startsWith('L')&&r.tag.includes('R')?r.tag.slice(-4):r.tag
+ }
+ if(!iso)for(const h of holes.filter(h=>h.sheet===f)){
+ const color=!h.model_id?'#da5706':h.type==='window'?'#0066bc':'#762b97';
+ const l=draw(svg,'polyline',{points:(h.xy||h.ends).map(p=>proj(p,0).join(',')).join(' '),stroke:color,fill:'none','stroke-width':4,'stroke-dasharray':h.model_id?'none':'4 2','vector-effect':'non-scaling-stroke'});
+ draw(l,'title',{}).textContent=[h.id,h.type,h.status,h.host,h.peer].filter(Boolean).join(' · ');
+ l.onclick=()=>{const room=rows.find(r=>r.hb===h.host);if(room)select(room)}
+ }
+ }
+ if(fit){const [x,y,u,v]=extent(all),m=Math.max(u-x,v-y)*.045;box=[x-m,y-m,u-x+2*m,v-y+2*m];show()}
+}
+$('flat').onclick=()=>{iso=false;render(true)};$('iso').onclick=()=>{iso=true;render(true)};
+$('home').onclick=()=>render(true);$('search').oninput=details;
+$('level').onchange=()=>{iso=false;chosen=rows.find(r=>r.floor===$('level').value);render(true)};
+svg.onwheel=e=>{e.preventDefault();const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse()),k=e.deltaY>0?1.18:1/1.18;
+ if(box[2]*k<.001||box[2]*k>1e7)return;
+ box=[p.x+(box[0]-p.x)*k,p.y+(box[1]-p.y)*k,box[2]*k,box[3]*k];show()};
+svg.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,start:box.slice(),s:svg.getScreenCTM().a}};
+svg.onpointermove=e=>{if(!drag||!e.buttons)return;
+ const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+ if(Math.hypot(dx,dy)>3){drag.moved=true;box[0]=drag.start[0]-dx/drag.s;box[1]=drag.start[1]-dy/drag.s;show()}};
+render(true);
+</script></html>

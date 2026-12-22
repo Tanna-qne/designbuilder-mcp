@@ -65,3 +65,5 @@ air.csv 列为 `case,outdoor_c,outdoor_rh,indoor_c,indoor_rh,pressure_kpa,outdoo
 ## 自测
 
 在仓库根目录运行 `python3 -m unittest discover -s pipeline -p test_flow.py`。DXF 测试需上述依赖。示例均为人为构造的练习曲线与房间，不能用来验证实际项目性能或法规符合性。
+
+[通用 CAD 離線建模及逐室檢查](../docs/universal-cad.md)

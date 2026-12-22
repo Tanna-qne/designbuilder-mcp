@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import massing
 from honeybee.room import Room
 from honeybee.model import Model
 from honeybee.aperture import Aperture
@@ -138,7 +137,9 @@ def build(plan,out):
         for room in hb.rooms:
             exterior=any(f.type.name=="Wall" and f.boundary_condition.name=="Outdoors" for f in room.faces)
             room.display_name=room.identifier+(" Perimeter" if exterior else " Core")
-    massing.model_to_dsbxml_file(hb,str(out/"Survey.xml"))
+    if not plan.get("geometry_only"):
+        import massing
+        massing.model_to_dsbxml_file(hb,str(out/"Survey.xml"))
     for name,data in (("geometry",hb.to_dict()),("openings",plan["items"]),("checks",dict(areas=areas,matched=matches,roof=expected))):
         (out/(name+".json")).write_text(json.dumps(data,ensure_ascii=False),encoding="utf8")
 

@@ -43,11 +43,11 @@ def working_csv(path, fields, records):
 def stage(source, src, out, data, decisions=None):
     src.mkdir()
     cfg=contents(source/"settings.json") if (source/"settings.json").is_file() else {}
-    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor","draft_height_m","survey_rooms","activity_preview"}
+    allowed={"project","version","ez","columns","dxf","gbxml","remember","build_geometry","single_floor","draft_height_m","survey_rooms","activity_preview","cad_package"}
     if not isinstance(cfg,dict) or set(cfg)-allowed or any(
             not isinstance(cfg.get(k,{}),dict) for k in ("columns","dxf","single_floor")):
         raise ValueError("settings.json 未识别的选项")
-    if any(type(cfg[k]) is not bool for k in ("gbxml","remember","build_geometry","survey_rooms","activity_preview") if k in cfg):
+    if any(type(cfg[k]) is not bool for k in ("gbxml","remember","build_geometry","survey_rooms","activity_preview","cad_package") if k in cfg):
         raise ValueError("settings.json 开关应为 true 或 false")
     project=data["project"]=dict(schema=1, project=cfg.get("project",source.name), files={},
         rooms={},area_audit=[],unmatched=[],issues=[],conversions=[],units="m",settings=cfg)
@@ -105,8 +105,16 @@ def stage(source, src, out, data, decisions=None):
         drawings=[p for p in src.glob("new.*") if p.suffix in (".json",".dxf")
                   and (p.suffix==".dxf" or all("polygon_m" in r for r in contents(p).get("rooms",[])))]
     geometry(src,model,project,drawings,cfg.get("dxf",{}))
-    if cfg.get("activity_preview") and not cfg.get("survey_rooms"):
-        raise ValueError("activity_preview 需要 survey_rooms")
+    ordinary="cad" in project and "survey" not in project
+    if cfg.get("cad_package") and "cad" not in project:
+        raise ValueError("cad_package 需要 CAD 图纸")
+    if cfg.get("activity_preview") and not (ordinary or cfg.get("survey_rooms")):
+        raise ValueError("activity_preview 需要普通 CAD 或 survey_rooms")
+    if cfg.get("cad_package") or (ordinary and cfg.get("activity_preview")):
+        from cad_review import hint
+        project["cad_review"]=True
+        for room in project["rooms"].values():
+            room["cad_hint"]=hint(room)
     if cfg.get("survey_rooms") and ("survey" not in project or "draft_height_m" not in cfg):
         raise ValueError("survey_rooms 需要带十字定位点的测绘图和 draft_height_m")
     if "draft_height_m" in cfg:
@@ -170,7 +178,7 @@ def stage(source, src, out, data, decisions=None):
     if rooms:
         data["log"].append(["项目数据",f"{len(rooms)} 个稳定编号，见 project.json"])
         room_review(src,out,project,data["history_dir"])
-        if cfg.get("activity_preview"):
+        if cfg.get("activity_preview") and not project.get("cad_review"):
             import survey_activity
             survey_activity.export(project,out,ROOT)
             data["log"].append(["用途与负荷试算","review/activity.html · 仅供核查，未写回模型"])
@@ -383,6 +391,10 @@ def room_review(src,out,project,history_dir):
                   "樓梯":["Stairwell"],"儲藏":["Storage"],"廁所":["Restroom"],
                   "大廳":["Lobby"],"接待":["Lobby"]}.get(rec["use"],[])
             result["candidates"]=" / ".join(c for c in hint if c in engine.light) or result["candidates"]
+        if "cad_hint" in rec and not result["space_type"]:
+            suggestions=[c for c in rec["cad_hint"]["templates"] if c in engine.light]
+            if suggestions:
+                result["candidates"]=" / ".join(suggestions)
         if result["review"]:
             issues.append([uid,result["review"]])
         if rec.get("area_source")=="轮廓暂用" and "area_m2" not in rec["confirmed"]:
@@ -494,6 +506,10 @@ def package_geometry(src,model,project):
 def finish(src,out,data,history_dir):
     project=data["project"]
     rooms=project["rooms"]
+    if project.get("cad_review"):
+        from cad_exchange import export
+        export(project,out)
+        data["log"].append(["逐室建模","rooms.html · 闭合边界、用途线索与编号映射"])
     pending=project.pop("_save_choices",None)
     issues=project["issues"]
     files=project["files"]
@@ -513,6 +529,8 @@ def finish(src,out,data,history_dir):
         raise ValueError("未发现支持的输入文件。"+str(issues))
     coverage=[]
     for title,path,needs in [
+        ("通用 CAD 房间复核","rooms.html","cad_package 与普通 CAD"),
+        ("GEM 离线校验","model/geometry.gem","有效草模与 honeybee-iesve"),
         ("逐室用途及负荷试算","review/activity.html","activity_preview 及测绘房间"),
         ("热区建议","model/zones.csv","房间或几何"),("照明与新风复核","review/room_review.xlsx","面积、照明及新风参数"),
         ("原生参数对照","review/native_inputs.csv","逐区回读"),("墙厚核对","model/boundary_rooms.csv","dsbXML、HBJSON 和逐区回读"),

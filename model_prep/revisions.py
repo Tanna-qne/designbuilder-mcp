@@ -30,6 +30,10 @@ def load(path, work, settings):
         for k in ("wall", "bridge", "label", "scale", "close", "min_area", "wall_max", "simplify_m"):
             if settings.get(k) is not None:
                 command.extend(["--"+k, str(settings[k])])
+        if "exact_layers" in settings:
+            command.extend(["--exact-layers",json.dumps(settings["exact_layers"])])
+        if "encoding" in settings:
+            command.extend(["--encoding",settings["encoding"]])
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         if result.returncode:

@@ -421,7 +421,7 @@ def takeoff(doc,dest,project):
         partitions_found.extend(faces)
         draw_split(target,key,s,local,faces)
         openings.extend(local)
-    detailed=project["settings"].get("survey_rooms",False)
+    detailed=project["settings"].get("survey_rooms",False) or project["settings"].get("cad_package",False)
     clues={}
     symbols={}
     if detailed:
@@ -478,10 +478,11 @@ def export(project,model,height):
         r=project["rooms"][uid]
         zones.append(dict(sheet=r["floor"],key=key,polygon=r["polygon_m"],
                           base=r["level_factor"]*height,height=r["height_factor"]*height))
+    portable=project["settings"].get("cad_package",False)
     src=model/"draft_input.json"
-    src.write_text(json.dumps(dict(zones=zones,items=survey["openings"],detailed=survey.get("detailed"))),encoding="utf8")
+    src.write_text(json.dumps(dict(geometry_only=portable,zones=zones,items=survey["openings"],detailed=survey.get("detailed"))),encoding="utf8")
     out=model/"draft"
-    proc=subprocess.run([os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
+    proc=subprocess.run([sys.executable if portable else os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
                          Path(__file__).with_name("survey_model.py"),src,out],
                         capture_output=True,encoding="utf8",errors="replace")
     if proc.returncode:
@@ -510,10 +511,11 @@ def export(project,model,height):
                " ".join(o["id"] for o in items if "peer" in o and key in (o["host"],o["peer"]))]
               for key,uid in lookup.items() for r in [project["rooms"][uid]]))
     placed=sum("model_id" in row for row in items)
-    dsb=ET.parse(out/"Survey.xml")
     paired=sum("peer" in row for row in items)
-    if len(dsb.findall(".//{*}Zone"))!=len(zones) or len(dsb.findall(".//{*}Opening"))!=placed+paired:
-        raise ValueError("dsbXML 热区或开口数量改变")
+    if not portable:
+        dsb=ET.parse(out/"Survey.xml")
+        if len(dsb.findall(".//{*}Zone"))!=len(zones) or len(dsb.findall(".//{*}Opening"))!=placed+paired:
+            raise ValueError("dsbXML 热区或开口数量改变")
     survey.update(openings=items,checks=read("checks"))
     project["draft"]=dict(height_m=height,floors=len(survey["anchors"]),mapping=lookup)
     project["hb_source"]="draft/geometry.json"

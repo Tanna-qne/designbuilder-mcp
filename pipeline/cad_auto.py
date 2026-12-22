@@ -112,7 +112,7 @@ def choose_scale(units,config,polys,notes):
     return default,"header"
 
 
-def polygons(doc,roles,notes,unclosed=None):
+def polygons(doc,roles,notes,unclosed=None,levels=None):
     from shapely.geometry import Polygon,Point
     labels=defaultdict(list)
     shapes=[]
@@ -120,8 +120,8 @@ def polygons(doc,roles,notes,unclosed=None):
     for e in doc.modelspace():
         layer=e.dxf.layer
         kind=roles.get(layer)
-        floor=level(layer)
-        if kind=="label" and e.dxftype() in ("TEXT","MTEXT"):
+        floor=levels[layer] if levels is not None else level(layer)
+        if kind in ("space","label") and e.dxftype() in ("TEXT","MTEXT"):
             text=clean(e.plain_text())
             if text:
                 labels[floor].append((text,Point(*tuple(e.dxf.insert)[:2])))
@@ -157,7 +157,7 @@ def polygons(doc,roles,notes,unclosed=None):
             unclosed.append(dict(floor=floor,layer=layer,handle=handle,
                                  gap=math.dist(coords[0],coords[-1]),hints=hints))
     for floor,handle,g in shapes:
-        strings=[s for s,p in labels[floor] if g.covers(p)]
+        strings=[s for s,p in labels[floor] if g.contains(p)]
         names=list(dict.fromkeys(t for t in strings if not annotation(t)))
         areas=[annotation(t) for t in strings if annotation(t)]
         rows.append((floor,handle,g,names,areas))
@@ -226,7 +226,7 @@ def boundary_rooms(rows,scale,notes,omitted):
 
 
 def load(path,dest,project,config):
-    if not set(config)<={"wall","bridge","label","scale","encoding","close","min_area","wall_max","simplify_m"}:
+    if not set(config)<={"layer_roles","layer_floors","wall","bridge","label","scale","encoding","close","min_area","wall_max","simplify_m"}:
         raise ValueError("请核对 dxf 配置中的未知选项")
     sys.path.insert(0,str(revisions.DXF))
     notes=[]
@@ -234,26 +234,34 @@ def load(path,dest,project,config):
     drawing=dest/"drawing"
     drawing.mkdir(exist_ok=True)
     source,doc=read(path,config,drawing,notes)
-    roles={e.dxf.name:role(e.dxf.name) for e in doc.layers}
-    for e in doc.modelspace():
-        roles.setdefault(e.dxf.layer,role(e.dxf.layer))
-    layers=defaultdict(list)
-    for layer,key in roles.items():
-        if key:
-            layers[key].append(layer)
     if not config:
         texts=[clean(e.plain_text()).lower() for e in doc.modelspace()
                if e.dxftype() in ("TEXT","MTEXT")]
         if texts.count("match point")>=2:
             import survey
             return survey.takeoff(doc,dest,project)
+    roles={}
+    for e in doc.modelspace():
+        roles.setdefault(e.dxf.layer,role(e.dxf.layer))
+    from cad_layers import category_map, wall_rooms
+    levels=category_map(doc,config,roles,notes)
+    layers=defaultdict(list)
+    for layer,key in roles.items():
+        if key:
+            layers[key].append(layer)
     unclosed=[]
-    rows=polygons(doc,roles,notes,unclosed) if not set(config)&{"wall","bridge","label"} else []
+    rows=polygons(doc,roles,notes,unclosed,levels) if not set(config)&{"wall","bridge","label"} else []
     scale,basis=choose_scale(doc.units,config,rows,notes)
     direct=len(rows)>=2 or (len(rows)==1 and (len(rows[0][3])==1 or not layers["wall"]))
     if direct and len(rows)>1 and any(len(r[3])>4 for r in rows):
         raise ValueError("房间层单一轮廓包含过多名称，可能为楼层外框，请核对")
     if direct:
+        represented={f for f,*_ in rows}
+        if len(represented)>1 and "" in represented:
+            raise ValueError("部分房间缺少楼层，请指定 layer_floors")
+        missing={levels[v] for v in layers["wall"] if levels[v]}-represented
+        if missing:
+            raise ValueError("房间轮廓未覆盖墙线楼层 "+str(sorted(missing)))
         rooms=boundary_rooms(rows,scale,notes,omitted)
         obj={"rooms":rooms,"scale":scale}
         notes.append("采用房间层闭合线，净面积、墙中线及图块归属需复核")
@@ -266,7 +274,7 @@ def load(path,dest,project,config):
             group=[r for r in rooms if r["floor"]==f]
             hints=[]
             for e in doc.modelspace().query("INSERT"):
-                if level(e.dxf.layer)!=f:
+                if levels[e.dxf.layer]!=f:
                     continue
                 match=next(((kind,w) for pattern,kind,w in mappings if pattern.search(e.dxf.name)),None)
                 if match:
@@ -281,14 +289,19 @@ def load(path,dest,project,config):
                 values.extend(layers["door"])
             if values and not any("," in v for v in values):
                 settings.setdefault(key,",".join(values))
-        if len({level(v) for v in layers["wall"] if level(v)})>1 and "wall" not in config:
-            raise ValueError("多层散线墙不能混算，请先分层或提供分层闭合线")
+        settings["manual_keys"]=list(config)
+        if "layer_roles" in config and not set(config)&{"wall","bridge","label"}:
+            if not layers["wall"]:
+                raise ValueError("未识别墙线，请核对 layer_roles")
+            selected={k:layers[k][:] for k in ("wall","bridge","label")}
+            if not any(re.search("HEADER|OPENING",v,re.I) for v in selected["bridge"]):
+                selected["bridge"].extend(layers["door"])
+            settings["exact_layers"]=selected
         titles=[clean(e.plain_text()) for e in doc.modelspace() if e.dxftype() in ("TEXT","MTEXT") and
                 re.fullmatch(r"(?:GROUND|FIRST|SECOND|THIRD|BASEMENT|[0-9]+(?:ST|ND|RD|TH)?) FLOOR",clean(e.plain_text()),re.I)]
         if len(set(titles))>1:
             raise ValueError("同图多张平面，请分开并对齐楼层后再建模 "+str(titles))
-        revisions.load(source,drawing,settings)
-        obj=json.loads((drawing/"rooms.json").read_text(encoding="utf-8-sig"))
+        obj=wall_rooms(source,drawing,settings,layers,levels,notes)
         rooms=obj["rooms"]
         for i,r in enumerate(rooms,1):
             r["cad_area_labels"]=[annotation(t)[1] for t in r["labels"] if annotation(t) and annotation(t)[0]=="m2"]
@@ -326,7 +339,7 @@ def load(path,dest,project,config):
     save(dest/"cad_check.csv",["楼层","房名","围合 m²","图面标注 m²","实体"],
          ([r.get("floor"),r["name"],r["area_m2"],sum(r["cad_area_labels"]) or "",r.get("room_id")] for r in rooms))
     project["cad"]=dict(method="closed" if direct else "walls",scale=scale,units=doc.units,
-                        basis=basis,encoding=doc.encoding,layers=dict(layers),omitted=len(omitted),unclosed=unclosed,notes=notes)
+                        basis=basis,encoding=doc.encoding,layers=dict(layers),layer_floors=levels,omitted=len(omitted),unclosed=unclosed,notes=notes)
     project["issues"].extend([path.name,n] for n in notes)
     (drawing/"rooms.json").write_text(json.dumps(obj,ensure_ascii=False,indent=1),encoding="utf8")
     return obj
@@ -352,14 +365,21 @@ def draft(project,model,height):
     if len(floors)>1 and sorted(floors)!=[f"F{i+1:02}" for i in range(len(floors))]:
         project["issues"].append(["CAD","楼层不连续或标高不明，暂停叠层"])
         return
-    plan=dict(name="CAD_Draft",unfenestrated_draft=True,floors=[
+    portable=project["settings"].get("activity_preview",False) or project["settings"].get("cad_package",False)
+    if len(floors)>1:
+        from shapely.ops import unary_union
+        outlines=[unary_union([Polygon(r["polygon"]) for r in floors[k]]) for k in sorted(floors)]
+        if any(a.intersection(b).area < .01 for a,b in zip(outlines,outlines[1:])):
+            project["issues"].append(["CAD","相邻楼层无重叠，请对齐坐标后再叠层"])
+            return
+    plan=dict(name="CAD_Draft",unfenestrated_draft=True,geometry_only=portable,floors=[
         dict(label=f,level=i*height,height=height,rooms=group)
         for i,(f,group) in enumerate(sorted(floors.items()))])
     path=model/"draft_input.json"
     path.write_text(json.dumps(plan,ensure_ascii=False),encoding="utf8")
     with tempfile.TemporaryDirectory(dir=model) as tmp:
         output=Path(tmp)/"draft"
-        proc=subprocess.run([os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
+        proc=subprocess.run([sys.executable if portable else os.environ.get("DBMCP_MODELER_PYTHON") or sys.executable,
             Path(__file__).resolve().parents[1]/"cad_zones.py",path,output],capture_output=True,
             encoding="utf8",errors="replace")
         if proc.returncode:
@@ -377,7 +397,7 @@ def draft(project,model,height):
                 return
         for key,r in mapped.items():
             item=project["rooms"][lookup[key]]
-            item.update(hb_id=r["hb_id"],walls=r["walls"],height_m=height,
+            item.update(hb_id=r["hb_id"],walls=r["walls"],height_m=height,level_m=next(f["level"] for f in plan["floors"] if f["label"]==r["block"]),
                         wall_exposure="外区" if r["walls"] else "内区")
         output.rename(model/"draft")
     project["hb_source"]="draft/geometry.json"

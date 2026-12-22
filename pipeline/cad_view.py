@@ -20,11 +20,13 @@ def preview(project):
             parts[0]=parts[0].replace("简化大区，未逐室划分",'<a href="model/survey/thermal.csv">推断房间和独立热区</a>')
         if project.get("draft"):
             n=sum("model_id" in r for r in project["survey"]["openings"])
+            legacy='' if project.get("cad_review") else '<a href="model/draft/Survey.xml">dsbXML</a> · '
             parts.append(f'<p>高度单元假定 {project["draft"]["height_m"]:g} m，夹层仅局部。实物开口 {n} 个，垂直尺寸为假设。'
-                         '<a href="model/draft/Survey.xml">dsbXML</a> · <a href="model/draft/geometry.json">HBJSON</a></p>')
+                         +legacy+'<a href="model/draft/geometry.json">HBJSON</a></p>')
     elif project.get("draft"):
+        legacy='' if project.get("cad_review") else '<a href="model/draft/CAD_Draft.xml">dsbXML</a> · '
         parts.append(f'<p>三维草模 · 假设每层 {project["draft"]["height_m"]:g} m，不含门窗。'
-                     '<a href="model/draft/CAD_Draft.xml">dsbXML</a> · <a href="model/draft/geometry.json">HBJSON</a></p>')
+                     +legacy+'<a href="model/draft/geometry.json">HBJSON</a></p>')
     for f,rooms in sorted(groups.items()):
         shape=unary_union([g for _,_,g in rooms])
         x,y,u,v=shape.bounds

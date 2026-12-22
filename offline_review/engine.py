@@ -200,6 +200,8 @@ class Project:
             source = {**raw, **edits.get(i, {})}
             name = calc.field(source, "name")
             typ, level, detail, choices = classify(name, self.light, self.limits["aliases"])
+            if raw.get("cad_hint",{}).get("status") == "衝突或多名":
+                typ, level, detail = "", "待核", "多個房名或圖塊用途衝突"
             past = self.memory.get(base_name(name))
             if calc.field(source, "space_type"):
                 typ, level, detail = calc.field(source, "space_type"), "指定", "人工或原表"

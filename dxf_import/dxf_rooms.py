@@ -30,8 +30,11 @@ ap.add_argument("--simplify_m", type=float, default=0.03, help="shared-edge simp
 ap.add_argument("--blocks", help="JSON block mappings for optional room hints")
 ap.add_argument("--private", action="store_true", help="omit source path from JSON")
 ap.add_argument("--out", default="out")
+ap.add_argument("--exact-layers",help="JSON per-floor exact layer lists")
+ap.add_argument("--encoding")
 a = ap.parse_args()
-doc = ezdxf.readfile(a.dxf)
+doc = ezdxf.readfile(a.dxf,encoding=a.encoding)
+exact=json.loads(a.exact_layers) if a.exact_layers else {}
 if a.scale is None:
     from dxf_fixtures import UNITS
     a.scale = UNITS.get(doc.units)
@@ -73,7 +76,7 @@ def entities(items, parent_layer="0", stack=(), counted=False):
                 # Virtual INSERTs already include their parent transform.
                 # Count only the outermost matched block in each branch.
                 matched = False
-                if not counted:
+                if not counted and ("blocks" not in exact or layer in exact["blocks"]):
                     for pattern, kind, watts in mappings:
                         if pattern.search(ref.dxf.name):
                             origin = ref.ocs().to_wcs(ref.dxf.insert)
@@ -89,7 +92,12 @@ def entities(items, parent_layer="0", stack=(), counted=False):
             yield e, layer.casefold()
 
 
-def layer_has(layer, keys):
+exact_names = {k: {v.casefold() for v in values} for k, values in exact.items()}
+
+
+def layer_has(layer, keys, role):
+    if exact:
+        return layer in exact_names[role]
     return any(k.strip().casefold() in layer for k in keys if k.strip())
 
 
@@ -118,11 +126,11 @@ def to_lines(e):
 walls, bridges = [], []
 text_entities = []
 for e, layer in entities(msp):
-    if e.dxftype() in ("TEXT", "MTEXT", "ATTRIB") and layer_has(layer, label_keys):
+    if e.dxftype() in ("TEXT", "MTEXT", "ATTRIB") and layer_has(layer, label_keys, "label"):
         text_entities.append(e)
-    if layer_has(layer, wall_keys):
+    if layer_has(layer, wall_keys, "wall"):
         walls += to_lines(e)
-    elif layer_has(layer, bridge_keys):
+    elif layer_has(layer, bridge_keys, "bridge"):
         bridges += to_lines(e)
 
 print(f"wall segments {len(walls)}, bridge segments {len(bridges)}")

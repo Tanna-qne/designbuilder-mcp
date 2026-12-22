@@ -84,7 +84,8 @@ def preview(uid, room, ez, db, calc):
         notes.append("人工資料與圖面不同，核對用途")
     if room.get("model_area_check") is not None:
         original = number(room["model_area_check"], "輪廓檢查", positive=True)
-        if abs(room["model_area_m2"]-original) > .001:
+        from survey_readback import area_mismatch
+        if area_mismatch(room["model_area_m2"], original):
             raise ValueError("輪廓與面積表版本不符 "+uid)
     area = number(review.get("area_m2", room["area_m2"]), "面積", positive=True)
     basis = "人工覆核" if "area_m2" in room.get("confirmed", {}) else room["area_source"]

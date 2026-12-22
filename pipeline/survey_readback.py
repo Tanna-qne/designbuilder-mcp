@@ -1,7 +1,13 @@
 """Verify that a native re-export retains zone identity and every opening vertex."""
 import math
+from decimal import Decimal
 from collections import Counter
 from xml.etree import ElementTree as ET
+
+
+def area_mismatch(left, right):
+    """Compare area in m² before subtraction to preserve the decimal boundary."""
+    return abs(Decimal(str(left)) - Decimal(str(right))) >= Decimal("0.001")
 
 
 def read_xml(path):
@@ -89,7 +95,8 @@ def survey_net_table(project, matched, areas, dest):
         used.add(key)
         actual = names[key]
         gross, inner, net = by_title[actual]
-        if abs(inner-net) >= .001 or abs(gross-room["model_area_m2"]) >= .001 or net > gross+.001:
+        if (area_mismatch(inner, net) or area_mismatch(gross, room["model_area_m2"])
+                or (net > gross and area_mismatch(net, gross))):
             raise ValueError("面積或模型版本不一致 "+uid)
         output.append([uid, room["name"], net, actual, room["model_area_m2"]])
     if not used or used != set(names):

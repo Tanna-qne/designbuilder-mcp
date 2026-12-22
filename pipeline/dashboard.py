@@ -229,7 +229,7 @@ def write(dest, data):
             '<p><a href="issues.csv">展开完整清单（含文件和房号）</a></p>')
     if project.get("area_audit"):
         add("面积核对",table(["楼层","轮廓 m²","回读 m²","差额 m²","比例"],project["area_audit"]))
-    files = [("review/activity.html","用途及负荷试算"),("model/cad_check.csv","CAD 面积标注"),("model/excluded.csv","排除轮廓"),
+    files = [("rooms.html","房间与三维草模"),("model/geometry.gem","GEM 草模"),("model/room-map.csv","CAD 编号映射"),("review/activity.html","用途及负荷试算"),("model/cad_check.csv","CAD 面积标注"),("model/excluded.csv","排除轮廓"),
              ("model/draft/CAD_Draft.xml","dsbXML 草模"),("model/draft/geometry.json","HB 草模"),
              ("model/draft_error.txt","几何诊断"),("area-audit.html","面积分解图"),("coverage.csv","模块明细"),("model/boundary_rooms.csv","逐区墙厚"),("model/boundary_floors.csv","逐层墙厚"),
              ("model/u_values.csv","构件传热系数"),("model/assembly_layers.csv","材料明细"),("manifest.csv","输入清单"),("issues.csv","复核事项"),("project.json","项目数据"),
