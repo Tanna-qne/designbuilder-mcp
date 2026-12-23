@@ -1,0 +1,20 @@
+space_type,keywords,lpd_w_per_ft2,source_note
+Office - enclosed,office;private office;manager;director;办公室;经理;总监;值班室;宿管,,90.1 Table 9.6.1
+Office - open plan,open office;open plan;workstation;开放办公;办公区;工位,,90.1 Table 9.6.1
+Conference/meeting,conference;meeting;boardroom;study;会议;洽谈;学习交流;自习;讨论,,90.1 Table 9.6.1
+Corridor,corridor;hall;hallway;passage;走道;走廊;过道;通道;前室,,90.1 Table 9.6.1
+Lobby,lobby;reception;entrance;entry;foyer;大堂;前台;接待;门厅,,90.1 Table 9.6.1
+Restroom,toilet;wc;restroom;washroom;bath;toil;shower;卫生间;厕所;洗手间;盥洗;淋浴;浴室,,90.1 Table 9.6.1
+Break room/pantry,pantry;break;tea;kitchenette;lounge;water;茶水;开水;休息;饮水,,90.1 Table 9.6.1
+Laundry,laundry;洗衣,,90.1 Table 9.6.1
+Dormitory,dorm;bedroom;sleeping;master;四人;三人;二人;单人;六人;宿舍;寝室;卧室;值班宿,,90.1 Table 9.6.1 (Dormitory/Living quarters)
+Storage,storage;store;closet;w.i.c;储藏;库房;仓库;杂物;备品,,90.1 Table 9.6.1
+Electrical/mechanical,electrical;mechanical;mech;elec;server;it room;util;pump;机房;配电;弱电;强电;设备;管道井;水井;水泵;空调,,90.1 Table 9.6.1
+Stairwell/elevator,stair;elevator;lift;楼梯;电梯;担架梯;轿厢,,90.1 Table 9.6.1
+Copy/print,copy;print;复印;打印,,90.1 Table 9.6.1
+Training/classroom,training;classroom;lecture;培训;教室;报告厅,,90.1 Table 9.6.1
+Dining area,dining;cafeteria;canteen;餐厅;食堂,,90.1 Table 9.6.1
+Food preparation,kitchen;food prep;厨房,,90.1 Table 9.6.1
+Retail - sales area,sales;retail;shop;showroom;fitting;卖场;店铺;展厅;试衣,,90.1 Table 9.6.1
+Laboratory,lab;实验室,,90.1 Table 9.6.1
+Parking/garage,garage;parking;车库;停车,,90.1 Table 9.6.1

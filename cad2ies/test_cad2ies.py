@@ -165,10 +165,163 @@ def test_3_mode_b_real_dxf():
     print(f"OK T3: GEM={len(gem_model.rooms)} rooms, underlay {clean_cnt}/{raw_cnt} entities, layers={sorted(clean_layers)}")
 
 
+def test_4_per_floor_heights():
+    print("\n=== TEST 4: Per-floor heights (--height 4.5,3.2) ===")
+    d = OUT / "t4"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "two_floor_h.dxf"
+    _make_two_floor_dxf(dxf)
+    out = d / "res"
+    _run([str(dxf), "--out", str(out), "--height", "4.5,3.2", "--wwr", "0.25"])
+
+    gem = out / "two_floor_h.gem"
+    csvfile = out / "two_floor_h_rooms.csv"
+    gem_model = model_from_ies(str(gem))
+    assert len(gem_model.rooms) == 4
+    rows = list(csv.DictReader(csvfile.open(encoding="utf-8-sig")))
+    f1_rows = [r for r in rows if r["floor"] == "F1"]
+    f2_rows = [r for r in rows if r["floor"] == "F2"]
+    assert all(abs(float(r["height_m"]) - 4.5) < 0.01 for r in f1_rows), f"F1 heights wrong: {f1_rows}"
+    assert all(abs(float(r["height_m"]) - 3.2) < 0.01 for r in f2_rows), f"F2 heights wrong: {f2_rows}"
+    # Verify F2 z_base == 4.5 m in GEM round-trip
+    f2_min_zs = [min(v.z for v in rm.geometry.vertices) for rm in gem_model.rooms if "2F" in rm.display_name]
+    assert f2_min_zs and all(abs(z - 4.5) < 0.01 for z in f2_min_zs), f"F2 z_base wrong: {f2_min_zs}"
+    # Verify total volume: (8.1*6 + 4.1*6)*4.5 + (8.1*6 + 4.1*6)*3.2 = 73.2*7.7 = 563.64 m3
+    tot_vol = sum(float(r["volume_m3"]) for r in rows)
+    assert abs(tot_vol - 563.6) < 2.0, f"Unexpected total volume: {tot_vol}"
+    print(f"OK T4: F1 h=4.5m, F2 z=4.5m h=3.2m, total_vol={tot_vol:.1f} m3")
+
+
+def test_5_slanted_wall_two_floor():
+    print("\n=== TEST 5: Slanted-wall 2-floor building (rotated 30 deg wing) ===")
+    import math
+    d = OUT / "t5"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "slanted.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    doc.layers.add("IES_F1")
+    doc.layers.add("IES_F2")
+    doc.layers.add("TEXT")
+    ang = math.radians(30)
+    ca, sa = math.cos(ang), math.sin(ang)
+
+    def rot(x, y):
+        return (x * ca - y * sa, x * sa + y * ca)
+
+    for fl, layer in [(1, "IES_F1"), (2, "IES_F2")]:
+        # Straight block + angled wing meeting at slanted boundary
+        msp.add_lwpolyline([(0, 0), (8000, 0), (8000, 6000), (0, 6000)], close=True, dxfattribs={"layer": layer})
+        _add_text(msp, f"{fl}F 四人宿舍", 4000, 3000, "TEXT")
+        pts_w = [rot(0, 0), rot(0, -6000), rot(6000, -6000), rot(6000, 0)]
+        # Offset slightly so it forms a slanted neighbour
+        pts_w = [(x - 6200, y + 6000) for x, y in pts_w]
+        msp.add_lwpolyline(pts_w, close=True, dxfattribs={"layer": layer})
+        cx = sum(p[0] for p in pts_w) / 4
+        cy = sum(p[1] for p in pts_w) / 4
+        _add_text(msp, f"{fl}F 学习交流室", cx, cy, "TEXT")
+    doc.saveas(dxf)
+
+    out = d / "res"
+    _run([str(dxf), "--out", str(out), "--height", "3.6,3.6"])
+    gem = out / "slanted.gem"
+    gem_model = model_from_ies(str(gem))
+    assert len(gem_model.rooms) == 4, f"Expected 4 rooms, got {len(gem_model.rooms)}"
+    assert all(not r.check_solid(0.01, 1, False) for r in gem_model.rooms), "Expected all slanted rooms solid!"
+    print(f"OK T5: GEM={len(gem_model.rooms)} solid rooms across 2 floors with 30 deg wing")
+
+
+def test_6_split_core():
+    print("\n=== TEST 6: --split-core on 30x20m open office ===")
+    d = OUT / "t6"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "big_office.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    doc.layers.add("IES_ROOMS")
+    doc.layers.add("TEXT")
+    _add_rect(msp, 0, 0, 30000, 20000, "IES_ROOMS")
+    _add_text(msp, "开放办公区", 15000, 10000, "TEXT")
+    doc.saveas(dxf)
+
+    out = d / "res"
+    _run([str(dxf), "--out", str(out), "--height", "3.6", "--split-core", "--wwr", "0.3"])
+    gem = out / "big_office.gem"
+    csvfile = out / "big_office_rooms.csv"
+    gem_model = model_from_ies(str(gem))
+    assert len(gem_model.rooms) == 5, f"Expected 1 Core + 4 Perimeter = 5 rooms, got {len(gem_model.rooms)}"
+    rows = list(csv.DictReader(csvfile.open(encoding="utf-8-sig")))
+    tot_area = sum(float(r["area_m2"]) for r in rows)
+    assert abs(tot_area - 600.0) < 2.0, f"Area not preserved: {tot_area}"
+    assert any("(Core)" in r["name"] for r in rows)
+    assert any("Perim-N" in r["name"] for r in rows)
+    print(f"OK T6: split into {len(rows)} zones, total_area={tot_area:.1f} m2")
+
+
+def test_7_room_params():
+    print("\n=== TEST 7: room_params.py classification, zone_id & LPD/OA math ===")
+    sys.path.insert(0, str(HERE))
+    import room_params
+
+    d = OUT / "t7"
+    d.mkdir(parents=True, exist_ok=True)
+    rooms_csv = d / "sample_rooms.csv"
+    rooms_csv.write_text(
+        "floor,room_id,name,area_m2,height_m,volume_m3,conditioned,exterior_wall_m2,window_m2,exposure,perimeter_hint\n"
+        "F1,RM000001,开放办公区,200,3.6,720,Yes,40,12,S,建议切4.5m周边/核心区\n"
+        "F1,RM000002,开放办公区 2,100,3.6,360,Yes,20,6,S,\n"
+        "F1,RM000003,四人,30,3.6,108,Yes,12,0,N,\n"
+        "F1,RM000004,洗衣房,20,3.6,72,Yes,0,0,Core,\n"
+        "F1,RM000005,学习交流室,40,3.6,144,Yes,15,4,Multi(N+E),\n"
+        "F1,RM000006,神秘空间,15,3.6,54,Yes,0,0,Core,\n",
+        encoding="utf-8-sig",
+    )
+    # Build temporary filled tables (do NOT commit unverified values)
+    lpd_tmp = d / "lpd_tmp.csv"
+    oa_tmp = d / "oa_tmp.csv"
+    src_lpd = list(csv.DictReader((HERE / "tables" / "lpd_90_1.csv").open(encoding="utf-8-sig")))
+    with lpd_tmp.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(src_lpd[0].keys()))
+        w.writeheader()
+        for r in src_lpd:
+            r["lpd_w_per_ft2"] = "1.0"
+            w.writerow(r)
+    src_oa = list(csv.DictReader((HERE / "tables" / "oa_62_1.csv").open(encoding="utf-8-sig")))
+    with oa_tmp.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(src_oa[0].keys()))
+        w.writeheader()
+        for r in src_oa:
+            r["rp_cfm_per_person"] = "5"
+            r["ra_cfm_per_ft2"] = "0.06"
+            r["default_people_per_1000ft2"] = "5"
+            w.writerow(r)
+
+    out_csv = d / "sample_params.csv"
+    stats = room_params.generate_params(rooms_csv, out_csv, lpd_csv=lpd_tmp, oa_csv=oa_tmp, ez=0.8)
+    assert stats["rooms"] == 6 and stats["classified"] == 5 and stats["unmatched"] == ["神秘空间"], f"Stats: {stats}"
+    rows = {r["room_id"]: r for r in csv.DictReader(out_csv.open(encoding="utf-8-sig")) if r["room_id"]}
+    # Two South-facing open offices must share zone_id
+    assert rows["RM000001"]["zone_id"] == rows["RM000002"]["zone_id"]
+    # Dormitory & laundry classified
+    assert rows["RM000003"]["space_type"] == "Dormitory"
+    assert rows["RM000004"]["space_type"] == "Laundry"
+    # Multi-exposure room stays isolated
+    assert rows["RM000005"]["zone_id"] == "F1_RM000005"
+    # Check math for RM000001: 200 m2 = 2152.78 ft2, LPD=1.0 -> 2153 W
+    assert abs(float(rows["RM000001"]["allowance_w"]) - 2153.0) <= 1.0
+    print(f"OK T7: classified {stats['classified']}/{stats['rooms']}, zones={stats['zones']}, math verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
     test_1_mode_a_chinese_office()
     test_2_mode_a_two_floor()
     test_3_mode_b_real_dxf()
+    test_4_per_floor_heights()
+    test_5_slanted_wall_two_floor()
+    test_6_split_core()
+    test_7_room_params()
     print("\nALL TESTS PASSED")

@@ -77,9 +77,139 @@ class RoomPoly:
     labels: List[str]
     polygon_m: Polygon  # 2D polygon in meters (may have interiors)
     raw_area_m2: float
+    height_m: float = 3.0
     conditioned: bool = True
     room_id: str = ""
     warnings: List[str] = field(default_factory=list)
+
+
+def _parse_heights(raw: Optional[str], default: float = 3.0) -> List[float]:
+    if raw is None or not str(raw).strip():
+        return [default]
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        return [default]
+    vals = []
+    for p in parts:
+        v = float(p)
+        if not 0 < v < 100:
+            raise ValueError(f"层高必须在 0–100 m 之间: {p}")
+        vals.append(v)
+    return vals
+
+
+def _floor_height(heights: Sequence[float], floor_pos: int) -> float:
+    return heights[floor_pos] if floor_pos < len(heights) else heights[-1]
+
+
+def _floor_z(heights: Sequence[float], floor_pos: int) -> float:
+    return sum(_floor_height(heights, i) for i in range(floor_pos))
+
+
+def _cardinal_dir(nx: float, ny: float) -> str:
+    import math
+    ang = (math.degrees(math.atan2(nx, ny)) + 360.0) % 360.0
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    return dirs[int((ang + 22.5) // 45.0) % 8]
+
+
+def _room_exposure(room) -> str:
+    from honeybee.boundarycondition import boundary_conditions as bcs
+    from honeybee.facetype import Wall
+    areas: dict[str, float] = {}
+    total = 0.0
+    for fc in room.faces:
+        if isinstance(fc.type, Wall) and fc.boundary_condition == bcs.outdoors:
+            n = fc.geometry.normal
+            d = _cardinal_dir(n.x, n.y)
+            a = fc.geometry.area
+            areas[d] = areas.get(d, 0.0) + a
+            total += a
+    if total < 0.1:
+        return "Core"
+    major = [d for d, a in sorted(areas.items(), key=lambda kv: -kv[1]) if a / total >= 0.2]
+    if not major:
+        return max(areas.items(), key=lambda kv: kv[1])[0]
+    if len(major) == 1:
+        return major[0]
+    return f"Multi({'+'.join(major)})"
+
+
+def _split_perimeter_core(
+    rooms: List[RoomPoly],
+    depth_m: float = 4.5,
+    min_area_m2: float = 150.0,
+) -> List[RoomPoly]:
+    """Optionally split large conditioned rooms into Core + directional Perimeter zones."""
+    out: List[RoomPoly] = []
+    for rp in rooms:
+        poly = rp.polygon_m
+        if (
+            not rp.conditioned
+            or not isinstance(poly, Polygon)
+            or poly.is_empty
+            or poly.area < min_area_m2
+            or poly.interiors
+        ):
+            out.append(rp)
+            continue
+        core = _to_largest_poly(poly.buffer(-depth_m, join_style=2))
+        if core is None or core.area < 20.0:
+            out.append(rp)
+            continue
+        perim = poly.difference(core)
+        if perim.is_empty:
+            out.append(rp)
+            continue
+        # Cut perimeter ring into N / S / E / W bands using the 4 diagonal wedges from core corners.
+        cx0, cy0, cx1, cy1 = core.bounds
+        px0, py0, px1, py1 = poly.bounds
+        pad = max(px1 - px0, py1 - py0) + 10.0
+        wedges = [
+            ("N", Polygon([(cx0, cy1), (cx1, cy1), (cx1 + pad, cy1 + pad), (cx0 - pad, cy1 + pad)])),
+            ("S", Polygon([(cx0, cy0), (cx0 - pad, cy0 - pad), (cx1 + pad, cy0 - pad), (cx1, cy0)])),
+            ("E", Polygon([(cx1, cy0), (cx1 + pad, cy0 - pad), (cx1 + pad, cy1 + pad), (cx1, cy1)])),
+            ("W", Polygon([(cx0, cy0), (cx0, cy1), (cx0 - pad, cy1 + pad), (cx0 - pad, cy0 - pad)])),
+        ]
+        # Build exact non-overlapping split clipped to the perimeter ring
+        pieces: List[Tuple[str, Polygon]] = []
+        used = core
+        for dname, wedge in wedges:
+            g = poly.intersection(wedge).difference(used)
+            if g.is_empty:
+                continue
+            sub_geoms = list(g.geoms) if hasattr(g, "geoms") else [g]
+            polys = [sg for sg in sub_geoms if isinstance(sg, Polygon) and sg.area >= 1.0]
+            if not polys:
+                continue
+            best = unary_union(polys)
+            bp_list = list(best.geoms) if hasattr(best, "geoms") else [best]
+            for j, sp in enumerate(bp_list, start=1):
+                if isinstance(sp, Polygon) and sp.area >= 1.0:
+                    label = dname if len(bp_list) == 1 else f"{dname}{j}"
+                    pieces.append((label, sp))
+                    used = used.union(sp)
+        # Verify area preserved within 1% and all pieces valid
+        if not pieces or abs((core.area + sum(p.area for _, p in pieces)) - poly.area) / poly.area > 0.01:
+            out.append(rp)
+            continue
+        if not all(p.is_valid for _, p in pieces) or not core.is_valid:
+            out.append(rp)
+            continue
+        out.append(RoomPoly(
+            floor=rp.floor, floor_idx=rp.floor_idx, z_m=rp.z_m,
+            name=f"{rp.name} (Core)", labels=list(rp.labels),
+            polygon_m=core, raw_area_m2=core.area, height_m=rp.height_m,
+            conditioned=rp.conditioned,
+        ))
+        for dname, p in pieces:
+            out.append(RoomPoly(
+                floor=rp.floor, floor_idx=rp.floor_idx, z_m=rp.z_m,
+                name=f"{rp.name} (Perim-{dname})", labels=list(rp.labels),
+                polygon_m=p, raw_area_m2=p.area, height_m=rp.height_m,
+                conditioned=rp.conditioned,
+            ))
+    return out
 
 
 def original_path(path):
@@ -717,7 +847,7 @@ def _build_honeybee_model(
                 hole_pts.append(hp)
         try:
             base = Face3D(ext_pts, holes=hole_pts or None)
-            pf = Polyface3D.from_offset_face(base, height_m)
+            pf = Polyface3D.from_offset_face(base, rp.height_m)
             rid = f"RM{idx:06d}"
             room = Room.from_polyface3d(rid, pf)
         except Exception as ex:
@@ -730,6 +860,7 @@ def _build_honeybee_model(
             "floor_idx": rp.floor_idx,
             "conditioned": rp.conditioned,
             "raw_area_m2": round(rp.raw_area_m2, 2),
+            "height_m": round(rp.height_m, 4),
         }
         rp.room_id = room.identifier
         try:
@@ -744,19 +875,39 @@ def _build_honeybee_model(
         return None, []
 
     if len(hb_rooms) > 1:
+        unpaired = [r.duplicate() for r in hb_rooms]
+        def _gem_all_solid(rms) -> bool:
+            if not all(not r.check_solid(0.001, 1, False) for r in rms):
+                return False
+            try:
+                from honeybee_ies.writer import model_to_gem
+                from honeybee_ies.reader import model_from_gem
+                tmp_m = Model("check", [r.duplicate() for r in rms], units="Meters", tolerance=0.01, angle_tolerance=1)
+                gem_txt = model_to_gem(tmp_m, convert_room_ids=False)
+                rt = model_from_gem(gem_txt)
+                return len(rt.rooms) == len(rms) and all(not r.check_solid(0.01, 1, False) for r in rt.rooms)
+            except Exception:
+                return False
+
         try:
             paired = [r.duplicate() for r in hb_rooms]
             Room.intersect_adjacency(paired, 0.01)
             Room.solve_adjacency(paired, 0.01)
-            hb_rooms = paired
+            if _gem_all_solid(paired):
+                hb_rooms = paired
+            else:
+                print("[提示] 斜墙配对后在 GEM 回读中存在不闭合空间，已自动回退为逐室独立闭合实体（保证 100% 闭合）。")
+                hb_rooms = unpaired
         except (AssertionError, ValueError, ArithmeticError, IndexError) as ex:
-            print(f"[提示] 内墙未配对，保留独立空间。{ex}")
+            print(f"[提示] 内墙切分未成功，保留逐室独立闭合实体。{ex}")
+            hb_rooms = unpaired
 
     if wwr > 0:
         for room in hb_rooms:
+            rh = float(room.user_data.get("height_m", height_m) or height_m)
             for f in room.faces:
                 if isinstance(f.type, Wall) and f.boundary_condition == bcs.outdoors:
-                    if f.geometry.area / height_m >= 0.8:
+                    if f.geometry.area / rh >= 0.8:
                         try:
                             f.apertures_by_ratio(wwr, 0.01)
                         except Exception:
@@ -786,33 +937,42 @@ def _export_gbxml(model, out_dir: Path, base_name: str) -> Optional[Path]:
     return xml_path
 
 
-def _write_csv(hb_rooms, out_path: Path, height_m: float) -> None:
+def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float = 150.0) -> None:
     from honeybee.boundarycondition import boundary_conditions as bcs
     from honeybee.facetype import Wall
 
     cols = [
         "floor", "room_id", "name", "area_m2", "height_m", "volume_m3",
-        "conditioned", "exterior_wall_m2", "window_m2",
+        "conditioned", "exterior_wall_m2", "window_m2", "exposure", "perimeter_hint",
     ]
     with out_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in hb_rooms:
+            rh = float(r.user_data.get("height_m", height_m) or height_m)
+            cond = bool(r.user_data.get("conditioned", True))
             ext_area = sum(
                 fc.geometry.area for fc in r.faces
                 if isinstance(fc.type, Wall) and fc.boundary_condition == bcs.outdoors
             )
             win_area = sum(ap.geometry.area for fc in r.faces for ap in fc.apertures)
+            hint = (
+                "建议切4.5m周边/核心区"
+                if (cond and r.floor_area >= core_min_area and ext_area > 0.1 and "(Core)" not in r.display_name and "(Perim-" not in r.display_name)
+                else ""
+            )
             w.writerow({
                 "floor": r.user_data.get("floor", "F1"),
                 "room_id": r.identifier,
                 "name": r.display_name,
                 "area_m2": round(r.floor_area, 2),
-                "height_m": round(height_m, 2),
+                "height_m": round(rh, 2),
                 "volume_m3": round(r.volume, 2),
-                "conditioned": "Yes" if r.user_data.get("conditioned", True) else "No",
+                "conditioned": "Yes" if cond else "No",
                 "exterior_wall_m2": round(ext_area, 2),
                 "window_m2": round(win_area, 2),
+                "exposure": _room_exposure(r),
+                "perimeter_hint": hint,
             })
 
 
@@ -877,8 +1037,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--bridge-layer", default="HEADER,OPENING,DOOR,WIN,门,窗")
     ap.add_argument("--label-layer", default="", help="留空则搜索所有非杂项图层文字")
     ap.add_argument("--units", choices=["auto", "mm", "cm", "m", "in", "ft"], default="auto")
-    ap.add_argument("--height", type=float, help="层高 (m)，默认沿用编辑图层高或 3.0")
+    ap.add_argument("--height", type=str, default=None, help="层高 (m)，支持单值 3.6 或按层逗号分隔 4.5,3.6,3.6")
     ap.add_argument("--wwr", type=float, default=0, help="外墙窗墙比 (0-0.9)")
+    ap.add_argument("--split-core", action="store_true", help="将大面积空调空间自动切分为核心区 + 周边区")
+    ap.add_argument("--core-depth", type=float, default=4.5, help="周边区进深 (m)，默认 4.5")
+    ap.add_argument("--core-min-area", type=float, default=150.0, help="触发周边/核心区切分的最小面积 (m²)")
     ap.add_argument("--snap-wall-mm", type=float, help="模式 A 墙缝吸附上限 (mm)，默认 250，编辑图默认 0")
     ap.add_argument("--close-mm", type=float, default=500.0, help="模式 B 封门洞半径 (mm)")
     ap.add_argument("--min-area", type=float, default=1.0, help="最小房间面积 (m²)")
@@ -897,8 +1060,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root.destroy()
         if not a.dxf:
             return 0
-    if not ((a.height is None or 0 < a.height < 100) and 0 <= a.wwr <= .9):
-        ap.error("请核对层高和窗墙比")
+    heights: Optional[List[float]] = None
+    if a.height is not None:
+        try:
+            heights = _parse_heights(a.height)
+        except ValueError as ex:
+            ap.error(str(ex))
+    if not (0 <= a.wwr <= .9):
+        ap.error("请核对窗墙比")
 
     first = Path(a.dxf[0]).resolve()
     base_name = first.stem if len(a.dxf) == 1 else f"{first.stem}_multi"
@@ -932,19 +1101,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             continue
         saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
         editing = bool(saved_height) or ("_edit_rooms" in dxf_path.stem.lower() and "IES_ROOMS" in doc.layers)
-        if a.height is None:
+        if heights is None:
             try:
                 saved = float(saved_height) if len(a.dxf) == 1 and saved_height else 0
             except ValueError:
                 saved = 0
             if 0 < saved < 100:
-                a.height = saved
+                heights = [saved]
                 print(f"[编辑图] 沿用层高 {saved:g} 米。")
             else:
-                height = input("层高（米），按回车使用 3.0：").strip() if a.desktop else ""
-                a.height = float(height or 3)
-                if not 0 < a.height < 100:
-                    ap.error("请核对层高")
+                raw_h = input("层高（米，可逗号分隔如 4.5,3.6），按回车使用 3.0：").strip() if a.desktop else ""
+                try:
+                    heights = _parse_heights(raw_h or "3.0")
+                except ValueError as ex:
+                    ap.error(str(ex))
+        cur_height = _floor_height(heights, fidx - 1)
         unit, scale, unit_src = _detect_units(doc, a.units)
         if a.desktop and a.units == "auto" and not unit_src.startswith("$INSUNITS"):
             prompt = input(f"未标单位，推测 {unit}。回车接受或输入 mm / cm / m / in / ft：").strip().lower()
@@ -980,7 +1151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if mode in ("auto", "rooms"):
             try:
                 snap = a.snap_wall_mm if a.snap_wall_mm is not None else (0 if editing else 250)
-                floor_rooms = _extract_mode_a(entities,room_keys,label_keys,scale,a.height,
+                floor_rooms = _extract_mode_a(entities,room_keys,label_keys,scale,cur_height,
                                               a.min_area,snap,fidx)
             except (GEOSException,ValueError,ArithmeticError) as ex:
                 print(f"[提示] 闭合线有误，保留底图。{ex}")
@@ -995,7 +1166,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            if re.fullmatch(r"(?:A[-_])?(?:COLUMN|COL|柱|结构柱|构造柱)",e.dxf.layer,re.I)
                            for line in _entity_to_lines(e)]
                 floor_rooms = _extract_mode_b(walls + columns if walls else [], openings, labels, scale, fidx,
-                                               a.height, a.close_mm, a.min_area)
+                                               cur_height, a.close_mm, a.min_area)
             except (ValueError,ArithmeticError,GEOSException) as ex:
                 print(f"[提示] 自动围合失败，已保留底图。{ex}")
         for room in floor_rooms:
@@ -1020,7 +1191,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_rooms.append(rp)
         if mode == "walls":
             try:
-                draft = _write_editable(underlay_path, all_rooms[start:], a.height)
+                draft = _write_editable(underlay_path, all_rooms[start:], cur_height)
                 print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框")
                 notes.append("打开 " + draft.name + "，删错框、补漏框，保存后把这份图拖回桌面工具。")
             except (OSError, ValueError, ezdxf.DXFError) as ex:
@@ -1036,7 +1207,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("  2. 在可编辑图的 IES_ROOMS 层用 BO 或 PL 补闭合框，保存后重跑。")
         return 0
 
-    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, a.height, a.wwr)
+    # Recompute consistent per-floor z_m and height_m across all collected floors
+    # (supports both single multi-layer DXF with IES_F1/IES_F2 and multiple DXF files).
+    floor_indices = sorted({rp.floor_idx for rp in all_rooms})
+    pos_map = {fi: pos for pos, fi in enumerate(floor_indices)}
+    for rp in all_rooms:
+        pos = pos_map[rp.floor_idx]
+        rp.height_m = _floor_height(heights or [3.0], pos)
+        rp.z_m = _floor_z(heights or [3.0], pos)
+
+    if a.split_core:
+        before_n = len(all_rooms)
+        all_rooms = _split_perimeter_core(all_rooms, depth_m=a.core_depth, min_area_m2=a.core_min_area)
+        if len(all_rooms) != before_n:
+            print(f"[分区] 周边/核心区切分（进深 {a.core_depth:g}m）：{before_n} -> {len(all_rooms)} 个空间")
+
+    default_h = heights[0] if heights else 3.0
+    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, a.wwr)
     if model is None or not hb_rooms:
         print("[错误] 未能生成有效 3D 模型。")
         return 1
@@ -1053,7 +1240,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[提示] gbXML 导出跳过（.gem 不受影响）: {ex}")
 
     csv_path = out_dir / f"{base_name}_rooms.csv"
-    _write_csv(hb_rooms, csv_path, a.height)
+    _write_csv(hb_rooms, csv_path, default_h, core_min_area=a.core_min_area)
+    params_path = out_dir / f"{base_name}_params.csv"
+    try:
+        import room_params
+        room_params.generate_params(csv_path, params_path)
+    except Exception as ex:
+        print(f"[提示] 参数初表生成跳过（.gem 不受影响）: {ex}")
+        params_path = None
     png_path = out_dir / f"{base_name}_preview.png"
     if a.preview:
         _write_preview_png(hb_rooms, png_path, base_name)
@@ -1077,6 +1271,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if xml_path:
         print(f"  [gbXML 备用]  {xml_path}")
     print(f"  [房间面积清单]   {csv_path}")
+    if params_path and params_path.exists():
+        print(f"  [用途/热区/照明新风表] {params_path}")
     if a.preview:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:
