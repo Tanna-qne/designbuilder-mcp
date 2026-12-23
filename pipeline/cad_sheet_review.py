@@ -9,6 +9,7 @@ import tempfile
 
 import flow  # Initialize project imports.
 import cad_auto
+import cad_underlays as underlays
 import cad_t3_text
 import cad_mainland_review as cn
 import cad_proxy_check as proxy
@@ -259,11 +260,21 @@ def inspect_sheet(doc, scale, output, root=None, original=None):
     if info['blocked']:
         result['skipped']=proxy.guidance(info)
         return result
+    result['underlays'] = []
+    if not result['views'] and not result.get('skipped'):
+        for candidate in underlays.proposed(model, labels, result, scale):
+            if candidate['kind'] == 'floor':
+                candidate['floor'] = PLAN.fullmatch(candidate['title'])['floor']
+                result['views'].append(candidate)
+            else:
+                result['underlays'].append(candidate)
     name_views(result['views'],building_stamps(labels,borders))
     references={}
     multi=any(v.get('building') for v in result['views'])
-    for num,v in enumerate(result['views'],1):
-        if v['ambiguous'] or num>40:
+    copies = {}
+    prior_bases = []
+    for num,v in enumerate(result['views'] + result['underlays'],1):
+        if v.get('ambiguous') or num>40:
             v['skipped']='ambiguous' if v['ambiguous'] else 'limit'
             continue
         data=cn.extract(model,labels,v['bounds'],scale,auto_mixed=True)
@@ -272,19 +283,40 @@ def inspect_sheet(doc, scale, output, root=None, original=None):
                 or len(data['lines'])>6000):
             v['skipped']='crop_or_geometry'
             continue
-        # A translation from a different building is not a storey registration.
-        group=v.get('building') or (f'unassigned-{num}' if multi else 'single')
-        reference=references.get(group)
-        if reference is None:
-            references[group]=(data,num)
-            transform=dict(offset_m=[0.,0.],reference=num,verified=False)
+        detached = 'floor' not in v
+        if v.get('source') == 'wall_group' and not underlays.corroborated(data):
+            v['skipped']='missing_wall_or_opening_support'
+            continue
+        if detached:
+            # Unidentified / multidisciplinary regions are never used for registration.
+            transform = None
+            identity = (v['title'], v['frame'], underlays.signature(data))
+            if identity in copies:
+                v.update(skipped='duplicate_geometry', same_as=copies[identity])
+                continue
+            copies[identity] = num
+            # Flag close templates for review. Similar floors need not be duplicates.
+            for index, previous in prior_bases:
+                overlap = register(data,previous,scale)
+                if overlap and overlap['wall_match'] >= .90:
+                    v['similar_base'] = dict(index=index,wall_match=overlap['wall_match'])
+                    break
+            prior_bases.append((result['underlays'].index(v)+1, data))
         else:
-            transform=register(data,reference[0],scale)
-            if transform:
-                transform['reference']=reference[1]
-        v['registration']=transform
+            # A translation from a different building is not a storey registration.
+            group=v.get('building') or (f'unassigned-{num}' if multi else 'single')
+            reference=references.get(group)
+            if reference is None:
+                references[group]=(data,num)
+                transform=dict(offset_m=[0.,0.],reference=num,verified=False)
+            else:
+                transform=register(data,reference[0],scale)
+                if transform:
+                    transform['reference']=reference[1]
+            v['registration']=transform
         offset=transform['offset_m'] if transform else [0.,0.]
-        v['file']=f'view-{num:02d}.dxf'
+        stem = ('base' if detached else 'view') + f'-{num:02d}'
+        v['file']=stem+'.dxf'
         write_view(output/v['file'],data,offset)
         if root:
             report=cg.compare(data,scale,root,('rgp',),max_segments=1800)
@@ -293,13 +325,13 @@ def inspect_sheet(doc, scale, output, root=None, original=None):
                 check=cn.spatial.review(data,scale,report,v['bounds'])
                 v['single_label']=trial['named']
                 from cad_room_preview import preview
-                v['image']=f'view-{num:02d}.svg'
+                v['image']=stem+'.svg'
                 reviewed=preview(output/v['image'],data,trial,check)
                 check['label_review']=reviewed
                 v['supplemental']=sum(m['status'] in ('paired_leaf','supported_face') for m in reviewed)
                 v['supported']=sum(m['status']!='review' for m in reviewed)
                 v['pending']=[m['name'] for m in reviewed if m['status']=='review']
-                v['analysis']=f'view-{num:02d}.json'
+                v['analysis']=stem+'.json'
                 (output/v['analysis']).write_text(json.dumps(dict(view=v,data=data,trial=trial,
                     spatial=check),ensure_ascii=False,allow_nan=False),encoding='utf8')
     return result
@@ -322,8 +354,13 @@ def run(path, dest, scale, root=None):
     (out/'sheets.json').write_text(json.dumps(report,ensure_ascii=False,allow_nan=False,indent=1),encoding='utf8')
     rows=[]
     gallery=[]
-    for v in report['views']:
+    extra = report.get('underlays', [])
+    for v in report['views'] + extra:
         title=escape((v['building']+' 號樓 · ' if v.get('building') else '') + v['title'])
+        if 'floor' not in v:
+            title = '底圖 ' + str(extra.index(v)+1) + ' · ' + title
+            if v.get('similar_base'):
+                title += f"（與底圖 {v['similar_base']['index']} 牆線相似）"
         inferred=v.get('counts',{}).get('inferred_windows',0)
         if v.get('image'):
             pending='、'.join(v['pending']) or '無'
@@ -334,13 +371,16 @@ def run(path, dest, scale, root=None):
         reg=v.get('registration') or {}
         match=f"{reg['wall_match']:.1%}" if 'wall_match' in reg else ('基準' if reg else '未對齊')
         method='圖簽' if v.get('source')=='frame_stamp' else '圖名'
+        if v.get('source') == 'wall_group':
+            method = '牆線分區'
         rows.append(f"<tr><td>{title}（{method}）</td><td>{inferred}</td><td>{v['anchors']}</td><td>{match}</td>"
                     f"<td>{v.get('single_label','—')}</td><td>{v.get('supplemental','—')}</td><td>{v.get('supported','—')}</td><td>{link}</td></tr>")
     (out/'index.html').write_text(
         '<!doctype html><meta charset="utf-8"><title>CAD 樓層複核</title>'
         '<style>body{font:17px/1.7 sans-serif;color:#17384a;margin:5%}td,th{padding:8px 15px;border-bottom:1px solid #ccd}</style>'
         f"<h1>{escape(path.stem)} · 樓層複核</h1><p>{escape(report.get('skipped',''))}</p>"
-        f"<p>圖框 {len(report['frames'])} 個，樓層候選 {len(rows)} 張。<a href='sheets.json'>檢查紀錄</a></p>"
+        f"<p>圖框 {len(report['frames'])} 個，樓層候選 {len(report['views'])} 張，獨立底圖輸出 {sum('file' in v for v in extra)} 張。<a href='sheets.json'>檢查紀錄</a></p>"
+        '<p>獨立底圖僅供核對，可能來自機電圖或同層不同版本，不予疊樓或累計面積。</p>'
         f"<p>從原圖配回 {report['text_recovery']['restored']} 個房名標籤（全圖）。"
         '初篩合計只計有單一房名且邊界有依據的候選。補回的空間另存於分析紀錄，未更改原始輪廓。</p>'
         '<p>DXF 只含選區內提取的直線、房名及候選平移，單位為米。可能漏掉曲線、樓梯及外牆。'

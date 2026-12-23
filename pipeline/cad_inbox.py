@@ -58,6 +58,14 @@ def summarize(report):
     views = [v for v in report['views'] if v.get('file')]
     if info['blocked']:
         return '待轉 T3', report['skipped']
+    bases = [v for v in report.get('underlays',[]) if v.get('file')]
+    if not views and bases:
+        return '已提取局部底圖', (f'找到 {len(bases)} 塊有牆線和門窗的底圖。'
+                           '樓層或專業版本尚待核實，已排除在疊樓和面積統計之外。')
+    if not views and report.get('discovery'):
+        scan = report['discovery']
+        return '需檢查圖面', (f"可讀房名 {scan['room_tags']} 個，牆線分區 {scan['wall_groups']} 塊。"
+                           "未找到同時符合圖面和幾何條件的區域。")
     if not views:
         return '需檢查圖面', '沒有可安全拆出的平面。請核對圖名、單位及牆線。'
     walls = sum(v['counts'].get('wall_segments', 0) for v in views)
@@ -69,6 +77,8 @@ def summarize(report):
         msg += f'已分析 {len(checked)} 張，{rooms} 個房名標籤，{valid} 個有邊界支持。'
     else:
         msg += '未取得房間分析。'
+    if bases:
+        msg += f'另有 {len(bases)} 塊獨立底圖未計入。'
     if info['state'] == 'partial_proxy':
         msg += '仍有代理物件，可能缺線。'
     recovered = sum(v.get('supplemental',0) for v in checked)
@@ -160,7 +170,7 @@ class Inbox:
                 if peer:
                     with (Path(tmp) / peer.name).open('rb') as f:
                         key += '+' + hashlib.file_digest(f,'sha256').hexdigest()
-                key = 'sheets-v3-' + key
+                key = 'sheets-v4-' + key
                 row = self.rows.get(key, {})
                 if row.get('ok') and Path(row['page']).is_file():
                     if path.name not in row['names']:
@@ -193,7 +203,7 @@ class Inbox:
         for key,row in sorted(self.rows.items(),key=lambda pair: pair[1]['time'],reverse=True):
             page = Path(row['page']).relative_to(self.root).as_posix()
             title = '查看報告' if row['ok'] else '查看紀錄'
-            group = old if not key.startswith('sheets-v3-') or shown.issuperset(row['names']) else cards
+            group = old if not key.startswith('sheets-v4-') or shown.issuperset(row['names']) else cards
             shown.update(row['names'])
             group.append(f'<article><small>{escape(row["time"])}</small>'
                          f'<h2>{escape(" · ".join(row["names"]))}</h2>'
