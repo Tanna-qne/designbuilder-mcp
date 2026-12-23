@@ -65,7 +65,8 @@ def read(path,config,dest,notes):
             raise ValueError("DWG 需要已配置的本机 DBMCP_DWG2DXF，或先转成 DXF")
         converted=dest/"converted.dxf"
         try:
-            run=subprocess.run([exe,"-o",converted,path.resolve()],cwd=dest,capture_output=True,timeout=90)
+            run=subprocess.run([exe,"-o",converted,path.resolve()],cwd=dest,capture_output=True,timeout=90,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired as exc:
             raise ValueError("DWG 转换超时，需先离线另存 DXF") from exc
         if run.returncode or not converted.is_file():
