@@ -239,6 +239,13 @@ def load(path,dest,project,config):
     drawing=dest/"drawing"
     drawing.mkdir(exist_ok=True)
     source,doc=read(path,config,drawing,notes)
+    import cad_proxy_check
+    proxy = cad_proxy_check.inspect(doc)
+    if proxy['state'] != 'no_wall_proxy_detected':
+        message = cad_proxy_check.guidance(proxy)
+        if proxy['blocked'] and not any(config.get(k) for k in ('wall','layer_roles')):
+            raise cad_proxy_check.MissingWallGeometry(message)
+        notes.append(message)
     if not config:
         texts=[clean(e.plain_text()).lower() for e in doc.modelspace()
                if e.dxftype() in ("TEXT","MTEXT")]

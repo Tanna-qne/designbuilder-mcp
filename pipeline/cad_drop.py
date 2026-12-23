@@ -8,6 +8,7 @@ import tempfile
 import webbrowser
 
 import flow
+from cad_proxy_check import MissingWallGeometry
 
 
 def build(source, output, height=3.0, dxf=None, decisions=None):
@@ -31,6 +32,8 @@ def main():
     parser.add_argument("--mapping",type=Path,help="DXF layer settings (JSON)")
     parser.add_argument("--decisions",type=Path,help="reviewed spreadsheet")
     parser.add_argument("--no-open",action="store_true")
+    parser.add_argument("--sheets",action="store_true",help="Separate plan candidates for review only")
+    parser.add_argument("--graph-root",type=Path,help="Optional verified CAD2Graph checkout for --sheets")
     args = parser.parse_args()
     if not args.drawing:
         from tkinter import Tk, filedialog
@@ -40,6 +43,21 @@ def main():
         root.destroy()
         if not args.drawing:
             return 0
+    if args.sheets:
+        from cad_sheet_review import run
+        if args.mapping or args.decisions:
+            parser.error("--sheets does not apply mappings or review decisions")
+        try:
+            page = run(args.drawing,args.out,args.scale,args.graph_root)
+        except (ValueError,RuntimeError,OSError) as exc:
+            print("未完成拆圖。",exc,file=sys.stderr)
+            return 1
+        print(page)
+        if not args.no_open:
+            webbrowser.open(page.resolve().as_uri())
+        return 0
+    if args.graph_root:
+        parser.error("--graph-root requires --sheets")
     opts = {}
     try:
         opts = json.loads(args.mapping.read_text(encoding="utf-8-sig")) if args.mapping else {}
@@ -63,6 +81,12 @@ def main():
                 return 0
             opts["scale"] = value
             dest = build(args.drawing,args.out,args.height,opts,args.decisions)
+    except MissingWallGeometry as exc:
+        if not args.no_open:
+            from tkinter import messagebox
+            messagebox.showwarning("圖紙需轉換", str(exc))
+        print("未生成草模。",exc,file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError) as exc:
         if not args.no_open and not args.mapping and not args.decisions and args.scale is None and not opts:
             from cad_rescue import try_review
