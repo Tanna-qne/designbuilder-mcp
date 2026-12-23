@@ -127,6 +127,70 @@ def door_cuts(data, meta, runs):
     return doors
 
 
+def paired_leaves(data, meta, runs):
+    """Only bridge a double door if opposite jambs carry matching drawn leaves."""
+    leaves = []
+    for x,y,u,v,kind,tag in data['lines']:
+        if kind == 'other' and tag == 'door':
+            leaf = LineString([graph.project(meta,x,y),graph.project(meta,u,v)])
+            if .42 <= leaf.length <= 1.25:
+                leaves.append(leaf)
+    tree = STRtree(leaves)
+    cuts = []
+    for (axis,h), spans in runs.items():
+        for (_,a),(b,_) in zip(spans,spans[1:]):
+            if not .95 <= b-a <= 2.5:
+                continue
+            gap = LineString([wf.xy(axis,h,t) for t in (a,b)])
+            def at_jamb(point):
+                for i in tree.query(point,predicate='dwithin',distance=.18):
+                    leaf = leaves[i]
+                    p,q = sorted(leaf.coords,key=lambda t: abs(t[1-axis]-h))
+                    if (abs(p[axis]-q[axis]) <= .02 and Point(p).distance(point) <= .18
+                            and abs(p[axis]-point.coords[0][axis]) < .06):
+                        yield p[1-axis],q[1-axis]-p[1-axis]
+            first,last = gap.boundary.geoms
+            left,right = list(at_jamb(first)),list(at_jamb(last))
+            if not (1 <= len(left) <= 4 and 1 <= len(right) <= 4):
+                continue
+            if any(abs(p-q)<.03 and u*v>0 and abs(u-v)<.05 and
+                   abs(abs(u+v)-(b-a))<.08 for p,u in left for q,v in right):
+                cuts.append(gap)
+    return cuts
+
+
+def recover_faces(rooms, retained, labels, support, doors, paired):
+    """Supplement the RGP result with disjoint faces, without moving its edges."""
+    keep = [Polygon(r['ring'],r.get('holes',[])) for r in rooms if r['id'] in retained]
+    if not labels or not support or not doors and not paired:
+        return []
+    used = STRtree(keep)
+    names = STRtree([p for p,_ in labels])
+    openings = doors + paired
+    gates = STRtree(openings)
+    faces = polygonize_full(unary_union(support+paired))[0]
+    added = []
+    for face in faces.geoms:
+        if (not face.is_valid or face.interiors or not 2 <= face.area <= 500
+                or face.area < .80*face.envelope.area):
+            continue
+        ids = names.query(face,predicate='covers')
+        if len(ids)!=1 or not face.contains(labels[ids[0]][0]):
+            continue
+        if any(face.intersection(keep[j]).area>1e-6 for j in used.query(face)):
+            continue
+        links = [int(i) for i in gates.query(face.boundary,predicate='intersects')
+                 if face.boundary.intersection(openings[i]).length >= .9*openings[i].length]
+        if not links:
+            continue
+        p,name = labels[ids[0]]
+        added.append(dict(ring=list(face.exterior.coords),area=round(face.area,4),
+                          labels=[name],label_xy=list(p.coords[0]),review_only=True,
+                          evidence='paired_leaf' if any(i>=len(doors) for i in links)
+                          else 'supported_face',door_edges=[list(openings[i].coords) for i in links]))
+    return added
+
+
 def screen(rooms, support):
     """Quarantine unsupported cuts, including those separating adjacent faces."""
     held = []
@@ -312,7 +376,9 @@ def review(data, scale, report, bounds=None):
     strips = corridors(usable,doors,support,groups)
     shell = outline(faces,labels,clip,strips,strokes(raw))
     evidence = edge.evaluate(data,meta,groups,support,rooms,strips,shell)
-    return dict(out,held=held,repetitive_runs=repetitive_runs(raw),suspect_splits=suspect_splits(rooms,held),
+    paired = paired_leaves(data,meta,raw)
+    extra = recover_faces(rooms,{r['id'] for r in usable},labels,support,doors,paired)
+    return dict(out,supplemental=extra,held=held,repetitive_runs=repetitive_runs(raw),suspect_splits=suspect_splits(rooms,held),
                 retained_ids=[r['id'] for r in usable],diagnostics=check,
                 door_edges=[list(g.coords) for g in doors],
                 corridors=strips,

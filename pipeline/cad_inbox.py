@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from cad_t3_text import original_path
+
 PIPELINE = Path(__file__).resolve().parent
 TYPES = {'.dwg', '.dxf'}
 
@@ -45,7 +47,10 @@ def exclusive(path):
 
 def stamp(path):
     st = path.stat()
-    return st.st_size, st.st_mtime_ns, st.st_ino
+    peer = original_path(path)
+    sibling = peer.stat() if peer else None
+    return (st.st_size, st.st_mtime_ns, st.st_ino,
+            (sibling.st_size,sibling.st_mtime_ns,sibling.st_ino) if sibling else None)
 
 
 def summarize(report):
@@ -59,13 +64,16 @@ def summarize(report):
     msg = f'{len(views)} 張選區，{walls} 條候選牆線段。'
     checked = [v for v in views if 'supported' in v]
     if checked:
-        rooms = sum(v['single_label'] for v in checked)
+        rooms = sum(v.get('anchors',v['single_label']) for v in checked)
         valid = sum(v['supported'] for v in checked)
-        msg += f'已分析 {len(checked)} 張，{rooms} 個單房名候選，{valid} 個有邊界支持。'
+        msg += f'已分析 {len(checked)} 張，{rooms} 個房名標籤，{valid} 個有邊界支持。'
     else:
         msg += '未取得房間分析。'
     if info['state'] == 'partial_proxy':
         msg += '仍有代理物件，可能缺線。'
+    recovered = sum(v.get('supplemental',0) for v in checked)
+    if recovered:
+        msg += f'其中 {recovered} 個由門洞與封閉牆線補回。'
     return '已拆圖，待複核', msg
 
 
@@ -142,10 +150,17 @@ class Inbox:
             with tempfile.TemporaryDirectory(prefix='cad-inbox-') as tmp:
                 source = Path(tmp) / path.name
                 shutil.copyfile(path, source)
+                peer = original_path(path)
+                if peer:
+                    shutil.copyfile(peer, Path(tmp) / peer.name)
                 if stamp(path) != sig or source.stat().st_size != sig[0]:
                     return False
                 with source.open('rb') as f:
                     key = hashlib.file_digest(f, 'sha256').hexdigest() + path.suffix.lower()
+                if peer:
+                    with (Path(tmp) / peer.name).open('rb') as f:
+                        key += '+' + hashlib.file_digest(f,'sha256').hexdigest()
+                key = 'sheets-v2-' + key
                 row = self.rows.get(key, {})
                 if row.get('ok') and Path(row['page']).is_file():
                     if path.name not in row['names']:
@@ -173,10 +188,14 @@ class Inbox:
 
     def dashboard(self, state):
         cards = []
-        for row in sorted(self.rows.values(), key=lambda v: v['time'], reverse=True):
+        old = []
+        shown = set()
+        for key,row in sorted(self.rows.items(),key=lambda pair: pair[1]['time'],reverse=True):
             page = Path(row['page']).relative_to(self.root).as_posix()
             title = '查看報告' if row['ok'] else '查看紀錄'
-            cards.append(f'<article><small>{escape(row["time"])}</small>'
+            group = old if not key.startswith('sheets-v2-') or shown.issuperset(row['names']) else cards
+            shown.update(row['names'])
+            group.append(f'<article><small>{escape(row["time"])}</small>'
                          f'<h2>{escape(" · ".join(row["names"]))}</h2>'
                          f'<strong>{escape(row["status"])}</strong>'
                          f'<p>{escape(row["detail"])}</p><a href="{escape(page)}">{title} →</a></article>')
@@ -193,8 +212,8 @@ a,strong{{color:#016755}}header b{{color:#91f1cc}}a{{font-weight:700}}
 <h1>CAD 收圖箱</h1><b>{escape(state)}</b>
 <p>把毫米製 DWG 或 DXF 放在這一層。只讀取原圖，不掃描子資料夾。結果僅供複核。</p></header>
 <p>每 10 秒刷新。分析中請稍候。若監聽停止或長時間沒有更新，請雙擊「啟動監聽」。
-遇到天正缺線會保留診斷，等候一般圖元或 T3 副本。這裡不會扣轉檔額度。</p>
-{''.join(cards) or '<article>等待第一張圖紙</article>'}</html>"""
+天正原圖和副本請放在同一層，例如「學校.dwg」與「學校_t3.dwg」。工具會自動配對，不會代為轉 T3 或扣額度。</p>
+{''.join(cards) or '<article>等待第一張圖紙</article>'}<details><summary>過去版本的紀錄</summary>{''.join(old)}</details></html>"""
         publish(self.root / '查看結果.html', page)
 
 

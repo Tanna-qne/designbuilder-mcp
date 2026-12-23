@@ -9,6 +9,7 @@ import tempfile
 
 import flow  # Initialize project imports.
 import cad_auto
+import cad_t3_text
 import cad_mainland_review as cn
 import cad_proxy_check as proxy
 
@@ -129,6 +130,36 @@ def locate(labels, borders, scale):
     return dict(titles=titles,views=sorted(views,key=lambda v:(round(v['caption'][0]*scale/10),-v['caption'][1])))
 
 
+def stamp_views(result, labels, borders, scale):
+    """Allow one bottom-strip floor stamp in an otherwise unclaimed frame."""
+    if result.get('skipped'):
+        return
+    titles = result['titles']
+    views = result['views']
+    stamped = [t for t in titles if t['stamp'] and t['kind']=='floor' and t['frame'] is not None]
+    if len(stamped)>100:
+        return
+    for t in stamped:
+        number = t['frame']
+        a,b,c,d = borders[number]
+        if t['y']>b+.20*(d-b) or not .10 <= t['height']*scale <= 2:
+            continue
+        if sum(q['frame']==number for q in titles)!=1:
+            continue
+        floor = PLAN.fullmatch(t['title'])['floor']
+        if sum(PLAN.fullmatch(q['title'])['floor']==floor for q in stamped)>1:
+            continue
+        if any(v['floor']==floor or (min(c,v['bounds'][2])>max(a,v['bounds'][0])
+               and min(d,v['bounds'][3])>max(b,v['bounds'][1])) for v in views):
+            continue
+        pts = [(x,y) for name,x,y,_,_ in labels if a<x<c and b<y<d and cn.ROOM.fullmatch(name)]
+        if len(set(pts))<3 or any(y<=t['y'] for x,y in pts):
+            continue
+        views.append(dict(title=t['title'],bounds=list(borders[number]),frame=number,
+                          anchors=len(pts),caption=[t['x'],t['y']],floor=floor,
+                          ambiguous=False,source='frame_stamp'))
+
+
 def register(data, reference, scale):
     """Estimate a translation from room names and verify it against wall endpoints."""
     def anchors(row):
@@ -177,14 +208,18 @@ def write_view(path, data, offset):
     doc.saveas(path)
 
 
-def inspect_sheet(doc, scale, output, root=None):
+def inspect_sheet(doc, scale, output, root=None, original=None):
     """Index the entire sheet. Local geometry recovery is optional and never certifies a floor."""
     import cad2graph_review as cg
     model=doc.modelspace()
     labels=list(cn.texts(model))
     borders=frames(model)
     info=proxy.inspect(doc)
+    recovery = (cad_t3_text.recover(labels,original,cn.ROOM,scale)
+                if original and not info['blocked'] else dict(status='not_paired',restored=0))
     result=locate(labels,borders,scale)
+    result['text_recovery'] = recovery
+    stamp_views(result,labels,borders,scale)
     result.update(review_only=True,ready_3d=False,scale=scale,frames=borders,compatibility=info)
     if info['blocked']:
         result['skipped']=proxy.guidance(info)
@@ -217,8 +252,13 @@ def inspect_sheet(doc, scale, output, root=None):
             if trial is not None:
                 check=cn.spatial.review(data,scale,report,v['bounds'])
                 v['single_label']=trial['named']
-                v['supported']=sum(r['id'] in check.get('retained_ids',[]) and len(r['labels'])==1
-                                   for r in trial['rooms'])
+                from cad_room_preview import preview
+                v['image']=f'view-{num:02d}.svg'
+                reviewed=preview(output/v['image'],data,trial,check)
+                check['label_review']=reviewed
+                v['supplemental']=sum(m['status'] in ('paired_leaf','supported_face') for m in reviewed)
+                v['supported']=sum(m['status']!='review' for m in reviewed)
+                v['pending']=[m['name'] for m in reviewed if m['status']=='review']
                 v['analysis']=f'view-{num:02d}.json'
                 (output/v['analysis']).write_text(json.dumps(dict(view=v,data=data,trial=trial,
                     spatial=check),ensure_ascii=False,allow_nan=False),encoding='utf8')
@@ -237,23 +277,33 @@ def run(path, dest, scale, root=None):
     with tempfile.TemporaryDirectory() as tmp:
         _,doc=cad_auto.read(path,{},Path(tmp),notes)
         out=Path(tempfile.mkdtemp(prefix='sheets-',dir=dest))
-        report=inspect_sheet(doc,scale,out,root)
+        report=inspect_sheet(doc,scale,out,root,cad_t3_text.original_path(path))
     report['notes']=notes
     (out/'sheets.json').write_text(json.dumps(report,ensure_ascii=False,allow_nan=False,indent=1),encoding='utf8')
     rows=[]
+    gallery=[]
     for v in report['views']:
+        if v.get('image'):
+            pending='、'.join(v['pending']) or '無'
+            gallery.append(f"<h3>{escape(v['title'])}</h3><p>待核房名　{escape(pending)}</p>"
+                           f"<img style='width:100%;max-width:1500px' src='{v['image']}' alt='平面初篩'>"
+                           f"<p><a href='{v['analysis']}'>本層分析紀錄</a></p>")
         link=f'<a href="{v["file"]}">DXF</a>' if 'file' in v else escape(v.get('skipped','待核'))
         reg=v.get('registration') or {}
         match=f"{reg['wall_match']:.1%}" if 'wall_match' in reg else ('基準' if reg else '未對齊')
-        rows.append(f"<tr><td>{escape(v['title'])}</td><td>{v['anchors']}</td><td>{match}</td>"
-                    f"<td>{v.get('single_label','—')}</td><td>{v.get('supported','—')}</td><td>{link}</td></tr>")
+        method='圖簽' if v.get('source')=='frame_stamp' else '圖名'
+        rows.append(f"<tr><td>{escape(v['title'])}（{method}）</td><td>{v['anchors']}</td><td>{match}</td>"
+                    f"<td>{v.get('single_label','—')}</td><td>{v.get('supplemental','—')}</td><td>{v.get('supported','—')}</td><td>{link}</td></tr>")
     (out/'index.html').write_text(
         '<!doctype html><meta charset="utf-8"><title>CAD 樓層複核</title>'
         '<style>body{font:17px/1.7 sans-serif;color:#17384a;margin:5%}td,th{padding:8px 15px;border-bottom:1px solid #ccd}</style>'
         f"<h1>{escape(path.stem)} · 樓層複核</h1><p>{escape(report.get('skipped',''))}</p>"
         f"<p>圖框 {len(report['frames'])} 個，樓層候選 {len(rows)} 張。<a href='sheets.json'>檢查紀錄</a></p>"
+        f"<p>從原圖配回 {report['text_recovery']['restored']} 個房名標籤（全圖）。"
+        '初篩合計只計有單一房名且邊界有依據的候選。補回的空間另存於分析紀錄，未更改原始輪廓。</p>'
         '<p>DXF 只含選區內提取的直線、房名及候選平移，單位為米。可能漏掉曲線、樓梯及外牆。'
         '端點重合率不等於準確率。未驗收層高、朝向或完整性。</p>'
-        '<table><tr><th>圖名</th><th>房名</th><th>端點重合</th><th>單房名區</th><th>邊界有支持</th><th>複核</th></tr>'
-        +''.join(rows)+'</table>',encoding='utf8')
+        '<table><tr><th>圖名</th><th>房名</th><th>端點重合</th><th>原始單房名區</th><th>補回</th><th>初篩合計</th><th>複核</th></tr>'
+        +''.join(rows)+'</table><p>綠色為原有候選，黃色為牆線和門洞補回的候選。紅字待查。'
+        '只核對可辨認的房名，未覆蓋所有樓梯、走廊與無名空間。</p>'+''.join(gallery),encoding='utf8')
     return out/'index.html'
