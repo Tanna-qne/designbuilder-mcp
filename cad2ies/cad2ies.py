@@ -106,6 +106,46 @@ def _floor_z(heights: Sequence[float], floor_pos: int) -> float:
     return sum(_floor_height(heights, i) for i in range(floor_pos))
 
 
+def _parse_wwr(raw: str | float | None) -> dict[str, float]:
+    """Parse --wwr: single float (e.g. 0.25) or directional map (N:0.2,S:0.4,E:0.3,W:0.3)."""
+    if raw is None:
+        return {"*": 0.0}
+    s = str(raw).strip()
+    if not s:
+        return {"*": 0.0}
+    if ":" not in s:
+        val = float(s)
+        if not 0.0 <= val <= 0.9:
+            raise ValueError(f"窗墙比必须在 0–0.9 之间: {s}")
+        return {"*": val}
+    mapping: dict[str, float] = {}
+    for item in s.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"分朝向窗墙比格式应为 N:0.2,S:0.4，无法解析: {item}")
+        k, v = item.split(":", 1)
+        key = k.strip().upper()
+        val = float(v.strip())
+        if key not in {"*", "N", "NE", "E", "SE", "S", "SW", "W", "NW"}:
+            raise ValueError(f"未知朝向: {k}")
+        if not 0.0 <= val <= 0.9:
+            raise ValueError(f"窗墙比必须在 0–0.9 之间: {item}")
+        mapping[key] = val
+    return mapping or {"*": 0.0}
+
+
+def _wwr_for_dir(wwr_map: dict[str, float], direction: str) -> float:
+    d = direction.upper()
+    if d in wwr_map:
+        return wwr_map[d]
+    fallback = {"NE": "N", "NW": "N", "SE": "S", "SW": "S"}.get(d)
+    if fallback and fallback in wwr_map:
+        return wwr_map[fallback]
+    return wwr_map.get("*", 0.0)
+
+
 def _cardinal_dir(nx: float, ny: float) -> str:
     import math
     ang = (math.degrees(math.atan2(nx, ny)) + 360.0) % 360.0
@@ -812,7 +852,7 @@ def _build_honeybee_model(
     rooms: List[RoomPoly],
     model_name: str,
     height_m: float,
-    wwr: float,
+    wwr: float | dict[str, float],
 ):
     from honeybee.boundarycondition import boundary_conditions as bcs
     from honeybee.facetype import Wall
@@ -902,14 +942,17 @@ def _build_honeybee_model(
             print(f"[提示] 内墙切分未成功，保留逐室独立闭合实体。{ex}")
             hb_rooms = unpaired
 
-    if wwr > 0:
+    wwr_map = wwr if isinstance(wwr, dict) else {"*": float(wwr)}
+    if any(v > 0 for v in wwr_map.values()):
         for room in hb_rooms:
             rh = float(room.user_data.get("height_m", height_m) or height_m)
             for f in room.faces:
                 if isinstance(f.type, Wall) and f.boundary_condition == bcs.outdoors:
-                    if f.geometry.area / rh >= 0.8:
+                    n = f.geometry.normal
+                    ratio = _wwr_for_dir(wwr_map, _cardinal_dir(n.x, n.y))
+                    if ratio > 0 and f.geometry.area / rh >= 0.8:
                         try:
-                            f.apertures_by_ratio(wwr, 0.01)
+                            f.apertures_by_ratio(ratio, 0.01)
                         except Exception:
                             pass
 
@@ -1038,7 +1081,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--label-layer", default="", help="留空则搜索所有非杂项图层文字")
     ap.add_argument("--units", choices=["auto", "mm", "cm", "m", "in", "ft"], default="auto")
     ap.add_argument("--height", type=str, default=None, help="层高 (m)，支持单值 3.6 或按层逗号分隔 4.5,3.6,3.6")
-    ap.add_argument("--wwr", type=float, default=0, help="外墙窗墙比 (0-0.9)")
+    ap.add_argument("--wwr", type=str, default="0", help="外墙窗墙比，支持单值 0.25 或分朝向 N:0.2,S:0.4,E:0.3,W:0.3")
     ap.add_argument("--split-core", action="store_true", help="将大面积空调空间自动切分为核心区 + 周边区")
     ap.add_argument("--core-depth", type=float, default=4.5, help="周边区进深 (m)，默认 4.5")
     ap.add_argument("--core-min-area", type=float, default=150.0, help="触发周边/核心区切分的最小面积 (m²)")
@@ -1066,8 +1109,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             heights = _parse_heights(a.height)
         except ValueError as ex:
             ap.error(str(ex))
-    if not (0 <= a.wwr <= .9):
-        ap.error("请核对窗墙比")
+    try:
+        wwr_map = _parse_wwr(a.wwr)
+    except ValueError as ex:
+        ap.error(str(ex))
 
     first = Path(a.dxf[0]).resolve()
     base_name = first.stem if len(a.dxf) == 1 else f"{first.stem}_multi"
@@ -1223,7 +1268,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[分区] 周边/核心区切分（进深 {a.core_depth:g}m）：{before_n} -> {len(all_rooms)} 个空间")
 
     default_h = heights[0] if heights else 3.0
-    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, a.wwr)
+    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, wwr_map)
     if model is None or not hb_rooms:
         print("[错误] 未能生成有效 3D 模型。")
         return 1
@@ -1242,12 +1287,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     csv_path = out_dir / f"{base_name}_rooms.csv"
     _write_csv(hb_rooms, csv_path, default_h, core_min_area=a.core_min_area)
     params_path = out_dir / f"{base_name}_params.csv"
+    params_xlsx = out_dir / f"{base_name}_params.xlsx"
     try:
         import room_params
-        room_params.generate_params(csv_path, params_path)
+        stats = room_params.generate_params(csv_path, params_path)
+        params_xlsx = Path(stats["out_xlsx"]) if stats.get("out_xlsx") else None
     except Exception as ex:
         print(f"[提示] 参数初表生成跳过（.gem 不受影响）: {ex}")
         params_path = None
+        params_xlsx = None
     png_path = out_dir / f"{base_name}_preview.png"
     if a.preview:
         _write_preview_png(hb_rooms, png_path, base_name)
@@ -1273,6 +1321,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  [房间面积清单]   {csv_path}")
     if params_path and params_path.exists():
         print(f"  [用途/热区/照明新风表] {params_path}")
+    if params_xlsx and params_xlsx.exists():
+        print(f"  [动态公式 Excel 表]   {params_xlsx}")
     if a.preview:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:

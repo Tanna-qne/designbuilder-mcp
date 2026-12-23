@@ -4,3 +4,4 @@ honeybee-energy
 honeybee-ies
 honeybee-openstudio
 matplotlib
+openpyxl

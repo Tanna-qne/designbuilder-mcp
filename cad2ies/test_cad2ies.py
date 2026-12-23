@@ -314,6 +314,111 @@ def test_7_room_params():
     print(f"OK T7: classified {stats['classified']}/{stats['rooms']}, zones={stats['zones']}, math verified")
 
 
+def test_8_directional_wwr():
+    print("\n=== TEST 8: Directional WWR (--wwr N:0.1,S:0.4,E:0.2,W:0.2) ===")
+    d = OUT / "t8"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "dir_wwr.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    doc.layers.add("IES_ROOMS")
+    doc.layers.add("TEXT")
+    _add_rect(msp, 0, 0, 10000, 10000, "IES_ROOMS")
+    _add_text(msp, "开放办公区", 5000, 5000, "TEXT")
+    doc.saveas(dxf)
+
+    out = d / "res"
+    _run([str(dxf), "--out", str(out), "--height", "3.5", "--wwr", "N:0.1,S:0.4,E:0.2,W:0.2"])
+    gem_model = model_from_ies(str(out / "dir_wwr.gem"))
+    assert len(gem_model.rooms) == 1
+    rm = gem_model.rooms[0]
+    by_dir = {}
+    for fc in rm.faces:
+        if fc.type.name == "Wall":
+            n = fc.geometry.normal
+            if n.y > 0.9:
+                by_dir["N"] = sum(ap.geometry.area for ap in fc.apertures)
+            elif n.y < -0.9:
+                by_dir["S"] = sum(ap.geometry.area for ap in fc.apertures)
+            elif n.x > 0.9:
+                by_dir["E"] = sum(ap.geometry.area for ap in fc.apertures)
+            elif n.x < -0.9:
+                by_dir["W"] = sum(ap.geometry.area for ap in fc.apertures)
+    assert by_dir["S"] > by_dir["E"] > by_dir["N"] > 0, f"Unexpected directional WWR areas: {by_dir}"
+    assert abs(by_dir["S"] / by_dir["N"] - 4.0) < 0.25, f"Expected S~4xN, got {by_dir}"
+    print(f"OK T8: window areas m2 = { {k: round(v,2) for k,v in by_dir.items()} }")
+
+
+def test_9_params_xlsx():
+    print("\n=== TEST 9: room_params.py live-formula Excel export ===")
+    import openpyxl
+    sys.path.insert(0, str(HERE))
+    import room_params
+
+    d = OUT / "t9"
+    d.mkdir(parents=True, exist_ok=True)
+    rooms_csv = d / "r.csv"
+    rooms_csv.write_text(
+        "floor,room_id,name,area_m2,height_m,volume_m3,conditioned,exterior_wall_m2,window_m2,exposure,perimeter_hint\n"
+        "F1,RM000001,开放办公区,200,3.6,720,Yes,40,12,S,建议切4.5m周边/核心区\n"
+        "F1,RM000002,小隔间,12,3.6,43.2,Yes,0,0,Core,\n",
+        encoding="utf-8-sig",
+    )
+    out_csv = d / "r_params.csv"
+    stats = room_params.generate_params(rooms_csv, out_csv)
+    xlsx = Path(stats["out_xlsx"])
+    assert xlsx.exists() and xlsx.stat().st_size > 1000
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    assert wb.sheetnames == ["Rooms", "Tables_90_1_62_1", "Zone_Summary"], wb.sheetnames
+    ws = wb["Rooms"]
+    assert str(ws["E2"].value).startswith("=ROUND(D2*10.7639"), f"Expected area_ft2 formula: {ws['E2'].value}"
+    assert str(ws["L2"].value).startswith("=IF("), f"Expected LPD lookup formula: {ws['L2'].value}"
+    assert str(ws["D4"].value).startswith("=SUM("), f"Expected TOTAL SUM formula: {ws['D4'].value}"
+    # Unmatched row 3 should have warning fill
+    assert ws["A3"].fill.fgColor.rgb.endswith("FCE4D6"), f"Expected warn fill on row 3, got {ws['A3'].fill.fgColor.rgb}"
+    print(f"OK T9: xlsx sheets={wb.sheetnames}, formulas & highlight verified")
+
+
+def test_10_check_tools():
+    print("\n=== TEST 10: check_tools.py uvalue + loads ===")
+    sys.path.insert(0, str(HERE))
+    import check_tools
+
+    d = OUT / "t10"
+    d.mkdir(parents=True, exist_ok=True)
+    # 20mm plaster + 200mm aerated concrete + 50mm rock wool + 20mm plaster
+    # R = 0.13 + 0.04 + 0.02/0.93 + 0.20/0.22 + 0.05/0.042 + 0.02/0.93 = 2.3125 -> U = 0.432
+    layers_csv = d / "layers.csv"
+    layers_csv.write_text(
+        "construction,element_type,material,thickness_mm,conductivity_w_mk\n"
+        "ExtWall_1,wall,水泥砂浆,20,\n"
+        "ExtWall_1,wall,加气混凝土,200,\n"
+        "ExtWall_1,wall,岩棉,50,\n"
+        "ExtWall_1,wall,水泥砂浆,20,\n",
+        encoding="utf-8-sig",
+    )
+    ures = check_tools.compute_uvalues(layers_csv, d / "u.csv")
+    assert len(ures) == 1
+    assert abs(float(ures[0]["u_w_m2k"]) - 0.432) < 0.01, f"Unexpected U: {ures[0]}"
+
+    loads_csv = d / "loads.csv"
+    loads_csv.write_text(
+        "room_id,name,area_m2,conditioned,cooling_kw,heating_kw\n"
+        "RM01,正常办公室,100,Yes,12,8\n"
+        "RM02,漏设模板房间,50,Yes,0,0\n"
+        "RM03,过热房间,20,Yes,7,2\n"
+        "RM04,车库,40,No,0,0\n",
+        encoding="utf-8-sig",
+    )
+    lres = check_tools.check_loads(loads_csv, cool_max=220, heat_max=180, out_csv=d / "lc.csv")
+    flagged_names = {r["name"]: r["flags"] for r in lres["flagged"]}
+    assert "漏设模板房间" in flagged_names and "ZERO_COOLING" in flagged_names["漏设模板房间"]
+    assert "过热房间" in flagged_names and "HIGH_COOLING" in flagged_names["过热房间"]
+    assert "车库" not in flagged_names and "正常办公室" not in flagged_names
+    print(f"OK T10: U={ures[0]['u_w_m2k']} W/m2K, flagged={flagged_names}")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -324,4 +429,7 @@ if __name__ == "__main__":
     test_5_slanted_wall_two_floor()
     test_6_split_core()
     test_7_room_params()
+    test_8_directional_wwr()
+    test_9_params_xlsx()
+    test_10_check_tools()
     print("\nALL TESTS PASSED")

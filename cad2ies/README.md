@@ -9,7 +9,7 @@
 | 项目名_clean_underlay.dxf | 同原点、米制，三个内容层为墙线、门窗、房名 |
 | 项目名.xml | gbXML 备用几何 |
 | 项目名_rooms.csv | 楼层、空间编号、房名、建模面积、主朝向与大开间切分提示 |
-| 项目名_params.csv | **自动生成的用途/热区建议 + ASHRAE 90.1 照明限值 & 62.1 新风量表** |
+| 项目名_params.csv / .xlsx | **用途/热区建议 + ASHRAE 90.1 照明限值 & 62.1 新风量表（`.xlsx` 带动态公式、标红未匹配行、3 个分页）** |
 
 **第一次用，先让工具画框。**
 
@@ -42,7 +42,14 @@
 # 大面积空调房间自动切 4.5m 周边区 + 核心区
 .venv\Scripts\python.exe cad2ies.py plan.dxf --height 3.6 --split-core
 
-# 填入项目指定版本的规范系数后，单独重算用途/热区/照明/新风表
+# 分朝向窗墙比（也支持单值 0.25）
+.venv\Scripts\python.exe cad2ies.py plan.dxf --height 3.6 --wwr N:0.2,S:0.4,E:0.3,W:0.3
+
+# 墙体材料层算 U 值 / 逐室冷热负荷异常自检（标出 0 W/m² 和过高房间）
+.venv\Scripts\python.exe check_tools.py uvalue layers.csv --out uvalues.csv
+.venv\Scripts\python.exe check_tools.py loads loads.csv --out loads_check.csv
+
+# 填入项目指定版本的规范系数后，单独重算用途/热区/照明/新风表（CSV + 动态公式 Excel）
 .venv\Scripts\python.exe room_params.py 项目名_rooms.csv --ez 0.8
 ```
 

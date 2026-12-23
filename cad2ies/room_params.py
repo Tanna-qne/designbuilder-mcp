@@ -74,12 +74,170 @@ def _suggest_zone_id(
     return f"{floor}_{tag}_{_slug(exp)}"
 
 
+def _write_xlsx(
+    out_xlsx: Path,
+    out_rows: List[Dict[str, object]],
+    lpd_map: Dict[str, Dict[str, str]],
+    oa_map: Dict[str, Dict[str, str]],
+    ez: float,
+) -> Optional[Path]:
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        return None
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rooms"
+
+    # Sheet 2: Editable ASHRAE coefficient table
+    wt = wb.create_sheet("Tables_90_1_62_1")
+    t_cols = [
+        "space_type", "lpd_w_per_ft2", "rp_cfm_per_person",
+        "ra_cfm_per_ft2", "default_people_per_1000ft2", "source_note",
+    ]
+    header_fill = PatternFill("solid", fgColor="D9E1F2")
+    warn_fill = PatternFill("solid", fgColor="FCE4D6")
+    total_fill = PatternFill("solid", fgColor="F2F2F2")
+    bold_font = Font(bold=True)
+
+    wt.append(t_cols)
+    for col_i in range(1, len(t_cols) + 1):
+        c = wt.cell(row=1, column=col_i)
+        c.font = bold_font
+        c.fill = header_fill
+    all_types = list(dict.fromkeys(list(lpd_map.keys()) + list(oa_map.keys())))
+    for st in all_types:
+        lr = lpd_map.get(st, {})
+        orow = oa_map.get(st, {})
+        wt.append([
+            st,
+            _num(lr.get("lpd_w_per_ft2")),
+            _num(orow.get("rp_cfm_per_person")),
+            _num(orow.get("ra_cfm_per_ft2")),
+            _num(orow.get("default_people_per_1000ft2")),
+            lr.get("source_note") or orow.get("source_note") or "",
+        ])
+    t_last = max(2, len(all_types) + 1)
+    wt.freeze_panes = "A2"
+    wt.auto_filter.ref = f"A1:F{t_last}"
+    for i, w in enumerate([24, 15, 18, 15, 26, 36], start=1):
+        wt.column_dimensions[get_column_letter(i)].width = w
+
+    # Sheet 1: Rooms with live formulas
+    cols = [
+        "floor", "room_id", "name", "area_m2", "area_ft2",
+        "conditioned", "exposure", "zone_id", "perimeter_hint",
+        "space_type", "classified_by",
+        "lpd_w_ft2", "lpd_w_m2", "allowance_w", "installed_w", "lighting_ok",
+        "people", "people_from", "rp_cfm_p", "ra_cfm_ft2",
+        "vbz_cfm", "ez", "voz_cfm", "voz_l_s",
+    ]
+    ws.append(cols)
+    for col_i in range(1, len(cols) + 1):
+        c = ws.cell(row=1, column=col_i)
+        c.font = bold_font
+        c.fill = header_fill
+        c.alignment = Alignment(horizontal="center")
+
+    def _idx_expr(col_letter: str, row_num: int) -> str:
+        rng = f"Tables_90_1_62_1!${col_letter}$2:${col_letter}${t_last}"
+        keys = f"Tables_90_1_62_1!$A$2:$A${t_last}"
+        return f'IF(J{row_num}="","",IFERROR(IF(INDEX({rng},MATCH(J{row_num},{keys},0))="","",INDEX({rng},MATCH(J{row_num},{keys},0))),""))'
+
+    for offset, row in enumerate(out_rows, start=2):
+        r = offset
+        is_manual_people = row.get("people_from") == "manual" and row.get("people") != ""
+        dens_idx = _idx_expr("E", r)
+        people_cell = row["people"] if is_manual_people else f'=IF({dens_idx}="","",ROUND({dens_idx}*E{r}/1000,1))'
+        values = [
+            row["floor"],
+            row["room_id"],
+            row["name"],
+            row["area_m2"],
+            f"=ROUND(D{r}*10.7639,1)",
+            row["conditioned"],
+            row["exposure"],
+            row["zone_id"],
+            row["perimeter_hint"],
+            row["space_type"],
+            row["classified_by"],
+            f"={_idx_expr('B', r)}",
+            f'=IF(L{r}="","",ROUND(L{r}*10.7639,2))',
+            f'=IF(L{r}="","",ROUND(L{r}*E{r},0))',
+            row["installed_w"] if row["installed_w"] != "" else None,
+            f'=IF(OR(N{r}="",O{r}=""),"",IF(O{r}<=N{r},"YES","NO"))',
+            people_cell,
+            row["people_from"],
+            f"={_idx_expr('C', r)}",
+            f"={_idx_expr('D', r)}",
+            f'=IF(OR(Q{r}="",S{r}="",T{r}=""),"",ROUND(S{r}*Q{r}+T{r}*E{r},0))',
+            ez,
+            f'=IF(U{r}="","",ROUND(U{r}/V{r},0))',
+            f'=IF(W{r}="","",ROUND(W{r}*0.471947,1))',
+        ]
+        ws.append(values)
+        if not row["space_type"]:
+            for col_i in range(1, len(cols) + 1):
+                ws.cell(row=r, column=col_i).fill = warn_fill
+
+    last_r = len(out_rows) + 1
+    tot_r = last_r + 1
+    ws.cell(row=tot_r, column=3, value="TOTAL").font = bold_font
+    ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})" if out_rows else 0)
+    ws.cell(row=tot_r, column=5, value=f"=SUM(E2:E{last_r})" if out_rows else 0)
+    ws.cell(row=tot_r, column=14, value=f"=SUM(N2:N{last_r})" if out_rows else 0)
+    ws.cell(row=tot_r, column=15, value=f"=SUM(O2:O{last_r})" if out_rows else 0)
+    ws.cell(row=tot_r, column=23, value=f"=SUM(W2:W{last_r})" if out_rows else 0)
+    ws.cell(row=tot_r, column=24, value=f"=SUM(X2:X{last_r})" if out_rows else 0)
+    for col_i in range(1, len(cols) + 1):
+        c = ws.cell(row=tot_r, column=col_i)
+        c.font = bold_font
+        c.fill = total_fill
+
+    ws.freeze_panes = "D2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{max(1, last_r)}"
+    widths = [7, 12, 22, 10, 10, 11, 12, 26, 20, 20, 24, 10, 10, 12, 12, 11, 9, 14, 10, 10, 10, 6, 10, 10]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # Sheet 3: Zone summary
+    wz = wb.create_sheet("Zone_Summary")
+    z_cols = ["floor", "zone_id", "space_type", "exposure", "conditioned", "room_count", "area_m2"]
+    wz.append(z_cols)
+    for col_i in range(1, len(z_cols) + 1):
+        c = wz.cell(row=1, column=col_i)
+        c.font = bold_font
+        c.fill = header_fill
+    grouped: Dict[Tuple[str, str, str, str, str], List[float]] = {}
+    for row in out_rows:
+        key = (
+            str(row["floor"]), str(row["zone_id"]), str(row["space_type"]),
+            str(row["exposure"]), str(row["conditioned"]),
+        )
+        grouped.setdefault(key, []).append(float(row["area_m2"]))
+    for key in sorted(grouped.keys()):
+        areas = grouped[key]
+        wz.append([key[0], key[1], key[2], key[3], key[4], len(areas), round(sum(areas), 2)])
+    wz.freeze_panes = "A2"
+    wz.auto_filter.ref = f"A1:G{max(1, len(grouped) + 1)}"
+    for i, w in enumerate([8, 28, 22, 14, 12, 11, 12], start=1):
+        wz.column_dimensions[get_column_letter(i)].width = w
+
+    out_xlsx.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_xlsx)
+    return out_xlsx
+
+
 def generate_params(
     rooms_csv: Path | str,
     out_csv: Path | str,
     lpd_csv: Path | str | None = None,
     oa_csv: Path | str | None = None,
     ez: float = 0.8,
+    write_xlsx: bool = True,
 ) -> Dict[str, object]:
     rooms_path = Path(rooms_csv)
     out_path = Path(out_csv)
@@ -215,6 +373,14 @@ def generate_params(
             "voz_l_s": round(tot_voz_cfm * LS_PER_CFM, 1) if has_voz else "",
         })
 
+    out_xlsx_path: Optional[Path] = None
+    if write_xlsx:
+        xlsx_target = out_path.with_suffix(".xlsx")
+        try:
+            out_xlsx_path = _write_xlsx(xlsx_target, out_rows, lpd_map, oa_map, ez)
+        except Exception as ex:
+            print(f"[提示] Excel 生成跳过（CSV 不受影响）: {ex}")
+
     return {
         "rooms": len(out_rows),
         "classified": len(out_rows) - len(unmatched),
@@ -222,6 +388,7 @@ def generate_params(
         "zones": len(zones),
         "missing_tables": sorted(missing_tables),
         "out_csv": str(out_path),
+        "out_xlsx": str(out_xlsx_path) if out_xlsx_path else "",
     }
 
 
@@ -238,6 +405,8 @@ def main() -> int:
     out = Path(a.out).resolve() if a.out else inp.with_name(inp.stem.removesuffix("_rooms") + "_params.csv")
     stats = generate_params(inp, out, lpd_csv=a.lpd or None, oa_csv=a.oa or None, ez=a.ez)
     print(f"[参数表] {stats['rooms']} 间 | 已分类 {stats['classified']} 间 | 建议热区 {stats['zones']} 个 -> {out}")
+    if stats.get("out_xlsx"):
+        print(f"  [动态公式 Excel] {stats['out_xlsx']}")
     if stats["unmatched"]:
         print(f"  未匹配（可在 space_type 列手填）: {', '.join(stats['unmatched'][:15])}")
     if stats["missing_tables"]:
