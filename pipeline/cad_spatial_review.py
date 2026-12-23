@@ -9,6 +9,7 @@ from shapely.ops import polygonize_full, unary_union
 
 import cad_room_graph as graph
 import cad_wall_faces as wf
+import cad_edge_review as edge
 
 
 def mixed_name(layer):
@@ -170,7 +171,7 @@ def bounded(data, meta, raw, network):
     return doors, support, faces, dict(cuts=len(cuts.geoms),dangles=len(dangles.geoms),
                                        invalid=len(invalid.geoms))
 
-def corridors(rooms, doors, support):
+def door_rows(rooms, doors, support):
     """Pair inside/outside jambs and opposing rows. Ends of every strip remain open."""
     groups = defaultdict(list)
     shapes = [Polygon(r['ring'],r.get('holes',[])) for r in rooms]
@@ -205,6 +206,14 @@ def corridors(rooms, doors, support):
                 continue
             groups[axis,k,direction].append((t,rooms[i]['id'],list(twin.coords)))
 
+    return groups
+
+
+def corridors(rooms, doors, support, groups=None):
+    if groups is None:
+        groups = door_rows(rooms, doors, support)
+    index = STRtree([Polygon(r['ring'],r.get('holes',[])) for r in rooms])
+    walls = STRtree(support)
     result = []
     for (axis,lo,sign), left in groups.items():
         if sign != 1:
@@ -299,9 +308,12 @@ def review(data, scale, report, bounds=None):
     clip = None
     if bounds:
         clip = Polygon([graph.project(meta,x,y) for x,y in list(box(*bounds).exterior.coords)])
-    strips = corridors(usable,doors,support) if not trial['topology']['overlaps'] else []
+    groups = door_rows(usable,doors,support) if not trial['topology']['overlaps'] else {}
+    strips = corridors(usable,doors,support,groups)
+    shell = outline(faces,labels,clip,strips,strokes(raw))
+    evidence = edge.evaluate(data,meta,groups,support,rooms,strips,shell)
     return dict(out,held=held,repetitive_runs=repetitive_runs(raw),suspect_splits=suspect_splits(rooms,held),
                 retained_ids=[r['id'] for r in usable],diagnostics=check,
                 door_edges=[list(g.coords) for g in doors],
                 corridors=strips,
-                outline=outline(faces,labels,clip,strips,strokes(raw)))
+                outline=shell,edge_review=evidence)

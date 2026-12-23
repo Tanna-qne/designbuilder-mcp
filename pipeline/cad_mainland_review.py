@@ -7,6 +7,7 @@ from pathlib import Path
 import flow  # Initialize project imports.
 import cad_auto
 import cad_spatial_review as spatial
+from cad_edge_review import additional_lines
 
 
 TITLE = re.compile(r'^(?:第?[一二三四五六七八九十百0-9首底负地下]+[层楼]|[BFL]?\d+F)(?:建筑)?平面(?:布置)?图$')
@@ -141,6 +142,7 @@ def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=(),
         counts['wall_segments']+=len(kept)
         evidence.append(dict(layer=layer,total=len(rows),kept=len(kept),widths=widths))
     return dict(lines=lines,labels=names,arcs=arcs,scale=scale,counts=dict(counts),mixed=evidence,
+                edge_evidence=additional_lines(model,bounds),
                 review_only=True,notes=['局部取樣，未確認單位與圖面範圍'],incomplete={})
 
 def clusters(labels, scale):
