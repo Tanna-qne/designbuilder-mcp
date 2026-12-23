@@ -76,6 +76,8 @@ def process(source, dest):
             root = (dest/main['page']).parent
             obj = read(root/'project.json')
             result['audit'] = audit_draft(obj, read(root/'model/draft/geometry.json'))
+            from cad_mainland_review import assess_gross_fragments
+            result['draft_review'] = assess_gross_fragments(result['audit'])
     except Exception as ex:
         result['error_primary'] = str(ex)[:280]
     save(dest/'primary.json',result)
