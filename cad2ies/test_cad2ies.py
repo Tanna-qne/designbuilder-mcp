@@ -93,8 +93,8 @@ def test_1_mode_a_chinese_office():
     gem = out / "office_cn.gem"
     xml = out / "office_cn.xml"
     csvfile = out / "office_cn_rooms.csv"
-    png = out / "office_cn_preview.png"
-    for p in (gem, xml, csvfile, png):
+    underlay = out / "office_cn_clean_underlay.dxf"
+    for p in (gem, xml, csvfile, underlay):
         assert p.exists() and p.stat().st_size > 100, f"Missing/empty: {p}"
 
     gem_model = model_from_ies(str(gem))
@@ -124,8 +124,8 @@ def test_2_mode_a_two_floor():
 
     gem = out / "two_floor.gem"
     xml = out / "two_floor.xml"
-    png = out / "two_floor_preview.png"
-    for p in (gem, xml, png):
+    underlay = out / "two_floor_clean_underlay.dxf"
+    for p in (gem, xml, underlay):
         assert p.exists() and p.stat().st_size > 100, f"Missing/empty: {p}"
 
     gem_model = model_from_ies(str(gem))
@@ -150,8 +150,7 @@ def test_3_mode_b_real_dxf():
     gem = out / "floorplan.gem"
     xml = out / "floorplan.xml"
     underlay = out / "floorplan_clean_underlay.dxf"
-    png = out / "floorplan_preview.png"
-    for p in (gem, xml, underlay, png):
+    for p in (gem, xml, underlay):
         assert p.exists() and p.stat().st_size > 100, f"Missing/empty: {p}"
 
     gem_model = model_from_ies(str(gem))
