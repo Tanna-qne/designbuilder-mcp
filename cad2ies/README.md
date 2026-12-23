@@ -45,6 +45,9 @@
 # 分朝向窗墙比（也支持单值 0.25）
 .venv\Scripts\python.exe cad2ies.py plan.dxf --height 3.6 --wwr N:0.2,S:0.4,E:0.3,W:0.3
 
+# 若老版/英文版 IES VE 导入中文房名乱码，加 --ascii-gem（中文仍保留在 CSV/Excel）
+.venv\Scripts\python.exe cad2ies.py plan.dxf --height 3.6 --ascii-gem
+
 # 墙体材料层算 U 值 / 逐室冷热负荷异常自检（标出 0 W/m² 和过高房间）
 .venv\Scripts\python.exe check_tools.py uvalue layers.csv --out uvalues.csv
 .venv\Scripts\python.exe check_tools.py loads loads.csv --out loads_check.csv

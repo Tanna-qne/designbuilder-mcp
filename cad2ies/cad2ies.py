@@ -916,25 +916,50 @@ def _build_honeybee_model(
 
     if len(hb_rooms) > 1:
         unpaired = [r.duplicate() for r in hb_rooms]
-        def _gem_all_solid(rms) -> bool:
-            if not all(not r.check_solid(0.001, 1, False) for r in rms):
-                return False
+        unpaired_by_id = {r.identifier: r for r in unpaired}
+
+        def _gem_bad_ids(rms) -> Optional[set[str]]:
+            bad = {r.identifier for r in rms if r.check_solid(0.001, 1, False)}
+            if bad:
+                return bad
             try:
                 from honeybee_ies.writer import model_to_gem
                 from honeybee_ies.reader import model_from_gem
                 tmp_m = Model("check", [r.duplicate() for r in rms], units="Meters", tolerance=0.01, angle_tolerance=1)
                 gem_txt = model_to_gem(tmp_m, convert_room_ids=False)
                 rt = model_from_gem(gem_txt)
-                return len(rt.rooms) == len(rms) and all(not r.check_solid(0.01, 1, False) for r in rt.rooms)
+                if len(rt.rooms) != len(rms):
+                    return None
+                return {r.identifier for r in rt.rooms if r.check_solid(0.01, 1, False)}
             except Exception:
-                return False
+                return None
 
         try:
             paired = [r.duplicate() for r in hb_rooms]
             Room.intersect_adjacency(paired, 0.01)
             Room.solve_adjacency(paired, 0.01)
-            if _gem_all_solid(paired):
+            bad_ids = _gem_bad_ids(paired)
+            if bad_ids == set():
                 hb_rooms = paired
+            elif bad_ids and len(bad_ids) < len(paired):
+                mixed = []
+                for r in paired:
+                    if r.identifier in bad_ids:
+                        mixed.append(unpaired_by_id[r.identifier].duplicate())
+                    else:
+                        rc = r.duplicate()
+                        for fc in rc.faces:
+                            if fc.boundary_condition.name == "Surface":
+                                bco = fc.boundary_condition.boundary_condition_objects
+                                if bco and bco[-1] in bad_ids:
+                                    fc.boundary_condition = bcs.outdoors
+                        mixed.append(rc)
+                if _gem_bad_ids(mixed) == set():
+                    hb_rooms = mixed
+                    print(f"[提示] 仅对 {len(bad_ids)} 间不闭合空间回退为独立闭合实体，其余 {len(mixed)-len(bad_ids)} 间保留内墙配对。")
+                else:
+                    print("[提示] 斜墙配对后在 GEM 回读中存在不闭合空间，已自动回退为逐室独立闭合实体（保证 100% 闭合）。")
+                    hb_rooms = unpaired
             else:
                 print("[提示] 斜墙配对后在 GEM 回读中存在不闭合空间，已自动回退为逐室独立闭合实体（保证 100% 闭合）。")
                 hb_rooms = unpaired
@@ -962,12 +987,16 @@ def _build_honeybee_model(
     return model, hb_rooms
 
 
-def _export_gem(model, out_dir: Path, base_name: str) -> Optional[Path]:
+def _export_gem(model, out_dir: Path, base_name: str, ascii_gem: bool = False) -> Optional[Path]:
     from honeybee_ies.writer import model_to_gem
 
     # Use our own 8-character VE IDs. Deriving IDs from Chinese names can collide.
+    dup = model.duplicate()
+    if ascii_gem:
+        for r in dup.rooms:
+            r.display_name = r.identifier
     path = out_dir / f"{base_name}.gem"
-    path.write_text(model_to_gem(model.duplicate(), convert_room_ids=False), encoding="utf-8")
+    path.write_text(model_to_gem(dup, convert_room_ids=False), encoding="utf-8")
     return path
 
 
@@ -1082,6 +1111,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--units", choices=["auto", "mm", "cm", "m", "in", "ft"], default="auto")
     ap.add_argument("--height", type=str, default=None, help="层高 (m)，支持单值 3.6 或按层逗号分隔 4.5,3.6,3.6")
     ap.add_argument("--wwr", type=str, default="0", help="外墙窗墙比，支持单值 0.25 或分朝向 N:0.2,S:0.4,E:0.3,W:0.3")
+    ap.add_argument("--ascii-gem", action="store_true", help="GEM 内仅写 ASCII 编号（防止老版/英文版 IES VE 中文乱码），中文名仍保留在 CSV/Excel")
     ap.add_argument("--split-core", action="store_true", help="将大面积空调空间自动切分为核心区 + 周边区")
     ap.add_argument("--core-depth", type=float, default=4.5, help="周边区进深 (m)，默认 4.5")
     ap.add_argument("--core-min-area", type=float, default=150.0, help="触发周边/核心区切分的最小面积 (m²)")
@@ -1274,7 +1304,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     try:
-        gem_path = _export_gem(model, out_dir, base_name)
+        gem_path = _export_gem(model, out_dir, base_name, ascii_gem=a.ascii_gem)
     except Exception as ex:
         print(f"[提示] GEM 导出失败，继续生成备用文件。{ex}")
         gem_path = None

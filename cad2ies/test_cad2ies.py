@@ -419,6 +419,26 @@ def test_10_check_tools():
     print(f"OK T10: U={ures[0]['u_w_m2k']} W/m2K, flagged={flagged_names}")
 
 
+def test_11_ascii_gem():
+    print("\n=== TEST 11: --ascii-gem produces pure ASCII GEM while CSV keeps Chinese ===")
+    d = OUT / "t11"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "office_cn_ascii.dxf"
+    _make_chinese_office_dxf(dxf)
+    out = d / "res"
+    _run([str(dxf), "--out", str(out), "--height", "3.2", "--ascii-gem"])
+
+    gem = out / "office_cn_ascii.gem"
+    gem_txt = gem.read_text(encoding="utf-8")
+    non_ascii = [ch for ch in gem_txt if ord(ch) >= 128]
+    assert not non_ascii, f"Found non-ASCII chars in --ascii-gem output: {non_ascii[:10]}"
+    gm = model_from_ies(str(gem))
+    assert len(gm.rooms) == 6
+    rows = list(csv.DictReader((out / "office_cn_ascii_rooms.csv").open(encoding="utf-8-sig")))
+    assert {"开放办公区", "会议室", "茶水间"}.issubset({r["name"] for r in rows})
+    print(f"OK T11: pure ASCII GEM ({len(gm.rooms)} rooms), Chinese names preserved in CSV")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -432,4 +452,5 @@ if __name__ == "__main__":
     test_8_directional_wwr()
     test_9_params_xlsx()
     test_10_check_tools()
+    test_11_ascii_gem()
     print("\nALL TESTS PASSED")
