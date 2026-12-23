@@ -6,6 +6,7 @@ from pathlib import Path
 
 import flow  # Initialize project imports.
 import cad_auto
+import cad_spatial_review as spatial
 
 
 TITLE = re.compile(r'^(?:第?[一二三四五六七八九十百0-9首底负地下]+[层楼]|[BFL]?\d+F)(?:建筑)?平面(?:布置)?图$')
@@ -66,7 +67,7 @@ def views(labels):
     return result
 
 
-def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=()):
+def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=(), auto_mixed=False):
     """Collect local wall strokes and symbols. No claims about missing or clipped lines."""
     if scale<=0 or not isfinite(scale):
         raise ValueError('Invalid candidate scale')
@@ -115,14 +116,31 @@ def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=())
             else:
                 kind,tag='wall',layer
             lines.append([a.x,a.y,b.x,b.y,kind,tag])
+    mixed = {}
     for e in model:
         layer=e.dxf.layer
         role='column' if re.fullmatch(r'COLUMN|COL|柱|结构柱|构造柱',layer,re.I) else cad_auto.role(layer)
         # Explicit diagnostic override for linework only. Never expand dimension blocks.
         if not role and layer in mixed_wall_layers and e.dxftype() in ('LINE','LWPOLYLINE'):
             role='wall'
-        visit(e,layer,role,0)
-    return dict(lines=lines,labels=names,arcs=arcs,scale=scale,counts=dict(counts),
+        if (auto_mixed and not role and spatial.mixed_name(layer)
+                and e.dxftype() in ('LINE','LWPOLYLINE')):
+            start=len(lines)
+            visit(e,layer,'wall',0)
+            mixed.setdefault(layer,[]).extend(lines[start:])
+            counts['wall_segments']-=len(lines)-start
+            del lines[start:]
+        else:
+            visit(e,layer,role,0)
+    evidence=[]
+    for layer,rows in mixed.items():
+        if not rows:
+            continue
+        kept,widths=spatial.paired_strokes(rows,scale)
+        lines.extend(kept)
+        counts['wall_segments']+=len(kept)
+        evidence.append(dict(layer=layer,total=len(rows),kept=len(kept),widths=widths))
+    return dict(lines=lines,labels=names,arcs=arcs,scale=scale,counts=dict(counts),mixed=evidence,
                 review_only=True,notes=['局部取樣，未確認單位與圖面範圍'],incomplete={})
 
 def clusters(labels, scale):
@@ -172,7 +190,7 @@ def assess_gross_fragments(audit):
     return 'unverified'
 
 
-def analyse(doc, scale, root, mode='caption', limit=3, columns=True, mixed_wall_layers=()):
+def analyse(doc, scale, root, mode='caption', limit=3, columns=True, mixed_wall_layers=(), auto_mixed=False):
     from cad2graph_review import compare
     if not isfinite(scale) or scale<=0 or limit<1:
         raise ValueError('Positive scale and view limit required')
@@ -185,13 +203,14 @@ def analyse(doc, scale, root, mode='caption', limit=3, columns=True, mixed_wall_
              mode=mode,mixed_wall_layers=list(mixed_wall_layers),window_count=len(windows),views=[])
     for view in windows[:limit]:
         data=extract(model,labels,view['bounds'],scale,columns=columns,
-                     mixed_wall_layers=mixed_wall_layers)
-        row=dict(view=view,counts=data['counts'],anchors=len(data['labels']))
+                     mixed_wall_layers=mixed_wall_layers,auto_mixed=auto_mixed)
+        row=dict(view=view,counts=data['counts'],anchors=len(data['labels']),mixed=data['mixed'])
         out['views'].append(row)
         if len(data['lines'])>6000:
             row['skipped']='line_limit'
             continue
         row['report']=compare(data,scale,root,('rgp','cdt'),max_segments=1800)
+        row['spatial']=spatial.review(data,scale,row['report'],view['bounds'])
     return out
 
 
@@ -209,12 +228,14 @@ if __name__=='__main__':
     parser.add_argument('--no-columns',action='store_true')
     parser.add_argument('--mixed-wall-layer',action='append',default=[],
                         help='Review LINE and LWPOLYLINE strokes on an ignored layer by exact name')
+    parser.add_argument('--auto-mixed',action='store_true',
+                        help='Check contradictory wall and dimension layers for paired strokes')
     args=parser.parse_args()
     notes=[]
     with TemporaryDirectory() as tmp:
         _,doc=cad_auto.read(args.source,{},Path(tmp),notes)
         out=analyse(doc,args.scale,args.root,args.mode,args.limit,not args.no_columns,
-                    mixed_wall_layers=args.mixed_wall_layer)
+                    mixed_wall_layers=args.mixed_wall_layer,auto_mixed=args.auto_mixed)
         out['notes']=notes
         payload=json.dumps(out,ensure_ascii=False,allow_nan=False)
     with args.output.open('x',encoding='utf8') as f:
