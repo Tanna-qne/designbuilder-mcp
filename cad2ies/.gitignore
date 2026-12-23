@@ -1,0 +1,7 @@
+.venv/
+out/
+*_out/
+*_ies/
+test_out/
+__pycache__/
+*.pyc

@@ -1,0 +1,6 @@
+ezdxf
+shapely>=2.0
+honeybee-energy
+honeybee-ies
+honeybee-openstudio
+matplotlib
