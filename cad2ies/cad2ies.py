@@ -441,8 +441,15 @@ def _extract_mode_a(
 ) -> List[RoomPoly]:
     """Mode A: closed polylines on IES_ROOMS or multi-floor IES_F1 / IES_F2 ... layers."""
     floor_groups: dict[int, List[Polygon]] = {}
+    voids = []
+    draft_names = {}
     for e in entities:
         layer = e.dxf.layer
+        if layer.upper() == "IES_VOID":
+            hole = _entity_to_closed_poly(e)
+            if hole is not None:
+                voids.append(hole)
+            continue
         fnum = _parse_floor_layer(layer)
         if fnum is not None and layer.upper().startswith('IES'):
             poly = _entity_to_closed_poly(e)
@@ -452,6 +459,10 @@ def _extract_mode_a(
             poly = _entity_to_closed_poly(e)
             if poly is not None and poly.area * scale * scale >= min_area_m2:
                 floor_groups.setdefault(base_floor_idx, []).append(poly)
+                if e.has_xdata("CAD2IES"):
+                    for code, value in e.get_xdata("CAD2IES"):
+                        if code == 1000 and re.fullmatch(r"Room_\d+", value):
+                            draft_names[poly] = value
 
     if not floor_groups:
         return []
@@ -467,6 +478,13 @@ def _extract_mode_a(
     for fidx in sorted(floor_groups):
         labels = common + _collect_labels(text_by_floor[fidx],label_keys)
         raw_polys = floor_groups[fidx]
+        # A closed DXF polyline cannot itself encode an inner ring.
+        for hole in voids:
+            parents = [i for i,p in enumerate(raw_polys)
+                       if p.area > hole.area and p.contains(hole) and p.boundary.disjoint(hole)]
+            if parents:
+                i = min(parents, key=lambda j: raw_polys[j].area)
+                raw_polys[i] = raw_polys[i].difference(hole)
         floor_labels = []
         for word, pt in labels:
             match = re.match(r'^(?:F(\d+)|(\d+)F|(\d+)层)(?:\s|[-_])',word,re.I)
@@ -480,7 +498,8 @@ def _extract_mode_a(
         z_m = (fidx - 1) * height_m
         buf_draw = 0.15 / scale
         for i, (pd, pm, ra) in enumerate(zip(raw_polys, snapped_m, raw_areas), start=1):
-            name, hits = _pick_room_name(pd, floor_labels, buf_draw, f"Room_{i}")
+            fallback = draft_names.get(pd, f"Room_{i}")
+            name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback)
             results.append(
                 RoomPoly(
                     floor=f"F{fidx}",
@@ -535,6 +554,47 @@ def _write_clean_underlay(
 
     doc.saveas(out_path)
     return count, len(labels)
+
+
+def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float) -> Path:
+    """Add independently editable, already-snapped contours to a copy in metres."""
+    path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
+    # An explicit --out may point back at an earlier hand-edited draft.
+    if path.exists():
+        import time
+        path = path.with_stem(f"{path.stem}_{time.time_ns()}")
+    doc = ezdxf.readfile(underlay)
+    msp = doc.modelspace()
+    doc.ezdxf_metadata()["CAD2IES_HEIGHT_M"] = str(height_m)
+    doc.layers.get("01_WALLS").color = 8
+    doc.layers.get("02_OPENINGS").color = 4
+    doc.layers.get("03_ROOM_NAMES").color = 2
+    doc.layers.add("IES_ROOMS", color=3, lineweight=50)
+    if "CAD2IES" not in doc.appids:
+        doc.appids.add("CAD2IES")
+    doc.header["$CLAYER"] = "IES_ROOMS"
+    doc.header["$LWDISPLAY"] = 1
+    doc.styles.get("Standard").dxf.font = "msyh.ttc"
+    for room in rooms:
+        poly = room.polygon_m
+        frame = msp.add_lwpolyline(list(poly.exterior.coords)[:-1], close=True,
+                                   dxfattribs={"layer": "IES_ROOMS"})
+        # Keep unnamed rooms stable after reordering. Text added by the user wins.
+        if not room.labels:
+            frame.set_xdata("CAD2IES", [(1000, room.name)])
+        for ring in poly.interiors:
+            if "IES_VOID" not in doc.layers:
+                doc.layers.add("IES_VOID", color=6)
+            msp.add_lwpolyline(list(ring.coords)[:-1], close=True, dxfattribs={"layer": "IES_VOID"})
+    # Include the unrecognised part of the drawing in the initial view too.
+    points = [p for e in msp.query("LWPOLYLINE") for p in e.get_points("xy")]
+    if points:
+        xs, ys = zip(*points)
+        center = ((min(xs)+max(xs))/2, (min(ys)+max(ys))/2)
+        doc.set_modelspace_vport(height=1.2*max(max(ys)-min(ys), (max(xs)-min(xs))*.75, 1),
+                                 center=center)
+    doc.saveas(path)
+    return path
 
 
 def _linework(entities, wall_keys, bridge_keys):
@@ -817,9 +877,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--bridge-layer", default="HEADER,OPENING,DOOR,WIN,门,窗")
     ap.add_argument("--label-layer", default="", help="留空则搜索所有非杂项图层文字")
     ap.add_argument("--units", choices=["auto", "mm", "cm", "m", "in", "ft"], default="auto")
-    ap.add_argument("--height", type=float, default=3.0, help="层高 (m)")
+    ap.add_argument("--height", type=float, help="层高 (m)，默认沿用编辑图层高或 3.0")
     ap.add_argument("--wwr", type=float, default=0, help="外墙窗墙比 (0-0.9)")
-    ap.add_argument("--snap-wall-mm", type=float, default=250.0, help="模式 A 相邻房间墙缝吸附上限 (mm)")
+    ap.add_argument("--snap-wall-mm", type=float, help="模式 A 墙缝吸附上限 (mm)，默认 250，编辑图默认 0")
     ap.add_argument("--close-mm", type=float, default=500.0, help="模式 B 封门洞半径 (mm)")
     ap.add_argument("--min-area", type=float, default=1.0, help="最小房间面积 (m²)")
     ap.add_argument("--outdoor", default=r"DECK|PORCH|COVERED|BALCONY|TERRACE|阳台|露台|雨棚")
@@ -837,11 +897,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root.destroy()
         if not a.dxf:
             return 0
-    if a.desktop:
-        height = input("层高（米），按回车使用 3.0：").strip()
-        if height:
-            a.height = float(height)
-    if not (0 < a.height < 100 and 0 <= a.wwr <= .9):
+    if not ((a.height is None or 0 < a.height < 100) and 0 <= a.wwr <= .9):
         ap.error("请核对层高和窗墙比")
 
     first = Path(a.dxf[0]).resolve()
@@ -874,6 +930,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (ValueError, OSError, ezdxf.DXFError, subprocess.SubprocessError) as ex:
             print(f"[提示] {dxf_path.name} 读取失败，请另存为普通 DXF。{ex}")
             continue
+        saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
+        editing = bool(saved_height) or ("_edit_rooms" in dxf_path.stem.lower() and "IES_ROOMS" in doc.layers)
+        if a.height is None:
+            try:
+                saved = float(saved_height) if len(a.dxf) == 1 and saved_height else 0
+            except ValueError:
+                saved = 0
+            if 0 < saved < 100:
+                a.height = saved
+                print(f"[编辑图] 沿用层高 {saved:g} 米。")
+            else:
+                height = input("层高（米），按回车使用 3.0：").strip() if a.desktop else ""
+                a.height = float(height or 3)
+                if not 0 < a.height < 100:
+                    ap.error("请核对层高")
         unit, scale, unit_src = _detect_units(doc, a.units)
         if a.desktop and a.units == "auto" and not unit_src.startswith("$INSUNITS"):
             prompt = input(f"未标单位，推测 {unit}。回车接受或输入 mm / cm / m / in / ft：").strip().lower()
@@ -895,7 +966,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         coords = [line.bounds for line in walls + openings]
         local_origin = (min(t[0] for t in coords),min(t[1] for t in coords)) if coords else (0,0)
         if not clean_files:
-            shared_origin = tuple(k*scale for k in local_origin)
+            shared_origin = (0,0) if editing else tuple(k*scale for k in local_origin)
         origin = tuple(k/scale for k in shared_origin)
         underlay_path = out_dir / f"{dxf_path.stem}_clean_underlay.dxf"
         if underlay_path in clean_files:
@@ -903,12 +974,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ent_cnt,lbl_cnt = _write_clean_underlay(underlay_path,walls,openings,labels,scale,origin)
         clean_files.append(underlay_path)
         print(f"[底图] {underlay_path.name} · {len(walls)} 条墙线，{len(openings)} 条门窗线，{lbl_cnt} 个文字")
-        mode = a.mode
+        # Never regenerate deleted rooms, even when the user deleted the last frame.
+        mode = "rooms" if editing and a.mode == "auto" else a.mode
         floor_rooms = []
         if mode in ("auto", "rooms"):
             try:
+                snap = a.snap_wall_mm if a.snap_wall_mm is not None else (0 if editing else 250)
                 floor_rooms = _extract_mode_a(entities,room_keys,label_keys,scale,a.height,
-                                              a.min_area,a.snap_wall_mm,fidx)
+                                              a.min_area,snap,fidx)
             except (GEOSException,ValueError,ArithmeticError) as ex:
                 print(f"[提示] 闭合线有误，保留底图。{ex}")
             if floor_rooms:
@@ -925,7 +998,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                                a.height, a.close_mm, a.min_area)
             except (ValueError,ArithmeticError,GEOSException) as ex:
                 print(f"[提示] 自动围合失败，已保留底图。{ex}")
-            notes.append("按墙线估算房间，漏房或合并处请在 VE 补画。")
         for room in floor_rooms:
             room.polygon_m = translate(room.polygon_m, -shared_origin[0], -shared_origin[1])
 
@@ -938,6 +1010,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"[读取] {dxf_path.name} | 单位: {unit} ({unit_src}) | 模式: {mode} | 识别到 0 个房间")
 
+        start = len(all_rooms)
         for rp in floor_rooms:
             if mode == "walls" and a.outdoor and re.search(a.outdoor, rp.name, re.I):
                 skipped_outdoor.append(f"{rp.floor}:{rp.name}")
@@ -945,6 +1018,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if a.unconditioned and re.search(a.unconditioned, rp.name, re.I):
                 rp.conditioned = False
             all_rooms.append(rp)
+        if mode == "walls":
+            try:
+                draft = _write_editable(underlay_path, all_rooms[start:], a.height)
+                print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框")
+                notes.append("打开 " + draft.name + "，删错框、补漏框，保存后把这份图拖回桌面工具。")
+            except (OSError, ValueError, ezdxf.DXFError) as ex:
+                print(f"[提示] 可编辑图写入失败，继续导出模型。{ex}")
 
     if not clean_files:
         return 1
@@ -953,7 +1033,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.startfile(out_dir)
         print("\n[提示] 这次没有提取出 3D 房间，但精简底图已导出。建议：")
         print("  1. 用 IES VE 的 Attach DXF / ConstructDXF 导入上面的 _clean_underlay.dxf；或者")
-        print("  2. 在 CAD 里新建 IES_ROOMS 图层，用 BO 点出房间闭合线后重跑。")
+        print("  2. 在可编辑图的 IES_ROOMS 层用 BO 或 PL 补闭合框，保存后重跑。")
         return 0
 
     model, hb_rooms = _build_honeybee_model(all_rooms, base_name, a.height, a.wwr)
