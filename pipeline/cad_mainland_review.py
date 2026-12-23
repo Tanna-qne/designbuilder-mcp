@@ -69,6 +69,53 @@ def views(labels):
     return result
 
 
+def anonymous_glazing(lines, evidence, scale):
+    """Recognize exploded orthogonal windows on layer 0 only at two wall jambs."""
+    def axis_key(line):
+        x,y,u,v = (round(t*scale,3) for t in line[:4])
+        if y == v and x != u:
+            return (0,min(x,u),max(x,u),y)
+        if x == u and y != v:
+            return (1,min(y,v),max(y,v),x)
+
+    jambs = set()
+    for line in lines:
+        if line[4]=='wall' and re.search(r'WALL|墙|牆',line[5],re.I):
+            edge = axis_key(line)
+            if edge and .09 <= edge[2]-edge[1] <= .65:
+                jambs.add(edge)
+    refs = {}
+    tracks = {}
+    for line in evidence or []:
+        if line[5]!='0':
+            continue
+        edge = axis_key(line)
+        if edge:
+            refs[edge] = line
+            ax,a,b,h = edge
+            if .60 <= b-a <= 4.5:
+                tracks.setdefault((ax,a,b),set()).add(h)
+    confirmed = {}
+    openings = 0
+    for (ax,a,b),offsets in tracks.items():
+        positions = sorted(offsets)
+        for start in range(len(positions)-3):
+            low,p,q,high = positions[start:start+4]
+            depth = high-low
+            if not .09 <= depth <= .65 or depth*2 >= b-a:
+                continue
+            if max(abs((p-low)/depth-1/3),abs((q-low)/depth-2/3))>.04:
+                continue
+            ends = [(1-ax,low,high,t) for t in (a,b)]
+            if not all(e in refs and e in jambs for e in ends):
+                continue
+            for h in (low,p,q,high):
+                edge = (ax,a,b,h)
+                confirmed[edge] = [*refs[edge][:4],'other','window']
+            openings += 1
+    return list(confirmed.values()), openings
+
+
 def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=(), auto_mixed=False):
     """Collect local wall strokes and symbols. No claims about missing or clipped lines."""
     if scale<=0 or not isfinite(scale):
@@ -142,8 +189,15 @@ def extract(model, labels, bounds, scale, *, columns=True, mixed_wall_layers=(),
         lines.extend(kept)
         counts['wall_segments']+=len(kept)
         evidence.append(dict(layer=layer,total=len(rows),kept=len(kept),widths=widths))
+    reference=additional_lines(model,bounds)
+    if auto_mixed:
+        glazing,openings=anonymous_glazing(lines,reference,scale)
+        if openings:
+            lines.extend(glazing)
+            counts['inferred_windows']=openings
+            counts['window_segments']+=len(glazing)
     return dict(lines=lines,labels=names,arcs=arcs,scale=scale,counts=dict(counts),mixed=evidence,
-                edge_evidence=additional_lines(model,bounds),
+                edge_evidence=reference,
                 review_only=True,notes=['局部取樣，未確認單位與圖面範圍'],incomplete={})
 
 def clusters(labels, scale):

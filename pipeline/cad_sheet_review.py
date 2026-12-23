@@ -67,6 +67,45 @@ def category(name):
     return None
 
 
+BUILDING = re.compile(
+    r'^(?:第)?([A-Z]?\d{1,3}[A-Z]?|[A-Z]|[一二三四五六七八九十]+)'
+    r'(?:[#＃]|号楼|号|栋|幢|座)(宿舍楼?|教学楼|综合楼|办公楼|公寓楼?|住宅楼?|楼)?$',re.I)
+
+
+def building_stamps(labels,borders):
+    """One explicit building identifier in a frame's lower right title block."""
+    hits=defaultdict(set)
+    for text,x,y,h,_ in labels:
+        found=BUILDING.fullmatch(text)
+        if not found:
+            continue
+        for i,(a,b,c,d) in enumerate(borders):
+            if a+.72*(c-a)<x<c and b<y<b+.18*(d-b) and 0<h<.018*(d-b):
+                hits[i].add(found[1].upper())
+    return hits
+
+
+def name_views(views,buildings):
+    """Unknown or conflicting identities never rescue a repeated storey."""
+    for v in views:
+        ids=buildings.get(v['frame'],set())
+        if len(ids)==1:
+            v['building']=next(iter(ids))
+        v['ambiguous']=len(ids)>1
+    for v in views:
+        a,b,c,d=v['bounds']
+        for w in views:
+            if w is v:
+                continue
+            x,y,u,z=w['bounds']
+            overlap=min(c,u)>max(a,x) and min(d,z)>max(b,y)
+            duplicate=v['floor']==w['floor'] and (
+                not v.get('building') or v['building']==w.get('building'))
+            if duplicate or overlap:
+                v['ambiguous']=True
+                break
+
+
 def locate(labels, borders, scale):
     """Match room anchors to the nearest plausible caption below, never a sheet stamp."""
     if not isfinite(scale) or scale<=0:
@@ -122,11 +161,7 @@ def locate(labels, borders, scale):
             continue
         views.append(dict(title=t['title'],bounds=bounds,frame=t['frame'],anchors=len(group),
                           caption=[t['x'],t['y']],floor=PLAN.fullmatch(t['title'])['floor']))
-    for v in views:
-        a,b,c,d=v['bounds']
-        v['ambiguous']=any(w is not v and (v['floor']==w['floor'] or
-            (min(c,w['bounds'][2])>max(a,w['bounds'][0]) and
-             min(d,w['bounds'][3])>max(b,w['bounds'][1]))) for w in views)
+    name_views(views,building_stamps(labels,borders))
     return dict(titles=titles,views=sorted(views,key=lambda v:(round(v['caption'][0]*scale/10),-v['caption'][1])))
 
 
@@ -224,7 +259,9 @@ def inspect_sheet(doc, scale, output, root=None, original=None):
     if info['blocked']:
         result['skipped']=proxy.guidance(info)
         return result
-    reference=None
+    name_views(result['views'],building_stamps(labels,borders))
+    references={}
+    multi=any(v.get('building') for v in result['views'])
     for num,v in enumerate(result['views'],1):
         if v['ambiguous'] or num>40:
             v['skipped']='ambiguous' if v['ambiguous'] else 'limit'
@@ -235,8 +272,11 @@ def inspect_sheet(doc, scale, output, root=None, original=None):
                 or len(data['lines'])>6000):
             v['skipped']='crop_or_geometry'
             continue
+        # A translation from a different building is not a storey registration.
+        group=v.get('building') or (f'unassigned-{num}' if multi else 'single')
+        reference=references.get(group)
         if reference is None:
-            reference=(data,num)
+            references[group]=(data,num)
             transform=dict(offset_m=[0.,0.],reference=num,verified=False)
         else:
             transform=register(data,reference[0],scale)
@@ -283,16 +323,18 @@ def run(path, dest, scale, root=None):
     rows=[]
     gallery=[]
     for v in report['views']:
+        title=escape((v['building']+' 號樓 · ' if v.get('building') else '') + v['title'])
+        inferred=v.get('counts',{}).get('inferred_windows',0)
         if v.get('image'):
             pending='、'.join(v['pending']) or '無'
-            gallery.append(f"<h3>{escape(v['title'])}</h3><p>待核房名　{escape(pending)}</p>"
+            gallery.append(f"<h3>{title}</h3><p>待核房名　{escape(pending)}</p>"
                            f"<img style='width:100%;max-width:1500px' src='{v['image']}' alt='平面初篩'>"
                            f"<p><a href='{v['analysis']}'>本層分析紀錄</a></p>")
         link=f'<a href="{v["file"]}">DXF</a>' if 'file' in v else escape(v.get('skipped','待核'))
         reg=v.get('registration') or {}
         match=f"{reg['wall_match']:.1%}" if 'wall_match' in reg else ('基準' if reg else '未對齊')
         method='圖簽' if v.get('source')=='frame_stamp' else '圖名'
-        rows.append(f"<tr><td>{escape(v['title'])}（{method}）</td><td>{v['anchors']}</td><td>{match}</td>"
+        rows.append(f"<tr><td>{title}（{method}）</td><td>{inferred}</td><td>{v['anchors']}</td><td>{match}</td>"
                     f"<td>{v.get('single_label','—')}</td><td>{v.get('supplemental','—')}</td><td>{v.get('supported','—')}</td><td>{link}</td></tr>")
     (out/'index.html').write_text(
         '<!doctype html><meta charset="utf-8"><title>CAD 樓層複核</title>'
@@ -303,7 +345,7 @@ def run(path, dest, scale, root=None):
         '初篩合計只計有單一房名且邊界有依據的候選。補回的空間另存於分析紀錄，未更改原始輪廓。</p>'
         '<p>DXF 只含選區內提取的直線、房名及候選平移，單位為米。可能漏掉曲線、樓梯及外牆。'
         '端點重合率不等於準確率。未驗收層高、朝向或完整性。</p>'
-        '<table><tr><th>圖名</th><th>房名</th><th>端點重合</th><th>原始單房名區</th><th>補回</th><th>初篩合計</th><th>複核</th></tr>'
+        '<table><tr><th>圖名</th><th>推測窗組</th><th>房名</th><th>端點重合</th><th>原始單房名區</th><th>補回</th><th>初篩合計</th><th>複核</th></tr>'
         +''.join(rows)+'</table><p>綠色為原有候選，黃色為牆線和門洞補回的候選。紅字待查。'
         '只核對可辨認的房名，未覆蓋所有樓梯、走廊與無名空間。</p>'+''.join(gallery),encoding='utf8')
     return out/'index.html'

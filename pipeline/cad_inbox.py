@@ -160,7 +160,7 @@ class Inbox:
                 if peer:
                     with (Path(tmp) / peer.name).open('rb') as f:
                         key += '+' + hashlib.file_digest(f,'sha256').hexdigest()
-                key = 'sheets-v2-' + key
+                key = 'sheets-v3-' + key
                 row = self.rows.get(key, {})
                 if row.get('ok') and Path(row['page']).is_file():
                     if path.name not in row['names']:
@@ -193,7 +193,7 @@ class Inbox:
         for key,row in sorted(self.rows.items(),key=lambda pair: pair[1]['time'],reverse=True):
             page = Path(row['page']).relative_to(self.root).as_posix()
             title = '查看報告' if row['ok'] else '查看紀錄'
-            group = old if not key.startswith('sheets-v2-') or shown.issuperset(row['names']) else cards
+            group = old if not key.startswith('sheets-v3-') or shown.issuperset(row['names']) else cards
             shown.update(row['names'])
             group.append(f'<article><small>{escape(row["time"])}</small>'
                          f'<h2>{escape(" · ".join(row["names"]))}</h2>'
