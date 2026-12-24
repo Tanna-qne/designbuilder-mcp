@@ -13,8 +13,8 @@ import tempfile
 import subprocess
 import struct
 from math import floor, hypot, isfinite
-from collections import defaultdict
-from shapely import STRtree
+from collections import Counter, defaultdict
+from shapely import STRtree, from_wkb
 from shapely.errors import GEOSException
 from shapely.affinity import translate
 from shapely.geometry import box
@@ -61,7 +61,7 @@ SKIP_TEXT_PATTERNS = [
     re.compile(r"平面图|详图|剖面图|立面图|余同|门洞|窗洞|图号|设计院|不锈钢|消火栓|洗手盆|自购|配电箱|[0-9]+床$|[，。；]|^注[:：]"),
     re.compile(r"^[\d'\"′″\s×xX*.,\-+±/()]+$"),  # pure numbers / dims like 13'8 x 14'
     re.compile(r"^[+-±]?\d+\.\d{2,3}$"),  # elevations like ±0.000, 3.600
-    re.compile(r"^[MCJLC]\d{3,4}[A-Za-z]?$", re.I),  # Chinese door/window tags M1021, C1518
+    re.compile(r"^(?:[MCJL]|DK|FM)\d{3,4}[A-Za-z]?$|^[甲乙丙]$", re.I),  # door/window tags
     re.compile(r"^\d{4}\s*(XO|OX|SH|DH|FX|PW|O\.H\.|S\.G\.D\.)?.*$", re.I),  # US tags 5050 XO
     re.compile(r"^\d+[\s\-]*[A-Z]$"),  # axis bubbles
     re.compile(r"^(NOTE|NOTES|SEE\s|SCALE|TYP\.?|MIN\.?|MAX\.?|说明|注：|比例)", re.I),
@@ -865,7 +865,10 @@ def _build_honeybee_model(
     for idx, rp in enumerate(rooms, start=1):
         if not isinstance(rp.polygon_m, Polygon) or rp.polygon_m.is_empty:
             continue
-        ext_pts = [Point3D(x, y, rp.z_m) for x, y in list(rp.polygon_m.exterior.coords)[:-1]]
+        # Drop collinear split points before extruding. Keep both sides of slanted
+        # partitions on the same coordinates instead of merging at 1 cm.
+        contour = orient(rp.polygon_m.simplify(.00001))
+        ext_pts = [Point3D(x, y, rp.z_m) for x, y in list(contour.exterior.coords)[:-1]]
         if len(ext_pts) < 3:
             continue
         try:
@@ -875,7 +878,7 @@ def _build_honeybee_model(
         if base.normal.z < 0:
             ext_pts = ext_pts[::-1]
         hole_pts = []
-        for ring in rp.polygon_m.interiors:
+        for ring in contour.interiors:
             hp = [Point3D(x, y, rp.z_m) for x, y in list(ring.coords)[:-1]]
             if len(hp) >= 3:
                 try:
@@ -903,10 +906,6 @@ def _build_honeybee_model(
             "height_m": round(rp.height_m, 4),
         }
         rp.room_id = room.identifier
-        try:
-            room.merge_coplanar_faces(0.01, 1)
-        except Exception:
-            pass
         hb_rooms.append(room)
 
     if len(hb_rooms) < len(rooms):
@@ -918,26 +917,52 @@ def _build_honeybee_model(
         unpaired = [r.duplicate() for r in hb_rooms]
         unpaired_by_id = {r.identifier: r for r in unpaired}
 
+        def _pair_matching_faces(rms):
+            # The GEM writer replaces an adjacent face with the other face flipped.
+            # Matching centres alone can move vertices on offset/sloping storeys.
+            pending = {}
+            for room in rms:
+                for face in room.faces:
+                    if face.boundary_condition.name == "Surface":
+                        continue
+                    key = tuple(sorted(tuple(round(c, 5) for c in v) for v in face.geometry.vertices))
+                    other = pending.get(key)
+                    if other is not None and face.geometry.normal.dot(other.geometry.normal) < -.99999:
+                        other.set_adjacency(face)
+                        del pending[key]
+                    else:
+                        pending[key] = face
+
         def _gem_bad_ids(rms) -> Optional[set[str]]:
-            bad = {r.identifier for r in rms if r.check_solid(0.001, 1, False)}
-            if bad:
-                return bad
+            bad = {r.identifier for r in rms if r.check_solid(.001, 1, False)
+                   or r.check_planar(.0001, False)}
             try:
                 from honeybee_ies.writer import model_to_gem
                 from honeybee_ies.reader import model_from_gem
-                tmp_m = Model("check", [r.duplicate() for r in rms], units="Meters", tolerance=0.01, angle_tolerance=1)
+                tmp_m = Model("check", [r.duplicate() for r in rms], units="Meters", tolerance=.001, angle_tolerance=1)
                 gem_txt = model_to_gem(tmp_m, convert_room_ids=False)
                 rt = model_from_gem(gem_txt)
-                if len(rt.rooms) != len(rms):
+                if {r.identifier for r in rt.rooms} != set(unpaired_by_id):
                     return None
-                return {r.identifier for r in rt.rooms if r.check_solid(0.01, 1, False)}
-            except Exception:
+                # Check before a looser solid check can merge edges in Honeybee's cache.
+                for issue in rt.check_all(raise_exception=False, detailed=True):
+                    ids = set(issue.get("element_id", [])) & unpaired_by_id.keys()
+                    ids.update(parent["id"] for chain in issue.get("parents", [])
+                               for parent in chain if parent["parent_type"] == "Room")
+                    if not ids:
+                        return None
+                    bad.update(ids)
+                return bad | {r.identifier for r in rt.rooms
+                              if r.check_solid(.001, 1, False)
+                              or abs(r.floor_area - unpaired_by_id[r.identifier].floor_area) > .0001}
+            except Exception as exc:
+                print(f"[提示] 切分版本回读失败：{exc}")
                 return None
 
         try:
             paired = [r.duplicate() for r in hb_rooms]
-            Room.intersect_adjacency(paired, 0.01)
-            Room.solve_adjacency(paired, 0.01)
+            Room.intersect_adjacency(paired, .001)
+            _pair_matching_faces(paired)
             bad_ids = _gem_bad_ids(paired)
             if bad_ids == set():
                 hb_rooms = paired
@@ -954,18 +979,29 @@ def _build_honeybee_model(
                                 if bco and bco[-1] in bad_ids:
                                     fc.boundary_condition = bcs.outdoors
                         mixed.append(rc)
+                # Recover whole-face matches even on the rooms re-extruded above.
+                _pair_matching_faces(mixed)
                 if _gem_bad_ids(mixed) == set():
                     hb_rooms = mixed
-                    print(f"[提示] 仅对 {len(bad_ids)} 间不闭合空间回退为独立闭合实体，其余 {len(mixed)-len(bad_ids)} 间保留内墙配对。")
+                    print(f"[斜墙] {len(bad_ids)} 间按原框拉伸，其余保留有效配对。交界面需核对。")
                 else:
-                    print("[提示] 斜墙配对后在 GEM 回读中存在不闭合空间，已自动回退为逐室独立闭合实体（保证 100% 闭合）。")
                     hb_rooms = unpaired
             else:
-                print("[提示] 斜墙配对后在 GEM 回读中存在不闭合空间，已自动回退为逐室独立闭合实体（保证 100% 闭合）。")
                 hb_rooms = unpaired
-        except (AssertionError, ValueError, ArithmeticError, IndexError) as ex:
-            print(f"[提示] 内墙切分未成功，保留逐室独立闭合实体。{ex}")
+        except (AssertionError, ValueError, ArithmeticError, IndexError, KeyError) as ex:
+            print(f"[提示] 内墙切分未成功。{ex}")
             hb_rooms = unpaired
+        if hb_rooms is unpaired:
+            print("[斜墙] 保留原框，仅配对完整重合面，局部相邻面需核对。")
+            try:
+                exact = [r.duplicate() for r in unpaired]
+                _pair_matching_faces(exact)
+                if _gem_bad_ids(exact) == set():
+                    hb_rooms = exact
+                else:
+                    print("[提示] 拆分后仍有异常，使用独立原框，需检查输出。")
+            except (AssertionError, ValueError, ArithmeticError, IndexError, KeyError):
+                print("[提示] 回退为独立空间，未配对。")
 
     wwr_map = wwr if isinstance(wwr, dict) else {"*": float(wwr)}
     if any(v > 0 for v in wwr_map.values()):
@@ -983,7 +1019,7 @@ def _build_honeybee_model(
 
     # Geometry only. Do not assign an office program or HVAC to every room.
 
-    model = Model(clean_string(_slug_ascii(model_name)), hb_rooms, units="Meters", tolerance=0.01, angle_tolerance=1)
+    model = Model(clean_string(_slug_ascii(model_name)), hb_rooms, units="Meters", tolerance=.001, angle_tolerance=1)
     return model, hb_rooms
 
 
@@ -1100,6 +1136,275 @@ def _split_csv_arg(val: str) -> List[str]:
     return [x.strip() for x in val.split(",") if x.strip()]
 
 
+# Floor-tagged plan sheets. A prefix on an xref is not itself a wall layer.
+_PLAN_LEVEL = re.compile(r"^(?:地下(?P<b>\d+)层|B(?P<bb>\d+)(?:F|层)?|F(?P<f>\d+)|(?P<n>\d+)(?:F|层|楼))(?=$|[\s墙柱门窗_$|.-])", re.I)
+_INDEX = ".cad2ies-levels.json"
+
+
+def _level(layer):
+    m = _PLAN_LEVEL.match(layer.strip())
+    if m is None:
+        return None
+    return -int(m[1] or m[2]) if m[1] or m[2] else int(m[3] or m[4])
+
+
+def _level_name(k):
+    return f"{k}F" if k > 0 else f"B{-k}"
+
+
+def _wall_profile(lines):
+    profile = defaultdict(list)
+    for line in lines:
+        for p, q in zip(line.coords, list(line.coords)[1:]):
+            (x, y), (u, v) = sorted((p, q))
+            if hypot(u-x, v-y) > .1:
+                profile[round(u-x, 2), round(v-y, 2)].append((x, y))
+    return profile
+
+
+def _register(reference, moving):
+    """Vote for a translation using like wall segments, then verify position agreement."""
+    votes = Counter((round(x-u, 3), round(y-v, 3))
+                    for key in reference.keys() & moving.keys()
+                    if len(reference[key]) * len(moving[key]) < 2000
+                    for x, y in reference[key] for u, v in moving[key])
+    if not votes:
+        return None
+    (dx, dy), count = votes.most_common(1)[0]
+    def signature(profile, a, b):
+        return {(round(x+a, 2), round(y+b, 2), key)
+                for key, points in profile.items() for x, y in points}
+    left, right = signature(reference, 0, 0), signature(moving, dx, dy)
+    if count >= 4 and 2 * len(left & right) >= .45 * (len(left) + len(right)):
+        return dx, dy
+    return None
+
+
+@dataclass
+class _Plan:
+    number: int
+    walls: list
+    openings: list
+    labels: list
+    rooms: list
+    height: float
+
+
+def _write_stack(plans, folder, clean_files):
+    folder.mkdir(parents=True, exist_ok=True)
+    index = {}
+    for plan in plans:
+        name = _level_name(plan.number)
+        clean = folder / "底图" / (name + "_clean_underlay.dxf")
+        clean.parent.mkdir(exist_ok=True)
+        _write_clean_underlay(clean, plan.walls, plan.openings, plan.labels, 1, (0, 0))
+        clean_files.append(clean)
+        draft = _write_editable(clean, plan.rooms, plan.height)
+        dest = folder / (name + "_edit_rooms.dxf")
+        draft.replace(dest)
+        index[str(plan.number)] = {
+            "height": plan.height,
+            "frames": [[r.polygon_m.wkb_hex, r.name] for r in plan.rooms],
+        }
+        print(f"[分层] {name} · {len(plan.rooms)} 框 · {dest.name}")
+    if len(plans) > 1:
+        (folder / _INDEX).write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+
+
+def _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, args, out_dir, clean_files):
+    tagged = defaultdict(list)
+    shared = []
+    for e in entities:
+        layer = e.dxf.layer
+        leaf = re.split(r"\$\d+\$|\|", layer)[-1]
+        if e.dxftype() in CLUTTER_TYPES or CLUTTER_LAYER_RE.search(leaf):
+            continue
+        opening = _layer_matches(leaf, bridge_keys)
+        if not opening and not _layer_matches(leaf, wall_keys + ["柱", "COLUMN"]):
+            continue
+        level = _level(layer)
+        for line in _entity_to_lines(e):
+            metric = LineString([(x*scale, y*scale) for x, y in line.coords])
+            if level and not opening and _layer_matches(leaf, wall_keys):
+                tagged[level].append(metric)
+            else:
+                shared.append((level, opening, metric))
+    tagged = {k: v for k, v in tagged.items() if len(v) >= 4}
+    if len(tagged) < 2:
+        return []
+    profiles = {k: _wall_profile(v) for k, v in tagged.items()}
+    # Only stack consecutive floors with independently confirmed translations.
+    runs = []
+    for k in sorted(tagged):
+        run = runs[-1] if runs else {}
+        shift = None
+        if run and k == max(run)+1:
+            shift = _register(profiles[next(iter(run))], profiles[k])
+        if shift is None:
+            runs.append({k: (0, 0)})
+        else:
+            run[k] = shift
+    primary = max(runs, key=lambda r: (len(r), min(r) > 0, sum(len(tagged[i]) for i in r)))
+    if len(primary) < 2:
+        return []
+    bounds = {k: box(*unary_union(lines).bounds) for k, lines in tagged.items()}
+    ref = bounds[next(iter(primary))]
+    result, others = [], []
+    for k, lines in sorted(tagged.items()):
+        region = bounds[k].buffer(2.0)
+        ox, oy = bounds[k].bounds[:2]
+        if k in primary:
+            dx, dy = primary[k]
+            ox, oy = ref.bounds[0]-dx, ref.bounds[1]-dy
+        walls = [translate(g, -ox, -oy) for g in lines]
+        openings = []
+        for lvl, opening, g in shared:
+            if lvl not in (None, k) or not region.covers(g):
+                continue
+            (openings if opening else walls).append(translate(g, -ox, -oy))
+        words = [(text, Point(pt.x*scale-ox, pt.y*scale-oy)) for text, pt in labels
+                 if region.covers(Point(pt.x*scale, pt.y*scale))]
+        height = _floor_height(heights, list(primary).index(k) if k in primary else 0)
+        try:
+            rooms = _extract_mode_b(walls, openings, words, 1, k, height, args.close_mm, args.min_area)
+        except (ValueError, ArithmeticError, GEOSException) as exc:
+            print(f"[提示] {_level_name(k)} 自动围合失败，保留该层底图。{exc}")
+            rooms = []
+        rooms = [r for r in rooms if not (args.outdoor and re.search(args.outdoor, r.name, re.I))]
+        for room in rooms:
+            room.floor = _level_name(k)
+        plan = _Plan(k, walls, openings, words, rooms, height)
+        (result if k in primary else others).append(plan)
+    if others:
+        print("[分层] 以下非标准层单独保留，不并入主模型。")
+        other_folder = out_dir / "其他楼层"
+        if other_folder.exists():
+            other_folder = Path(tempfile.mkdtemp(prefix="其他楼层_", dir=out_dir))
+        for plan in others:
+            _write_stack([plan], other_folder, clean_files)
+    print("[分层] 主模型按共同墙线对齐：" + "、".join(_level_name(p.number) for p in result))
+    return result
+
+
+def _read_stack(first, args, heights):
+    """Reopen only sibling DXFs. Compare to the last export, never overwrite a sibling."""
+    index = json.loads((first.parent / _INDEX).read_text(encoding="utf-8"))
+    source = next((int(k) for k in index if first.name.lower() ==
+                   f"{_level_name(int(k))}_edit_rooms.dxf".lower()), None)
+    if source is None:
+        return []
+    plans, previous = {}, {}
+    for j, k in enumerate(sorted(map(int, index))):
+        info = index[str(k)]
+        path = first.parent / (_level_name(k) + "_edit_rooms.dxf")
+        doc = ezdxf.readfile(path)
+        if doc.units != 6:
+            raise ValueError(f"{path.name} 已更换单位")
+        entities = list(_iter_entities(doc.modelspace()))
+        walls, openings, _ = _linework(entities, ["01_WALLS"], ["02_OPENINGS"])
+        labels = _collect_labels(entities, [])
+        height = _floor_height(heights, j) if args.height else _parse_heights(info["height"])[0]
+        rooms = _extract_mode_a(entities, ["IES_ROOMS"], [], 1, height, args.min_area, 0, k)
+        for room in rooms:
+            room.floor = _level_name(k)
+        plans[k] = _Plan(k, walls, openings, labels, rooms, height)
+        previous[k] = [from_wkb(hexstr) for hexstr, _ in info["frames"]]
+    ref = plans[source]
+    original = previous[source]
+    changed = [p for p in original if not any(p.normalize().equals_exact(r.polygon_m.normalize(), 1e-5)
+                                              for r in ref.rooms)]
+    added = [r for r in ref.rooms if not any(r.polygon_m.normalize().equals_exact(p.normalize(), 1e-5)
+                                            for p in original)]
+    # Keep a split/merge atomic: never remove a room if its replacement conflicts.
+    edits = [([p], []) for p in changed]
+    for r in added:
+        old = [p for p in changed if p.intersection(r.polygon_m).area > .001]
+        group = (old, [r])
+        for part in edits[:]:
+            if set(part[0]) & set(old):
+                edits.remove(part)
+                group[0].extend(p for p in part[0] if p not in group[0])
+                group[1].extend(part[1])
+        edits.append(group)
+    print(f"[标准层] {first.name} 改动：移除 {len(changed)}，增加 {len(added)}。")
+    if not ref.rooms and original:
+        print("[标准层] 来源层已清空，只清空本层。")
+        return list(plans.values())
+
+    def same_local(plan, patch):
+        # A room name difference or a changed wall layout means a local exception.
+        def names(p):
+            return {t for t, pt in p.labels if patch.covers(pt) and not re.fullmatch(r"Room_\d+", t)}
+        if names(plan) - names(ref):
+            return False
+        near = patch.buffer(.35)
+        def edges(p):
+            return unary_union([g.intersection(near) for g in p.walls if near.intersects(g)])
+        a, b = edges(ref), edges(plan)
+        return min(a.length, b.length) > .2 and (
+            a.difference(b.buffer(.06)).length + b.difference(a.buffer(.06)).length
+            < .12 * (a.length + b.length))
+
+    for k, plan in plans.items():
+        if k == source:
+            continue
+        removed = inserted = skipped = 0
+        for old, new in edits:
+            patch = unary_union(old + [r.polygon_m for r in new])
+            if not same_local(plan, patch):
+                skipped += 1
+                continue
+            matches = []
+            for p in old:
+                # Target must still have its own untouched version of this contour.
+                candidates = [r for r in plan.rooms if r.polygon_m.intersects(p)
+                              and r.polygon_m.symmetric_difference(p).area < .08*p.area
+                              and any(r.polygon_m.normalize().equals_exact(g.normalize(), 1e-5)
+                                      for g in previous[k])]
+                if len(candidates) == 1:
+                    matches.append(candidates[0])
+            if len(matches) != len(old) or any(
+                    other.polygon_m.intersection(r.polygon_m).area > .00001
+                    for r in new for other in plan.rooms if other not in matches):
+                skipped += 1
+                continue
+            for r in matches:
+                plan.rooms.remove(r)
+                removed += 1
+            for r in new:
+                poly = r.polygon_m
+                name, hits = _pick_room_name(poly, plan.labels, .15, r.name)
+                if not hits and r.labels:
+                    plan.labels.append((name, poly.representative_point()))
+                plan.rooms.append(RoomPoly(_level_name(k), k, 0, name, hits, poly, poly.area))
+                inserted += 1
+        print(f"[同步] {_level_name(k)} 移除 {removed}，增加 {inserted}，保留差异 {skipped} 组。")
+    return list(plans.values())
+
+
+def _desktop_csv(src: Path, out_dir: Path) -> int:
+    """Dispatch only known column sets, keeping the original sheet intact."""
+    import check_tools
+    import room_params
+    try:
+        with src.open(encoding="utf-8-sig", newline="") as stream:
+            columns = set(next(csv.reader(stream), []))
+        if {"construction", "material", "thickness_mm"} <= columns:
+            check_tools.compute_uvalues(src, out_dir / f"{src.stem}_uvalues.csv")
+        elif "area_m2" in columns and {"cooling_kw", "heating_kw", "cooling_w", "heating_w"} & columns:
+            check_tools.check_loads(src, out_csv=out_dir / f"{src.stem}_loads_check.csv")
+        elif {"room_id", "name", "area_m2"} <= columns:
+            room_params.generate_params(src, out_dir / f"{src.stem}_params.csv")
+        else:
+            print("[提示] 请使用工具导出的房间清单、材料分层表或逐室负荷表。")
+            return 1
+    except (OSError, ValueError, csv.Error) as exc:
+        print(f"[提示] 请检查文件是否为 UTF-8 CSV，或关闭占用的表格。{exc}")
+        return 1
+    os.startfile(out_dir)
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="CAD DXF -> IES VE (.gem) + gbXML (.xml) + clean underlay DXF")
     ap.add_argument("dxf", nargs="*", help="一个或多个 .dwg / .dxf 文件（多个文件会按层高竖向叠楼）")
@@ -1124,12 +1429,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out", default="", help="输出目录，默认在输入文件旁新建 <文件名>_ies")
     ap.add_argument("--preview", action="store_true", help="额外输出平面 PNG")
     ap.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--single", action="store_true", help="只转换所选图，关闭自动拆层与跨层同步")
     a = ap.parse_args(argv)
     if not a.dxf:
         from tkinter import Tk, filedialog
         root = Tk()
         root.withdraw()
-        a.dxf = list(filedialog.askopenfilenames(title="选择 DWG / DXF", filetypes=[("CAD","*.dwg *.dxf")]))
+        types = [("CAD", "*.dwg *.dxf")]
+        if a.desktop:
+            types.append(("房间、材料或负荷表", "*.csv"))
+        a.dxf = list(filedialog.askopenfilenames(title="选择图纸或单张表格", filetypes=types))
         root.destroy()
         if not a.dxf:
             return 0
@@ -1152,6 +1461,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         import time
         out_dir = Path(tempfile.mkdtemp(prefix=base_name+"_ies_"+time.strftime("%H%M%S")+"_",dir=first.parent))
     out_dir.mkdir(parents=True, exist_ok=True)
+    if a.desktop and any(Path(p).suffix.lower() == ".csv" for p in a.dxf):
+        if len(a.dxf) != 1:
+            print("[提示] 每次单独拖入一张 CSV 表格。")
+            return 1
+        return _desktop_csv(first, out_dir)
 
     room_keys = _split_csv_arg(a.room_layer)
     wall_keys = _split_csv_arg(a.wall_layer)
@@ -1163,6 +1477,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     clean_files: List[Path] = []
     used_modes: List[str] = []
     notes: List[str] = []
+    stack = []
 
     for fidx, dxf_arg in enumerate(a.dxf, start=1):
         dxf_path = Path(dxf_arg).resolve()
@@ -1204,6 +1519,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     (e.dxf.layer.upper() in {k.upper() for k in room_keys} or
                      (e.dxf.layer.upper().startswith("IES") and _parse_floor_layer(e.dxf.layer) is not None))
                     and (p := _entity_to_closed_poly(e)) is not None]
+        if len(a.dxf) == 1 and not a.single and a.mode == "auto":
+            if (first.parent / _INDEX).is_file() and first.suffix.lower() == ".dxf":
+                try:
+                    stack = _read_stack(first, a, heights)
+                except (OSError, ValueError, KeyError, TypeError, GEOSException, ezdxf.DXFError) as exc:
+                    print(f"[提示] 无法读取同组楼层，按单层处理。{exc}")
+            elif not editing and not outlines:
+                stack = _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, a, out_dir, clean_files)
+            if stack:
+                folder = out_dir / "标准层编辑"
+                if folder.exists():
+                    folder = Path(tempfile.mkdtemp(prefix="标准层编辑_", dir=out_dir))
+                _write_stack(stack, folder, clean_files)
+                all_rooms = [room for plan in stack for room in plan.rooms]
+                for room in all_rooms:
+                    if a.unconditioned and re.search(a.unconditioned, room.name, re.I):
+                        room.conditioned = False
+                heights = [plan.height for plan in stack]
+                used_modes.append("标准层 " + "、".join(_level_name(plan.number) for plan in stack))
+                print(f"[编辑] {folder}")
+                print("在此文件夹修改任意一层，保存后单独拖回入口，同步到布局相同处。")
+                break
         if not walls:
             walls = [LineString(p.exterior.coords) for p in outlines] or fallback
             if not outlines and fallback:
@@ -1284,7 +1621,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Recompute consistent per-floor z_m and height_m across all collected floors
     # (supports both single multi-layer DXF with IES_F1/IES_F2 and multiple DXF files).
-    floor_indices = sorted({rp.floor_idx for rp in all_rooms})
+    floor_indices = [p.number for p in stack] if stack else sorted({rp.floor_idx for rp in all_rooms})
     pos_map = {fi: pos for pos, fi in enumerate(floor_indices)}
     for rp in all_rooms:
         pos = pos_map[rp.floor_idx]
