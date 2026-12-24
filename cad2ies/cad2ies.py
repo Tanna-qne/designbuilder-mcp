@@ -27,7 +27,7 @@ import ezdxf
 from ezdxf.math import Vec3
 from shapely import set_precision
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import snap, unary_union
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -464,7 +464,7 @@ def _entity_to_lines(e) -> List[LineString]:
     return []
 
 
-def _iter_entities(msp, depth=0, inherited="0"):
+def _iter_entities(msp, depth=0, inherited="0", symbols=None):
     """Resolve nested blocks, including ByBlock linework on layer 0."""
     for e in msp:
         layer = e.dxf.layer
@@ -474,12 +474,28 @@ def _iter_entities(msp, depth=0, inherited="0"):
             if depth >= 6 or CLUTTER_LAYER_RE.search(layer):
                 continue
             if re.search(r'DORLIB2D|WINLIB2D|TCHSYS\$.*(?:DOR|DOOR|WIN)',e.dxf.name,re.I):
+                if symbols is not None:
+                    # Normalised Tianzheng plan blocks use local X for the opening span.
+                    try:
+                        pos = e.ocs().to_wcs(e.dxf.insert)
+                        axis = e.matrix44().transform_direction((1, 0, 0))
+                        kind = "WIN" if "WIN" in e.dxf.name.upper() else "DOOR"
+                        symbols.append((_level(layer) or _level(e.dxf.name), kind,
+                                        pos.x, pos.y, axis.x, axis.y))
+                    except (ValueError, ArithmeticError, ezdxf.DXFError):
+                        pass
                 layer = "OPENING"
             try:
-                yield from _iter_entities(e.virtual_entities(),depth+1,layer)
+                yield from _iter_entities(e.virtual_entities(),depth+1,layer,symbols)
             except (ezdxf.DXFError, ValueError, ZeroDivisionError, RecursionError):
                 continue
         elif e.dxftype() in ('TEXT','MTEXT','LINE','LWPOLYLINE','POLYLINE'):
+            if e.dxftype() == "LINE" and layer == "02_OPENINGS" and e.has_xdata("CAD2IES"):
+                kind = next((v for code,v in e.get_xdata("CAD2IES") if code == 1000), "")
+                if kind in ("WIN", "DOOR") and symbols is not None:
+                    a, b = e.dxf.start, e.dxf.end
+                    symbols.append((None, kind, (a.x+b.x)/2, (a.y+b.y)/2, b.x-a.x, b.y-a.y))
+                    continue
             yield e
 
 def _detect_units(doc, override: str) -> Tuple[str, float, str]:
@@ -576,6 +592,126 @@ def _snap_rooms_to_centerlines(polys, snap_gap_m):
         shape = unary_union([p]+strips).simplify(.0001)
         result.append(shape if isinstance(shape, Polygon) and shape.is_valid else p)
     return result
+
+def _match_storey(polys, names, previous, tolerance):
+    """Use a common standard-floor boundary for near-identical named spaces only."""
+    if not previous or tolerance <= 0:
+        return polys
+    below, labels = previous
+    tree = STRtree(below)
+    changes = {}
+    for i,p in enumerate(polys):
+        for k in tree.query(p, predicate="intersects"):
+            g = below[k]
+            if names[i] != labels[k] or p.equals(g):
+                continue
+            if (abs(p.area-g.area) <= .6 and p.hausdorff_distance(g) <= tolerance
+                    and p.symmetric_difference(g).area <= min(.6, .02*p.area)):
+                changes[i] = g
+                break
+    # Evaluate simultaneous changes, then recheck neighbours after each rejection.
+    tree = STRtree(polys)
+    while changes:
+        rejected = set()
+        for i,g in changes.items():
+            for j in tree.query(polys[i], predicate="dwithin", distance=2*tolerance):
+                if j == i:
+                    continue
+                other = changes.get(j,polys[j])
+                if (g.intersection(other).area > 1e-8 or
+                        polys[i].boundary.intersection(polys[j].boundary).length >
+                        .1 + g.boundary.intersection(other.boundary).length):
+                    rejected.add(i)
+                    break
+        if not rejected:
+            break
+        for i in rejected:
+            del changes[i]
+    return [changes.get(i,p) for i,p in enumerate(polys)]
+
+
+def _join_partitions(polys, limit):
+    """Grow opposing faces to a shared centre, including oblique/partial segments."""
+    if limit <= 0 or len(polys) < 2:
+        return polys
+    tree = STRtree(polys)
+    result = list(polys)
+
+    def edges(poly):
+        pts = [complex(x, y) for x, y in orient(poly).exterior.coords]
+        for a, b in zip(pts, pts[1:]):
+            length = abs(b-a)
+            if length >= .5:
+                yield a, (b-a)/length, length
+
+    def xy(z):
+        return z.real, z.imag
+
+    sides = [list(edges(p)) for p in polys]
+    candidates = []
+    for i, poly in enumerate(polys):
+        for j in sorted(tree.query(poly, predicate="dwithin", distance=limit)):
+            if j <= i:
+                continue
+            for a, u, length in sides[i]:
+                for b, v, size in sides[j]:
+                    # Local x is distance along wall i. The outer normal points down.
+                    direction = v * u.conjugate()
+                    if direction.real > -.9998:
+                        continue
+                    offset = (b-a) * u.conjugate()
+                    lo = max(0., offset.real + size*direction.real)
+                    hi = min(length, offset.real)
+                    if hi-lo < .5:
+                        continue
+                    def gap(t):
+                        return -offset.imag - (t-offset.real)*direction.imag/direction.real
+                    g, h = gap(lo), gap(hi)
+                    if min(g,h) < .006 or max(g,h) > limit+1e-6:
+                        continue
+                    p, q = a+lo*u, a+hi*u
+                    r, s = p-g*1j*u, q-h*1j*u
+                    m, n = xy((p+r)/2), xy((q+s)/2)
+                    # Use the existing corner when the projection lands beside it.
+                    # Taper inside the owner to prevent a floating strip on a sloped edge.
+                    def half(start, end, origin, tangent, span, first, last):
+                        finish = origin + span*tangent
+                        def foot(t):
+                            if abs(t-origin) < .006:
+                                return origin
+                            if abs(t-finish) < .006:
+                                return finish
+                            return t + .0001j*tangent
+                        return Polygon([xy(foot(start)), xy((start+end)/2 + .001j*tangent),
+                                        xy(foot(end)), last, first])
+                    inner = half(p, q, a, u, length, m, n)
+                    outer = half(s, r, b, v, size, n, m)
+                    candidates.append((g+h, i, j, inner, outer))
+    for _, i, j, left, right in sorted(candidates, key=lambda x:x[0]):
+        patch = left.union(right)
+        if any(k not in (i,j) and result[k].intersection(patch).area > 1e-8
+               for k in tree.query(patch, predicate="dwithin", distance=limit)):
+            continue
+        x, y = result[i].union(left).simplify(.0002), result[j].union(right).simplify(.0002)
+        if any(not isinstance(p, Polygon) or not p.is_valid or len(p.interiors) != len(result[k].interiors)
+               for k,p in ((i,x),(j,y))):
+            continue
+        if x.intersection(y).area > 1e-8 or min(x.minimum_clearance, y.minimum_clearance) < .011:
+            continue
+        result[i], result[j] = x, y
+    # Add the same T junctions to both outlines before extrusion. Otherwise one
+    # long wall may be opposite two short faces and neither pair can be matched.
+    # Remove near-collinear points before the GEM writer cleans the slab alone.
+    result = [p.simplify(.0011) if p is not orig else p for p,orig in zip(result,polys)]
+    from shapely.geometry import MultiPoint
+    result = [set_precision(set_precision(p,.000001),0) for p in result]
+    points = MultiPoint([v for p in result for v in list(p.exterior.coords)[:-1]])
+    for i, p in enumerate(result):
+        cut = snap(p, points, .000002)
+        if cut.is_valid and cut.minimum_clearance > .005 and cut.symmetric_difference(p).area < .00002:
+            result[i] = cut
+    return result
+
 
 def _scale_poly(poly: Polygon, scale: float) -> Polygon:
     ext = [(x * scale, y * scale) for x, y in poly.exterior.coords]
@@ -726,7 +862,7 @@ def _write_clean_underlay(
     return count, len(labels)
 
 
-def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float) -> Path:
+def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float, symbols=()) -> Path:
     """Add independently editable, already-snapped contours to a copy in metres."""
     path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
     # An explicit --out may point back at an earlier hand-edited draft.
@@ -742,6 +878,10 @@ def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float) 
     doc.layers.add("IES_ROOMS", color=3, lineweight=50)
     if "CAD2IES" not in doc.appids:
         doc.appids.add("CAD2IES")
+    for kind, x, y, dx, dy in symbols:
+        marker = msp.add_line((x-dx/2, y-dy/2), (x+dx/2, y+dy/2),
+                              dxfattribs={"layer": "02_OPENINGS"})
+        marker.set_xdata("CAD2IES", [(1000, kind)])
     doc.header["$CLAYER"] = "IES_ROOMS"
     doc.header["$LWDISPLAY"] = 1
     doc.styles.get("Standard").dxf.font = "msyh.ttc"
@@ -853,6 +993,7 @@ def _build_honeybee_model(
     model_name: str,
     height_m: float,
     wwr: float | dict[str, float],
+    noded=False,
 ):
     from honeybee.boundarycondition import boundary_conditions as bcs
     from honeybee.facetype import Wall
@@ -867,7 +1008,7 @@ def _build_honeybee_model(
             continue
         # Drop collinear split points before extruding. Keep both sides of slanted
         # partitions on the same coordinates instead of merging at 1 cm.
-        contour = orient(rp.polygon_m.simplify(.00001))
+        contour = orient(rp.polygon_m if noded else rp.polygon_m.simplify(.00001))
         ext_pts = [Point3D(x, y, rp.z_m) for x, y in list(contour.exterior.coords)[:-1]]
         if len(ext_pts) < 3:
             continue
@@ -961,7 +1102,8 @@ def _build_honeybee_model(
 
         try:
             paired = [r.duplicate() for r in hb_rooms]
-            Room.intersect_adjacency(paired, .001)
+            if not noded:
+                Room.intersect_adjacency(paired, .001)
             _pair_matching_faces(paired)
             bad_ids = _gem_bad_ids(paired)
             if bad_ids == set():
@@ -1023,6 +1165,109 @@ def _build_honeybee_model(
     return model, hb_rooms
 
 
+def _place_openings(model, symbols, use_windows):
+    """Match a plan block to a wall segment, never turn a one-sided door into an exit."""
+    from honeybee.aperture import Aperture
+    from honeybee.door import Door
+    from honeybee.boundarycondition import boundary_conditions as bcs
+    from ladybug_geometry.geometry3d import Face3D, Point3D
+    from honeybee_ies.writer import model_to_gem
+    from honeybee_ies.reader import model_from_gem
+
+    trial = model.duplicate()
+    walls = defaultdict(list)
+    areas = defaultdict(list)
+    faces = {f.identifier: f for r in trial.rooms for f in r.faces}
+    for r in trial.rooms:
+        level = r.user_data["floor_idx"]
+        for f in r.faces:
+            if f.type.name == "Floor":
+                areas[level].append(Polygon([(v.x,v.y) for v in f.geometry.boundary]))
+            if f.type.name != "Wall" or len(f.geometry.boundary) != 4:
+                continue
+            other = None
+            if f.boundary_condition.name == "Surface":
+                other = faces[f.boundary_condition.boundary_condition_objects[0]]
+                if other.identifier < f.identifier:
+                    continue
+            elif f.boundary_condition != bcs.outdoors:
+                continue
+            base = [complex(v.x,v.y) for v in f.geometry.boundary if abs(v.z-r.min.z)<.001]
+            if len(base) != 2 or abs(base[1]-base[0]) < .35:
+                continue
+            a,b = base
+            length = abs(b-a)
+            walls[level].append((f,other,a,(b-a)/length,length,r.min.z,r.max.z))
+
+    occupied = defaultdict(list)
+    count = Counter()
+    for level, records in symbols.items():
+        if not records:
+            continue
+        footprint = unary_union(areas[level])
+        for kind,x,y,dx,dy in records:
+            window = kind == "WIN"
+            axis = complex(dx,dy)
+            width = abs(axis)
+            if not .45 <= width <= 6 or (window and not use_windows):
+                continue
+            options = []
+            for f,other,a,u,length,z,top in walls[level]:
+                if abs((axis*u.conjugate()).real) < .998*width:
+                    continue
+                t = (complex(x,y)-a)*u.conjugate()
+                if abs(t.imag) > .25 or not 0 < t.real < length:
+                    continue
+                options.append((abs(t.imag), f, other, a, u, length, z, top, t.real))
+            if not options:
+                continue
+            _, f, other, a, u, length, z, top, mid = min(options,key=lambda o:o[0])
+            if window != (other is None):
+                continue
+            lo, hi = max(.015,mid-width/2), min(length-.015,mid+width/2)
+            if hi-lo < .8*width or any(l < hi+.01 and h > lo-.01 for l,h in occupied[f.identifier]):
+                continue
+            if window:
+                normal = complex(f.normal.x, f.normal.y)
+                if any(footprint.covers(Point(q.real,q.imag)) for d in (.08,.2,.35,.5)
+                       for q in [a+mid*u+d*normal]):
+                    continue
+            low, high = z+(.9 if window else .01), min(top-.1,z+(2.4 if window else 2.1))
+            if high-low < (0.5 if window else 1.8):
+                continue
+            p, q = a+lo*u, a+hi*u
+            rect = Face3D([Point3D(pt.real,pt.imag,h) for pt,h in
+                           ((p,low),(q,low),(q,high),(p,high))])
+            ident = kind+str(count[kind]+1)
+            if window:
+                f.add_aperture(Aperture(ident,rect))
+            else:
+                f.boundary_condition = other.boundary_condition = bcs.outdoors
+                f.add_door(Door(ident+"A",rect))
+                other.add_door(Door(ident+"B",rect.flip()))
+                f.set_adjacency(other)
+            occupied[f.identifier].append((lo,hi))
+            count[kind] += 1
+            if hi-lo < width-.001:
+                count["trim"] += 1
+
+    if not count:
+        return model
+    # A bad opening must not prevent delivery of the verified geometry.
+    reread = model_from_gem(model_to_gem(trial.duplicate(), convert_room_ids=False))
+    if (len(reread.rooms) != len(model.rooms)
+            or sum(len(f.apertures) for r in reread.rooms for f in r.faces)
+                != sum(len(f.apertures) for f in faces.values())
+            or sum(len(f.doors) for r in reread.rooms for f in r.faces) != 2*count["DOOR"]):
+        raise ValueError("门窗回读数量不符")
+    issues = reread.check_all(raise_exception=False)
+    if issues:
+        raise ValueError(issues[:240])
+    print(f"[门窗] 天正图块生成外窗 {count['WIN']} 扇、成对内门 {count['DOOR']} 樘，"
+          f"其中 {count['trim']} 处按墙段缩窄。暂按窗台 0.9 m、窗顶 2.4 m、门顶 2.1 m 估算。")
+    return trial
+
+
 def _export_gem(model, out_dir: Path, base_name: str, ascii_gem: bool = False) -> Optional[Path]:
     from honeybee_ies.writer import model_to_gem
 
@@ -1052,6 +1297,7 @@ def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float =
     cols = [
         "floor", "room_id", "name", "area_m2", "height_m", "volume_m3",
         "conditioned", "exterior_wall_m2", "window_m2", "exposure", "perimeter_hint",
+        "adjacent_room_ids", "shared_wall_m2", "windows", "internal_doors",
     ]
     with out_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -1064,6 +1310,8 @@ def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float =
                 if isinstance(fc.type, Wall) and fc.boundary_condition == bcs.outdoors
             )
             win_area = sum(ap.geometry.area for fc in r.faces for ap in fc.apertures)
+            shared = [fc for fc in r.faces if isinstance(fc.type, Wall)
+                      and fc.boundary_condition.name == "Surface"]
             hint = (
                 "建议切4.5m周边/核心区"
                 if (cond and r.floor_area >= core_min_area and ext_area > 0.1 and "(Core)" not in r.display_name and "(Perim-" not in r.display_name)
@@ -1079,6 +1327,11 @@ def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float =
                 "conditioned": "Yes" if cond else "No",
                 "exterior_wall_m2": round(ext_area, 2),
                 "window_m2": round(win_area, 2),
+                "adjacent_room_ids": " ".join(sorted({
+                    fc.boundary_condition.boundary_condition_objects[-1] for fc in shared})),
+                "shared_wall_m2": round(sum(fc.area for fc in shared), 2),
+                "windows": sum(len(fc.apertures) for fc in r.faces),
+                "internal_doors": sum(len(fc.doors) for fc in shared),
                 "exposure": _room_exposure(r),
                 "perimeter_hint": hint,
             })
@@ -1188,6 +1441,7 @@ class _Plan:
     labels: list
     rooms: list
     height: float
+    symbols: list = field(default_factory=list)
 
 
 def _write_stack(plans, folder, clean_files):
@@ -1199,7 +1453,7 @@ def _write_stack(plans, folder, clean_files):
         clean.parent.mkdir(exist_ok=True)
         _write_clean_underlay(clean, plan.walls, plan.openings, plan.labels, 1, (0, 0))
         clean_files.append(clean)
-        draft = _write_editable(clean, plan.rooms, plan.height)
+        draft = _write_editable(clean, plan.rooms, plan.height, plan.symbols)
         dest = folder / (name + "_edit_rooms.dxf")
         draft.replace(dest)
         index[str(plan.number)] = {
@@ -1211,7 +1465,7 @@ def _write_stack(plans, folder, clean_files):
         (folder / _INDEX).write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
 
 
-def _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, args, out_dir, clean_files):
+def _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, args, out_dir, clean_files, symbols):
     tagged = defaultdict(list)
     shared = []
     for e in entities:
@@ -1274,6 +1528,10 @@ def _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, args,
         for room in rooms:
             room.floor = _level_name(k)
         plan = _Plan(k, walls, openings, words, rooms, height)
+        plan.symbols = [(kind, x*scale-ox, y*scale-oy, dx*scale, dy*scale)
+                        for level,kind,x,y,dx,dy in symbols
+                        if level in (None,k) and region.covers(Point(x*scale,y*scale))
+                        and .45 <= hypot(dx,dy)*scale <= 6]
         (result if k in primary else others).append(plan)
     if others:
         print("[分层] 以下非标准层单独保留，不并入主模型。")
@@ -1300,14 +1558,15 @@ def _read_stack(first, args, heights):
         doc = ezdxf.readfile(path)
         if doc.units != 6:
             raise ValueError(f"{path.name} 已更换单位")
-        entities = list(_iter_entities(doc.modelspace()))
+        symbols = []
+        entities = list(_iter_entities(doc.modelspace(), symbols=symbols))
         walls, openings, _ = _linework(entities, ["01_WALLS"], ["02_OPENINGS"])
         labels = _collect_labels(entities, [])
         height = _floor_height(heights, j) if args.height else _parse_heights(info["height"])[0]
         rooms = _extract_mode_a(entities, ["IES_ROOMS"], [], 1, height, args.min_area, 0, k)
         for room in rooms:
             room.floor = _level_name(k)
-        plans[k] = _Plan(k, walls, openings, labels, rooms, height)
+        plans[k] = _Plan(k, walls, openings, labels, rooms, height, [s[1:] for s in symbols])
         previous[k] = [from_wkb(hexstr) for hexstr, _ in info["frames"]]
     ref = plans[source]
     original = previous[source]
@@ -1430,6 +1689,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--preview", action="store_true", help="额外输出平面 PNG")
     ap.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--single", action="store_true", help="只转换所选图，关闭自动拆层与跨层同步")
+    ap.add_argument("--no-block-openings", action="store_true", help="不按天正图块估算门窗")
     a = ap.parse_args(argv)
     if not a.dxf:
         from tkinter import Tk, filedialog
@@ -1478,6 +1738,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     used_modes: List[str] = []
     notes: List[str] = []
     stack = []
+    by_floor = {}
 
     for fidx, dxf_arg in enumerate(a.dxf, start=1):
         dxf_path = Path(dxf_arg).resolve()
@@ -1511,7 +1772,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prompt = input(f"未标单位，推测 {unit}。回车接受或输入 mm / cm / m / in / ft：").strip().lower()
             if prompt in UNIT_SCALES:
                 unit,scale,unit_src = _detect_units(doc,prompt)
-        entities = list(_iter_entities(doc.modelspace()))
+        symbols = []
+        entities = list(_iter_entities(doc.modelspace(), symbols=symbols))
         _restore(entities, dxf_path, scale)
         labels = _collect_labels(entities, label_keys)
         walls, openings, fallback = _linework(entities, wall_keys, bridge_keys)
@@ -1526,12 +1788,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 except (OSError, ValueError, KeyError, TypeError, GEOSException, ezdxf.DXFError) as exc:
                     print(f"[提示] 无法读取同组楼层，按单层处理。{exc}")
             elif not editing and not outlines:
-                stack = _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, a, out_dir, clean_files)
+                stack = _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, a, out_dir, clean_files, symbols)
             if stack:
                 folder = out_dir / "标准层编辑"
                 if folder.exists():
                     folder = Path(tempfile.mkdtemp(prefix="标准层编辑_", dir=out_dir))
                 _write_stack(stack, folder, clean_files)
+                by_floor = {p.number: p.symbols for p in stack}
                 all_rooms = [room for plan in stack for room in plan.rooms]
                 for room in all_rooms:
                     if a.unconditioned and re.search(a.unconditioned, room.name, re.I):
@@ -1594,6 +1857,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[读取] {dxf_path.name} | 单位: {unit} ({unit_src}) | 模式: {mode} | 识别到 0 个房间")
 
         start = len(all_rooms)
+        local_symbols = [(kind,x*scale-shared_origin[0],y*scale-shared_origin[1],dx*scale,dy*scale)
+                         for _,kind,x,y,dx,dy in symbols if .45 <= hypot(dx,dy)*scale <= 6]
+        if len({r.floor_idx for r in floor_rooms}) == 1:
+            by_floor[floor_rooms[0].floor_idx] = local_symbols
         for rp in floor_rooms:
             if mode == "walls" and a.outdoor and re.search(a.outdoor, rp.name, re.I):
                 skipped_outdoor.append(f"{rp.floor}:{rp.name}")
@@ -1603,7 +1870,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_rooms.append(rp)
         if mode == "walls":
             try:
-                draft = _write_editable(underlay_path, all_rooms[start:], cur_height)
+                draft = _write_editable(underlay_path, all_rooms[start:], cur_height, local_symbols)
                 print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框")
                 notes.append("打开 " + draft.name + "，删错框、补漏框，保存后把这份图拖回桌面工具。")
             except (OSError, ValueError, ezdxf.DXFError) as ex:
@@ -1628,6 +1895,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rp.height_m = _floor_height(heights or [3.0], pos)
         rp.z_m = _floor_z(heights or [3.0], pos)
 
+    # Keep editable outlines as drawn. Centre lines belong to the model only.
+    # Opposite points on a 5 mm extraction grid can drift apart by 5*sqrt(2) mm.
+    gap = (a.snap_wall_mm if a.snap_wall_mm is not None else (258 if stack else 250)) / 1000
+    reference = joined = None
+    if gap > 0 and (stack or not editing or a.snap_wall_mm is not None):
+        for fi in floor_indices:
+            group = [r for r in all_rooms if r.floor_idx == fi]
+            names = [r.name for r in group]
+            tol = min(.13, gap) if stack else 0
+            try:
+                # The 5 mm extraction grid must not round new diagonal intersections.
+                # A saved/reopened DXF already has floating precision.
+                frames = _match_storey([set_precision(r.polygon_m, 0) for r in group],
+                                        names, reference, tol)
+                shapes = _join_partitions(frames, gap)
+                shapes = _match_storey(shapes, names, joined, tol)
+                if sum(p.area for p in shapes) - unary_union(shapes).area > 1e-6:
+                    raise ValueError("共墙修正产生重叠，跳过本层修正。")
+                reference, joined = (frames,names), (shapes,names)
+                for room, shape in zip(group, shapes):
+                    room.polygon_m = shape
+            except (ValueError, GEOSException) as exc:
+                reference = joined = None
+                print(f"[提示] {_level_name(fi)} 保留原框。{exc}")
+
     if a.split_core:
         before_n = len(all_rooms)
         all_rooms = _split_perimeter_core(all_rooms, depth_m=a.core_depth, min_area_m2=a.core_min_area)
@@ -1635,11 +1927,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[分区] 周边/核心区切分（进深 {a.core_depth:g}m）：{before_n} -> {len(all_rooms)} 个空间")
 
     default_h = heights[0] if heights else 3.0
-    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, wwr_map)
+    model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, wwr_map, bool(stack) and not a.split_core)
     if model is None or not hb_rooms:
         print("[错误] 未能生成有效 3D 模型。")
         return 1
 
+    if not a.no_block_openings and any(by_floor.values()):
+        try:
+            model = _place_openings(model, by_floor, not any(wwr_map.values()))
+            hb_rooms = model.rooms
+        except Exception as ex:
+            print(f"[提示] 门窗未通过回读，保留原有模型。{ex}")
     try:
         gem_path = _export_gem(model, out_dir, base_name, ascii_gem=a.ascii_gem)
     except Exception as ex:
