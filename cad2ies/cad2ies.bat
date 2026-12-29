@@ -4,7 +4,7 @@ chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" (
-    echo 首次运行，正在自动配置运行环境...
+    echo First run detected - running setup.bat...
     call "%~dp0setup.bat" --no-pause
     if errorlevel 1 exit /b 1
 )
