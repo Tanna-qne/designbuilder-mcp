@@ -1,63 +1,35 @@
 """IES VE Python API script: batch-apply cad2ies rooms, groups, templates, and facade constructions.
 
-Built against the official IES VE Python API (`iesve`):
-  - VEProject.get_current_project() / project.thermal_templates(assigned=False)
-  - VEModel.get_bodies(selectedOnly=False) / assign_thermal_template_to_rooms()
-  - iesve.RoomGroups: create_grouping_scheme / create_room_group / assign_rooms_to_group
-  - VEBody.get_surfaces() / surface.orientation / body.assign_construction() / rebuild_adjacencies()
+Zero code-editing workflow for template mapping:
+  Step 1: Set PARAMS_CSV below (keep DRY_RUN = True) and run once inside IES VE
+          (Tools -> Python Script Editor).
+          -> It reads all Thermal Templates & Constructions already in your VE project,
+             auto-guesses the closest match for each space_type, and writes a tiny
+             Excel-openable file `iesve_mapping.csv` next to your *_params.csv.
+  Step 2: Open `iesve_mapping.csv` in Excel (only ~8 rows!), check/tweak the
+          `ve_target` column (all available VE names are listed right in the file),
+          and save.
+  Step 3: Change DRY_RUN = False below and run again -> applies Room Groups,
+          Thermal Templates, and (optional) Facade Constructions in one click!
 
-NOTE: Tested offline with a mock `iesve` module; NOT yet executed inside a live
-IES VE installation. Always run with DRY_RUN = True first to print your project's
-exact template/construction names and preview every assignment safely.
-
-Usage inside IES VE (Tools -> Python Script Editor):
-  1. Import <project>.gem via File -> Import -> BIM File.
-  2. Set PARAMS_CSV to your <project>_params.csv path.
-  3. Run once with DRY_RUN = True: it prints all thermal templates and constructions
-     already in your VE project, plus how each room will be grouped & assigned.
-  4. Fill TEMPLATE_MAP and (optionally) FACADE_WALL_CONSTRUCTIONS / FACADE_GLAZING_CONSTRUCTIONS,
-     set DRY_RUN = False, and run again.
+Built against the official IES VE Python API (`iesve`). Tested offline with a
+mock `iesve` module; verify with DRY_RUN = True first inside live IES VE.
 """
 from __future__ import annotations
 
 import csv
+import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
-# ===================== USER SETTINGS =====================
+# ===================== ONLY 2 SETTINGS TO TOUCH =====================
 PARAMS_CSV = r"C:\path\to\project_params.csv"
-DRY_RUN = True  # True = print plan & list VE templates only (safe); False = apply changes
+DRY_RUN = True  # Step 1: True (generates iesve_mapping.csv safely) -> Step 3: False (applies)
+# ====================================================================
 
-# 1) Create a Room Grouping Scheme in VE using `zone_id` from *_params.csv
 CREATE_ZONE_GROUPS = True
 GROUP_SCHEME_NAME = "cad2ies_Zones"
-
-# 2) Map cad2ies `space_type` -> exact Thermal Template name in VE Building Template Manager
-TEMPLATE_MAP: Dict[str, str] = {
-    "Office - open plan": "Office - Open Plan",
-    "Office - enclosed": "Office - Enclosed",
-    "Conference/meeting": "Conference",
-    "Corridor": "Corridor",
-    "Lobby": "Lobby",
-    "Restroom": "Restroom",
-    "Dormitory": "Dormitory",
-}
-
-# 3) Optional: assign constructions by exterior facade orientation ("N", "E", "S", "W", or "*")
-#    Leave a dict empty {} to skip construction assignment.
-#    Values can be either the construction ID or exact description name in VE CDB.
-FACADE_WALL_CONSTRUCTIONS: Dict[str, str] = {
-    # "N": "EXT_WALL_STD",
-    # "S": "EXT_WALL_STD",
-}
-FACADE_GLAZING_CONSTRUCTIONS: Dict[str, str] = {
-    # "N": "EXT_GLZ_NORTH",
-    # "S": "EXT_GLZ_LOWE_SOUTH",
-    # "E": "EXT_GLZ_LOWE_EW",
-    # "W": "EXT_GLZ_LOWE_EW",
-}
-# =========================================================
 
 PALETTE = [
     (90, 143, 214), (230, 168, 76), (59, 214, 113), (242, 116, 107),
@@ -65,9 +37,10 @@ PALETTE = [
 ]
 
 
-def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, int]]:
     by_id: Dict[str, dict] = {}
     by_name: Dict[str, dict] = {}
+    type_counts: Dict[str, int] = defaultdict(int)
     with Path(csv_path).open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             name = (row.get("name") or "").strip()
@@ -77,11 +50,43 @@ def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict]]:
             if rid:
                 by_id[rid] = row
             by_name[name] = row
-    return by_id, by_name
+            st = (row.get("space_type") or "").strip()
+            if st:
+                type_counts[st] += 1
+    return by_id, by_name, dict(type_counts)
+
+
+def _tokens(s: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if len(t) >= 2}
+
+
+def fuzzy_match_template(space_type: str, available_names: Sequence[str]) -> str:
+    """Pick the closest VE template name by case-insensitive exact match or token overlap."""
+    if not space_type or not available_names:
+        return ""
+    low = space_type.strip().lower()
+    for cand in available_names:
+        if cand.strip().lower() == low:
+            return cand
+    st_toks = _tokens(space_type)
+    if not st_toks:
+        return ""
+    best_name, best_score = "", 0.0
+    for cand in available_names:
+        ct = _tokens(cand)
+        if not ct:
+            continue
+        inter = len(st_toks & ct)
+        if inter == 0:
+            continue
+        # Recall on space_type tokens + small Jaccard tie-breaker
+        score = inter / len(st_toks) + 0.25 * (inter / len(st_toks | ct))
+        if score > best_score:
+            best_score, best_name = score, cand
+    return best_name if best_score >= 0.45 else ""
 
 
 def _cardinal_from_deg(deg: float) -> str:
-    """Convert IES VE surface orientation (degrees clockwise from North) to N/E/S/W."""
     d = deg % 360.0
     if d < 45.0 or d >= 315.0:
         return "N"
@@ -99,47 +104,105 @@ def _lookup_dir(mapping: Dict[str, str], direction: str) -> Optional[str]:
     return mapping.get(d) or mapping.get("*")
 
 
-def _load_cdb_constructions(iesve_mod) -> Dict[str, object]:
-    """Build {id_or_name: construction_obj} from the active VE Constructions Database."""
+def _load_cdb_constructions(iesve_mod) -> Tuple[Dict[str, object], List[str]]:
     out: Dict[str, object] = {}
+    names: List[str] = []
     try:
         db = iesve_mod.VECdbDatabase.get_current_database()
         projects = db.get_projects() if hasattr(db, "get_projects") else []
         for proj in projects:
             for cid, cobj in (proj.get_constructions() or {}).items():
-                out[str(cid)] = cobj
+                cid_s = str(cid)
+                out[cid_s] = cobj
                 cname = getattr(cobj, "description", None) or getattr(cobj, "name", None)
                 if cname:
                     out[str(cname)] = cobj
+                    names.append(f"{cid_s} ({cname})")
+                else:
+                    names.append(cid_s)
     except Exception as ex:
         print(f"[Note] Could not list CDB constructions automatically: {ex}")
-    return out
+    return out, sorted(set(names))
+
+
+def write_mapping_csv(
+    mapping_csv: Path,
+    type_counts: Dict[str, int],
+    ve_templates: Sequence[str],
+    ve_constructions: Sequence[str],
+) -> Path:
+    """Create a simple Excel-editable mapping CSV with auto-guessed VE template names."""
+    tpl_hint = " | ".join(ve_templates) if ve_templates else "(run inside IES VE to list project templates)"
+    cdb_hint = " | ".join(ve_constructions[:20]) if ve_constructions else "(optional: paste VE construction ID)"
+    cols = ["kind", "cad2ies_key", "room_count", "ve_target", "available_in_ve"]
+    with mapping_csv.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for st, cnt in sorted(type_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            guess = fuzzy_match_template(st, ve_templates)
+            w.writerow({
+                "kind": "template",
+                "cad2ies_key": st,
+                "room_count": cnt,
+                "ve_target": guess,
+                "available_in_ve": tpl_hint,
+            })
+        for kind, dirs in [("facade_wall", ["*", "N", "S", "E", "W"]), ("facade_glazing", ["*", "N", "S", "E", "W"])]:
+            for d in dirs:
+                w.writerow({
+                    "kind": kind,
+                    "cad2ies_key": d,
+                    "room_count": "",
+                    "ve_target": "",
+                    "available_in_ve": cdb_hint,
+                })
+    return mapping_csv
+
+
+def read_mapping_csv(mapping_csv: Path) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str]]:
+    tmap: Dict[str, str] = {}
+    wmap: Dict[str, str] = {}
+    gmap: Dict[str, str] = {}
+    with mapping_csv.open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            kind = (row.get("kind") or "").strip().lower()
+            key = (row.get("cad2ies_key") or "").strip()
+            target = (row.get("ve_target") or "").strip()
+            if not key or not target:
+                continue
+            if kind == "template":
+                tmap[key] = target
+            elif kind == "facade_wall":
+                wmap[key.upper()] = target
+            elif kind == "facade_glazing":
+                gmap[key.upper()] = target
+    return tmap, wmap, gmap
 
 
 def apply_params(
     params_csv: str = PARAMS_CSV,
     dry_run: bool = DRY_RUN,
+    mapping_csv: Optional[str] = None,
     create_zone_groups: bool = CREATE_ZONE_GROUPS,
     group_scheme_name: str = GROUP_SCHEME_NAME,
     template_map: Optional[Dict[str, str]] = None,
     wall_constructions: Optional[Dict[str, str]] = None,
     glazing_constructions: Optional[Dict[str, str]] = None,
     iesve_mod=None,
-) -> Dict[str, int]:
+) -> Dict[str, object]:
     if iesve_mod is None:
         import iesve as iesve_mod  # type: ignore
 
-    tmap = TEMPLATE_MAP if template_map is None else template_map
-    wmap = FACADE_WALL_CONSTRUCTIONS if wall_constructions is None else wall_constructions
-    gmap = FACADE_GLAZING_CONSTRUCTIONS if glazing_constructions is None else glazing_constructions
+    p_path = Path(params_csv)
+    m_path = Path(mapping_csv) if mapping_csv else p_path.with_name("iesve_mapping.csv")
 
-    by_id, by_name = load_params(params_csv)
+    by_id, by_name, type_counts = load_params(str(p_path))
     project = iesve_mod.VEProject.get_current_project()
     if not project:
         raise RuntimeError("No active IES VE project open.")
     model = project.models[0]
 
-    # 1. Inspect available thermal templates in the project
+    # 1. Inspect available thermal templates & constructions in the VE project
     templates_by_name: Dict[str, object] = {}
     try:
         raw_tpls = project.thermal_templates(assigned=False) or {}
@@ -149,11 +212,25 @@ def apply_params(
                 templates_by_name[tname] = tpl
     except Exception as ex:
         print(f"[Note] Could not read thermal_templates: {ex}")
+    ve_tpl_names = sorted(templates_by_name.keys())
+    cdb_map, ve_cdb_names = _load_cdb_constructions(iesve_mod)
+
+    # 2. Load or auto-create iesve_mapping.csv (so user never edits Python dicts)
+    if template_map is None and wall_constructions is None and glazing_constructions is None:
+        if not m_path.exists():
+            write_mapping_csv(m_path, type_counts, ve_tpl_names, ve_cdb_names)
+            print(f"[已生成对照表] {m_path}")
+            print("  用 Excel 打开核对 ve_target 列（已自动猜好最接近的模板名），保存后把 DRY_RUN 改成 False 重跑即可。")
+        tmap, wmap, gmap = read_mapping_csv(m_path)
+    else:
+        tmap = template_map or {}
+        wmap = wall_constructions or {}
+        gmap = glazing_constructions or {}
 
     print(f"=== IES VE Batch Apply (DRY_RUN={dry_run}) ===")
-    print(f"Available VE Thermal Templates ({len(templates_by_name)}): {sorted(templates_by_name.keys())}")
+    print(f"VE Thermal Templates ({len(ve_tpl_names)}): {ve_tpl_names}")
 
-    # 2. Match VE room bodies to *_params.csv
+    # 3. Match VE room bodies to *_params.csv
     all_bodies = model.get_bodies(selectedOnly=False)
     room_type = getattr(getattr(iesve_mod, "VEBody_type", None), "room", None)
     rooms = [b for b in all_bodies if room_type is None or getattr(b, "type", room_type) == room_type]
@@ -180,10 +257,8 @@ def apply_params(
             by_template[tpl_name].append(bid)
 
     print(f"Matched rooms: {matched}/{len(rooms)} (unmatched: {len(unmatched)})")
-    if unmatched:
-        print("  Unmatched:", ", ".join(unmatched[:15]))
 
-    # 3. Room Groups by zone_id
+    # 4. Room Groups by zone_id
     groups_created = 0
     if create_zone_groups and by_zone:
         print(f"\n[1/3 Room Groups] Scheme '{group_scheme_name}': {len(by_zone)} groups")
@@ -196,10 +271,10 @@ def apply_params(
                 rg.assign_rooms_to_group(scheme, gh, rids)
             groups_created += 1
 
-    # 4. Thermal Templates by space_type
+    # 5. Thermal Templates by space_type
     tpl_assigned_rooms = 0
     if by_template:
-        print(f"\n[2/3 Thermal Templates] {len(by_template)} template mappings")
+        print(f"\n[2/3 Thermal Templates] {len(by_template)} mappings")
         for tpl_name, rids in sorted(by_template.items()):
             tpl_obj = templates_by_name.get(tpl_name)
             if tpl_obj is None:
@@ -210,11 +285,10 @@ def apply_params(
                 model.assign_thermal_template_to_rooms(tpl_obj, rids)
             tpl_assigned_rooms += len(rids)
 
-    # 5. Facade Constructions by exterior wall/glazing orientation (optional)
+    # 6. Facade Constructions by orientation (optional)
     surf_assigned = 0
     if wmap or gmap:
         print("\n[3/3 Facade Constructions by orientation]")
-        cdb = _load_cdb_constructions(iesve_mod)
         for body in rooms:
             for surf in (body.get_surfaces() or []):
                 props = surf.get_properties() if hasattr(surf, "get_properties") else {}
@@ -230,7 +304,7 @@ def apply_params(
                 target_name = _lookup_dir(gmap if is_glz else wmap, card)
                 if not target_name:
                     continue
-                cobj = cdb.get(target_name, target_name)
+                cobj = cdb_map.get(target_name, target_name)
                 if not dry_run:
                     body.assign_construction(cobj, surf)
                 surf_assigned += 1
@@ -245,6 +319,7 @@ def apply_params(
         "groups": groups_created,
         "template_assigned_rooms": tpl_assigned_rooms,
         "facade_surfaces": surf_assigned,
+        "mapping_csv": str(m_path) if m_path.exists() else "",
     }
 
 

@@ -531,17 +531,32 @@ def test_12_iesve_apply_params_mock():
         VECdbDatabase=FakeCdb,
     )
 
-    stats = iap.apply_params(
-        params_csv=str(pcsv),
-        dry_run=False,
-        wall_constructions={"*": "WALL_ALL"},
-        glazing_constructions={"S": "GLZ_S"},
-        iesve_mod=fake_iesve,
-    )
+    # Step 1: DRY_RUN auto-generates iesve_mapping.csv with fuzzy-matched VE templates (zero dict editing!)
+    s1 = iap.apply_params(params_csv=str(pcsv), dry_run=True, iesve_mod=fake_iesve)
+    m_csv = Path(s1["mapping_csv"])
+    assert m_csv.exists(), "Expected auto-generated iesve_mapping.csv"
+    tmap_auto, _, _ = iap.read_mapping_csv(m_csv)
+    assert tmap_auto["Office - open plan"] == "Office - Open Plan", f"Fuzzy match failed: {tmap_auto}"
+    assert tmap_auto["Conference/meeting"] == "Conference", f"Fuzzy match failed: {tmap_auto}"
+    assert tmap_auto["Corridor"] == "Corridor", f"Fuzzy match failed: {tmap_auto}"
+
+    # Simulate user filling 2 facade rows in Excel (iesve_mapping.csv) and running DRY_RUN=False
+    m_rows = list(csv.DictReader(m_csv.open(encoding="utf-8-sig")))
+    for r in m_rows:
+        if r["kind"] == "facade_wall" and r["cad2ies_key"] == "*":
+            r["ve_target"] = "WALL_ALL"
+        if r["kind"] == "facade_glazing" and r["cad2ies_key"] == "S":
+            r["ve_target"] = "GLZ_S"
+    with m_csv.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(m_rows[0].keys()))
+        w.writeheader()
+        w.writerows(m_rows)
+
+    stats = iap.apply_params(params_csv=str(pcsv), dry_run=False, iesve_mod=fake_iesve)
     assert stats["matched_rooms"] == 3 and stats["groups"] == 3 and stats["template_assigned_rooms"] == 3
     assert stats["facade_surfaces"] == 3 and calls["rebuilt"] == 1
     assert ("RM000001", "OBJ_GLZ_S", 180.0) in calls["const_assigns"]
-    print(f"OK T12: mock iesve apply_params verified ({stats})")
+    print(f"OK T12: auto iesve_mapping.csv + mock iesve apply_params verified ({stats})")
 
 
 if __name__ == "__main__":
