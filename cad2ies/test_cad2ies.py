@@ -559,6 +559,69 @@ def test_12_iesve_apply_params_mock():
     print(f"OK T12: auto iesve_mapping.csv + mock iesve apply_params verified ({stats})")
 
 
+def test_13_auto_3d_checklist_and_export_loads():
+    print("\n=== TEST 13: auto _3d.html, _待确认清单.txt, and iesve_export_loads.py ===")
+    import types
+    import openpyxl
+    sys.path.insert(0, str(HERE))
+    import iesve_export_loads as iel
+
+    # Verify T1 automatically generated _3d.html and _待确认清单.txt
+    t1_res = OUT / "t1" / "res"
+    html3d = t1_res / "office_cn_3d.html"
+    chk = t1_res / "office_cn_待确认清单.txt"
+    assert html3d.exists() and html3d.stat().st_size > 4000, f"Missing/small 3D HTML: {html3d}"
+    assert "GEM 实读回检" in html3d.read_text(encoding="utf-8")
+    assert chk.exists(), f"Missing checklist: {chk}"
+    chk_txt = chk.read_text(encoding="utf-8")
+    assert "老师您好" in chk_txt and "共 6 个空间" in chk_txt, f"Unexpected checklist:\n{chk_txt}"
+
+    # Mock iesve.ResultsReader for iesve_export_loads.py
+    d = OUT / "t13"
+    d.mkdir(parents=True, exist_ok=True)
+    aps = d / "demo.aps"
+    aps.write_text("mock", encoding="utf-8")
+
+    class FakeBody:
+        def __init__(self, bid, name, area):
+            self.id = bid; self.name = name; self.floor_area = area; self.type = "room"
+
+    class FakeReader:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get_room_results(self, rid, aps_var, vista_var, level, s, e):
+            data = {
+                ("RM01", "Cooling plant sensible load"): [4.0, 12.0, 8.0],
+                ("RM01", "Heating plant sensible load"): [2.0, 6.0],
+                ("RM02", "Cooling plant sensible load"): [0.0, 0.0],
+                ("RM02", "Heating plant sensible load"): [0.0, 0.0],
+                ("RM03", "Cooling plant sensible load"): [1.0, 8.0],  # 8 kW / 20 m2 = 400 W/m2
+                ("RM03", "Heating plant sensible load"): [1.0, 2.0],
+            }
+            return data.get((rid, aps_var))
+
+    fake_proj = types.SimpleNamespace(
+        models=[types.SimpleNamespace(get_bodies=lambda selectedOnly=False: [
+            FakeBody("RM01", "开放办公区", 100.0),
+            FakeBody("RM02", "漏设模板房", 40.0),
+            FakeBody("RM03", "西晒过热房", 20.0),
+        ])]
+    )
+    fake_iesve = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: fake_proj),
+        ResultsReader=types.SimpleNamespace(open=lambda p: FakeReader()),
+    )
+    res = iel.export_loads(str(aps), out_dir=str(d), iesve_mod=fake_iesve)
+    flagged = {r["name"]: r["flags"] for r in res["flagged"]}
+    assert "漏设模板房" in flagged and "ZERO_COOLING" in flagged["漏设模板房"]
+    assert "西晒过热房" in flagged and "HIGH_COOLING" in flagged["西晒过热房"]
+    assert "开放办公区" not in flagged
+    wb = openpyxl.load_workbook(res["out_xlsx"])
+    assert wb.sheetnames == ["Room_Loads", "Summary"]
+    print(f"OK T13: 3D HTML + checklist + mock iesve_export_loads verified (flagged={flagged})")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -574,4 +637,5 @@ if __name__ == "__main__":
     test_10_check_tools()
     test_11_ascii_gem()
     test_12_iesve_apply_params_mock()
+    test_13_auto_3d_checklist_and_export_loads()
     print("\nALL TESTS PASSED")

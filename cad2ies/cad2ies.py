@@ -1953,14 +1953,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_csv(hb_rooms, csv_path, default_h, core_min_area=a.core_min_area)
     params_path = out_dir / f"{base_name}_params.csv"
     params_xlsx = out_dir / f"{base_name}_params.xlsx"
+    checklist_path = None
     try:
         import room_params
         stats = room_params.generate_params(csv_path, params_path)
         params_xlsx = Path(stats["out_xlsx"]) if stats.get("out_xlsx") else None
+        checklist_path = Path(stats["out_checklist"]) if stats.get("out_checklist") else None
     except Exception as ex:
         print(f"[提示] 参数初表生成跳过（.gem 不受影响）: {ex}")
         params_path = None
         params_xlsx = None
+    html3d_path = out_dir / f"{base_name}_3d.html"
+    if gem_path and gem_path.exists():
+        try:
+            import gem_preview
+            gem_preview.build_html(gem_path, csv_path, html3d_path, f"{base_name}（GEM 实读 3D 预览）")
+        except Exception as ex:
+            print(f"[提示] 3D 预览生成跳过（.gem 不受影响）: {ex}")
+            html3d_path = None
+    else:
+        html3d_path = None
     png_path = out_dir / f"{base_name}_preview.png"
     if a.preview:
         _write_preview_png(hb_rooms, png_path, base_name)
@@ -1988,6 +2000,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  [用途/热区/照明新风表] {params_path}")
     if params_xlsx and params_xlsx.exists():
         print(f"  [动态公式 Excel 表]   {params_xlsx}")
+    if checklist_path and checklist_path.exists():
+        print(f"  [导师确认消息草稿]   {checklist_path}")
+    if html3d_path and html3d_path.exists():
+        print(f"  [3D 交互预览网页]    {html3d_path}")
     if a.preview:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:

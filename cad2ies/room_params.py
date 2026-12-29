@@ -231,6 +231,66 @@ def _write_xlsx(
     return out_xlsx
 
 
+def _write_confirm_checklist(
+    out_txt: Path,
+    out_rows: List[Dict[str, object]],
+    unmatched: List[str],
+    zone_count: int,
+    missing_tables: Sequence[str],
+) -> Path:
+    """Write a short, ready-to-paste Chinese message for confirming open items with a mentor."""
+    from collections import defaultdict
+    total_rooms = len(out_rows)
+    total_area = sum(float(r["area_m2"]) for r in out_rows)
+    classified = total_rooms - len(unmatched)
+
+    unmatched_grp: Dict[str, List[float]] = defaultdict(list)
+    big_rooms: List[Tuple[str, float]] = []
+    for r in out_rows:
+        if not r["space_type"]:
+            unmatched_grp[str(r["name"])].append(float(r["area_m2"]))
+        if r.get("perimeter_hint"):
+            big_rooms.append((f"{r['floor']} {r['name']}", float(r["area_m2"])))
+
+    lines = [
+        "【给导师的确认消息草稿（可直接复制修改）】",
+        "",
+        f"老师您好，模型和房间清单我先整理了一版（共 {total_rooms} 个空间，合计 {total_area:.1f} m²，已自动归类 {classified} 间，初步合并为 {zone_count} 个建议热区）。有几个项目口径想跟您确认一下：",
+        "",
+    ]
+    item_no = 1
+    if unmatched_grp:
+        parts = []
+        for nm, areas in sorted(unmatched_grp.items(), key=lambda kv: (-len(kv[1]), -sum(kv[1]))):
+            parts.append(f"「{nm}」({len(areas)} 间，共 {sum(areas):.1f} m²)")
+        lines.append(
+            f"{item_no}. 未自动匹配的空间类型：" + "、".join(parts[:8]) +
+            (" 等" if len(parts) > 8 else "") +
+            "。请问按项目口径应该归到哪一类（例如储藏/卫生间/无空调），还是直接并入相邻空间？"
+        )
+        item_no += 1
+    if big_rooms:
+        sample = "、".join(f"{nm} ({a:.0f} m²)" for nm, a in big_rooms[:5])
+        lines.append(
+            f"{item_no}. 大面积空调空间：{sample}" +
+            (" 等" if len(big_rooms) > 5 else "") +
+            "。请问是否需要按 4.5 m 进深切分周边区和核心区？"
+        )
+        item_no += 1
+    if missing_tables:
+        lines.append(
+            f"{item_no}. 规范版本确认：请问本项目照明功率限值和最小新风量是按 ASHRAE 90.1 / 62.1 的哪个版本（2010 / 2016 / 2019）？会议室、大堂等空间的人数是按建筑图还是按规范默认密度？"
+        )
+        item_no += 1
+    lines.append(
+        f"{item_no}. 模板与围护：请问咱们公司项目库里对应的热模板和外墙/外窗构造名称是哪几个？我已准备好 Excel 对照表，确认后我直接批量导入 IES VE。"
+    )
+    lines.extend(["", "谢谢老师！"])
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_txt
+
+
 def generate_params(
     rooms_csv: Path | str,
     out_csv: Path | str,
@@ -381,6 +441,13 @@ def generate_params(
         except Exception as ex:
             print(f"[提示] Excel 生成跳过（CSV 不受影响）: {ex}")
 
+    checklist_path: Optional[Path] = None
+    try:
+        chk_target = out_path.with_name(out_path.stem.removesuffix("_params") + "_待确认清单.txt")
+        checklist_path = _write_confirm_checklist(chk_target, out_rows, unmatched, len(zones), sorted(missing_tables))
+    except Exception as ex:
+        print(f"[提示] 待确认清单生成跳过: {ex}")
+
     return {
         "rooms": len(out_rows),
         "classified": len(out_rows) - len(unmatched),
@@ -389,6 +456,7 @@ def generate_params(
         "missing_tables": sorted(missing_tables),
         "out_csv": str(out_path),
         "out_xlsx": str(out_xlsx_path) if out_xlsx_path else "",
+        "out_checklist": str(checklist_path) if checklist_path else "",
     }
 
 
