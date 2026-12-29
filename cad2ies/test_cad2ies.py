@@ -1564,6 +1564,93 @@ def test_19_edit_dxf_roundtrip_consistency():
     print("OK T19: #23/#24 _edit_rooms.dxf round-trip parity, origin/ID preservation, copy-guard & manual-frame preservation verified")
 
 
+def test_20_review_workbench():
+    print("\n=== TEST 20: #22 Milestone 1 review_workbench.py (click-to-fill, bridge, confirm, re-export, undo) ===")
+    import json
+    import urllib.request
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import review_workbench as rw
+
+    d = OUT / "t20"
+    d.mkdir(parents=True, exist_ok=True)
+    # Build a synthetic floor with 1 closed office + 1 corridor with a 1.6m doorway opening to outside
+    dxf = d / "plan3f.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("WALL")
+    doc.layers.add("TEXT")
+    msp = doc.modelspace()
+    # Closed office (0..5m x 0..4m)
+    _add_rect(msp, 0, 0, 5000, 4000, "WALL")
+    _add_text(msp, "办公室", 2500, 2000, "TEXT")
+    # Adjacent corridor (5.2..12m x 0..4m) with an open 1.6m doorway on the right wall (y: 1.2..2.8m)
+    msp.add_lwpolyline([(5200, 0), (12000, 0), (12000, 1200)], dxfattribs={"layer": "WALL"})
+    msp.add_lwpolyline([(12000, 2800), (12000, 4000), (5200, 4000), (5200, 0)], dxfattribs={"layer": "WALL"})
+    _add_text(msp, "走道", 8500, 2000, "TEXT")
+    doc.saveas(dxf)
+
+    out_init = d / "init"
+    assert cad2ies.main([str(dxf), "--mode", "walls", "--height", "3.6", "--out", str(out_init)]) == 0
+    edit_dxf = out_init / "plan3f_edit_rooms.dxf"
+    src_mtime_before = edit_dxf.stat().st_mtime_ns
+    src_bytes_before = edit_dxf.read_bytes()
+
+    wb_out = d / "wb_out"
+    sess = rw.WorkbenchSession(edit_dxf, out_dir=wb_out)
+    assert len(sess.rooms) == 1 and len(sess.review_items) == 1 and sess.review_items[0]["label"] == "走道", sess.review_items
+
+    # 1. Click inside existing room -> INSIDE_EXISTING, no state change
+    r_in = sess.propose_room(2.5, 2.0)
+    assert r_in["status"] == "INSIDE_EXISTING" and len(sess.rooms) == 1
+
+    # 2. Click inside 走道 -> auto-seals the 1.6m doorway and returns ~27 m2 candidate WITHOUT mutating rooms
+    cand = sess.propose_room(8.5, 2.0)
+    assert cand["status"] == "OK" and cand["suggested_name"] == "走道" and cand["area_m2"] > 20.0, cand
+    assert cand["temp_seal_count"] >= 1 and not cand["overlaps"], cand
+    assert len(sess.rooms) == 1, "Proposal/cancel must never mutate confirmed rooms!"
+
+    # 3. Overlapping polygon must be rejected by confirm_candidate
+    bad_ov = sess.confirm_candidate([(0, 0), (5, 0), (5, 4), (0, 4)], name="重叠框", run_export=False)
+    assert bad_ov["status"] == "OVERLAP_CONFLICT" and len(sess.rooms) == 1
+
+    # 4. Confirm candidate -> saves new DXF copy, re-exports GEM/CSV/Excel, review_items drops 1 -> 0!
+    c_res = sess.confirm_candidate(cand["polygon"], holes=cand["holes"], name="走道", run_export=True)
+    assert c_res["status"] == "OK" and c_res["export"]["exported"] and len(sess.rooms) == 2, c_res
+    assert len(sess.review_items) == 0, f"走道 should now be covered: {sess.review_items}"
+    exp_dir = Path(c_res["export"]["export_dir"])
+    gem_files = list(exp_dir.glob("*.gem"))
+    assert gem_files and len(model_from_ies(str(gem_files[0])).rooms) == 2
+    # Source edit DXF must remain 100% untouched!
+    assert edit_dxf.read_bytes() == src_bytes_before and edit_dxf.stat().st_mtime_ns == src_mtime_before
+
+    # 5. Undo -> restores 1 room, brings 走道 back into review_items, and re-exports 1-room GEM!
+    u_res = sess.undo(run_export=True)
+    assert u_res["status"] == "OK" and len(sess.rooms) == 1 and len(sess.review_items) == 1, u_res
+    assert sess.review_items[0]["label"] == "走道"
+
+    # 6. Manual closing bridge line + HTTP local server smoke-check
+    b_res = sess.add_bridge(12.0, 1.2, 12.0, 2.8)
+    assert b_res["status"] == "OK"
+    cand2 = sess.propose_room(8.5, 2.0, close_mm=150)
+    assert cand2["status"] == "OK" and cand2["area_m2"] > 20.0, cand2
+
+    srv = rw.create_server(sess, port=0)
+    port = srv.server_address[1]
+    import threading
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["floor"] == "3F" and len(st["review_items"]) == 1 and len(st["extra_bridges"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print(f"OK T20: #22 review_workbench click-to-fill ({cand['area_m2']} m2), bridge, re-export, undo & local HTTP verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -1587,4 +1674,5 @@ if __name__ == "__main__":
     test_17_desensitized_error_log()
     test_18_review_labels()
     test_19_edit_dxf_roundtrip_consistency()
+    test_20_review_workbench()
     print("\nALL TESTS PASSED")

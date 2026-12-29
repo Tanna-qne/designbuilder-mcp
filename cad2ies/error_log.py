@@ -39,6 +39,7 @@ OWN_SCRIPTS = {
     "iesve_export_loads.py",
     "check_tools.py",
     "gem_preview.py",
+    "review_workbench.py",
     "error_log.py",
 }
 SAFE_VALUE_FLAGS = {
