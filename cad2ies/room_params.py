@@ -270,13 +270,19 @@ def _write_xlsx(
 
     last_r = len(out_rows) + 1
     tot_r = last_r + 1
+    n_rooms = len(out_rows)
     ws.cell(row=tot_r, column=3, value="TOTAL").font = bold_font
-    ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})" if out_rows else 0)
-    ws.cell(row=tot_r, column=5, value=f"=SUM(E2:E{last_r})" if out_rows else 0)
-    ws.cell(row=tot_r, column=14, value=f"=SUM(N2:N{last_r})" if out_rows else 0)
-    ws.cell(row=tot_r, column=15, value=f"=SUM(O2:O{last_r})" if out_rows else 0)
-    ws.cell(row=tot_r, column=23, value=f"=SUM(W2:W{last_r})" if out_rows else 0)
-    ws.cell(row=tot_r, column=24, value=f"=SUM(X2:X{last_r})" if out_rows else 0)
+    if out_rows:
+        ws.cell(row=tot_r, column=4, value=f'=IF(COUNT(D2:D{last_r})=0,"",SUM(D2:D{last_r}))')
+        ws.cell(row=tot_r, column=5, value=f'=IF(COUNT(E2:E{last_r})=0,"",SUM(E2:E{last_r}))')
+        ws.cell(row=tot_r, column=14, value=f'=IF(COUNT(N2:N{last_r})=0,"",SUM(N2:N{last_r}))')
+        ws.cell(row=tot_r, column=15, value=f'=IF(COUNT(O2:O{last_r})=0,"",SUM(O2:O{last_r}))')
+        ws.cell(row=tot_r, column=16, value=f'=IF(AND(COUNT(O2:O{last_r})>0,COUNT(O2:O{last_r})<{n_rooms}),"已填 "&COUNT(O2:O{last_r})&"/{n_rooms} 间小计","")')
+        ws.cell(row=tot_r, column=22, value=f'=IF(AND(COUNT(W2:W{last_r})>0,COUNT(W2:W{last_r})<{n_rooms}),"已填 "&COUNT(W2:W{last_r})&"/{n_rooms} 间小计","")')
+        ws.cell(row=tot_r, column=23, value=f'=IF(COUNT(W2:W{last_r})=0,"",SUM(W2:W{last_r}))')
+        ws.cell(row=tot_r, column=24, value=f'=IF(COUNT(X2:X{last_r})=0,"",SUM(X2:X{last_r}))')
+        for col_i, fmt in [(4, "0.0"), (5, "0.0"), (14, "0"), (15, "0"), (23, "0"), (24, "0.0")]:
+            ws.cell(row=tot_r, column=col_i).number_format = fmt
     for col_i in range(1, len(cols) + 1):
         c = ws.cell(row=tot_r, column=col_i)
         c.font = bold_font

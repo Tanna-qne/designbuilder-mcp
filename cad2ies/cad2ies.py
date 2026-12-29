@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import warnings
 import shutil
 import tempfile
@@ -1750,7 +1751,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(a.out).resolve() if a.out else first.parent / f"{base_name}_ies"
     # Keep previous work intact and never show an old GEM after an empty run.
     if not a.out and out_dir.exists() and any(out_dir.iterdir()):
-        import time
         out_dir = Path(tempfile.mkdtemp(prefix=base_name+"_ies_"+time.strftime("%H%M%S")+"_",dir=first.parent))
     out_dir.mkdir(parents=True, exist_ok=True)
     if a.desktop and any(Path(p).suffix.lower() == ".csv" for p in a.dxf):
@@ -1960,11 +1960,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if len(all_rooms) != before_n:
             print(f"[分区] 周边/核心区切分（进深 {a.core_depth:g}m）：{before_n} -> {len(all_rooms)} 个空间")
 
+    def _write_manifest(status: str, published: List[Path], archived_dir: str = "", ov_list=None) -> None:
+        manifest = {
+            "status": status,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "base_name": base_name,
+            "inputs": [str(Path(p).resolve()) for p in a.dxf],
+            "published_files": [p.name for p in published if p and p.exists()],
+            "clean_underlays": [p.name for p in clean_files if p and p.exists()],
+        }
+        if archived_dir:
+            manifest["archived_previous_dir"] = archived_dir
+        if ov_list:
+            manifest["overlaps"] = [
+                {"floor": fl, "room_a": na, "room_b": nb, "overlap_m2": ov}
+                for fl, na, nb, ov in ov_list
+            ]
+        (out_dir / "run_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
     overlaps = _find_floor_overlaps(all_rooms, tol_m2=0.01)
     if overlaps:
+        # Archive any stale deliverables for the same base_name in a reused --out folder
+        # so downstream tools cannot accidentally pick up an earlier valid run's files.
+        stale_names = [
+            f"{base_name}.gem",
+            f"{base_name}.xml",
+            f"{base_name}_rooms.csv",
+            f"{base_name}_params.csv",
+            f"{base_name}_params.xlsx",
+            f"{base_name}_3d.html",
+            f"{base_name}_待确认清单.txt",
+            f"{base_name}_preview.png",
+        ]
+        stale_existing = [out_dir / fn for fn in stale_names if (out_dir / fn).exists()]
+        archived_rel = ""
+        if stale_existing:
+            arch_dir = out_dir / f"_previous_valid_{time.strftime('%Y%m%d_%H%M%S')}"
+            suffix = 1
+            while arch_dir.exists():
+                suffix += 1
+                arch_dir = out_dir / f"_previous_valid_{time.strftime('%Y%m%d_%H%M%S')}_{suffix}"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            for sf in stale_existing:
+                shutil.move(str(sf), str(arch_dir / sf.name))
+            archived_rel = arch_dir.name
+        _write_manifest("FAILED_OVERLAP", [], archived_dir=archived_rel, ov_list=overlaps)
         print("\n[错误] 检测到同层房间轮廓实体重叠，已中止正式 GEM 与面积汇总导出（底图/编辑图已保留）：")
         for fl, na, nb, ov in overlaps[:20]:
             print(f"  - [{fl}] 「{na}」与「{nb}」重叠 {ov:.3f} m²")
+        if archived_rel:
+            print(f"  [隔离] 目录中上一版旧成果已移至 {archived_rel}/ 备查，避免被误读为本轮输出。")
         print("请先在 CAD 编辑图中修正重叠框后重跑。")
         return 2
 
@@ -2050,6 +2097,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:
         print(f"  [精简底图 DXF]   {cf}")
+    _write_manifest(
+        "OK" if gem_path else "FAILED_GEM",
+        [p for p in [gem_path, xml_path, csv_path, params_path, params_xlsx, checklist_path, html3d_path, png_path if a.preview else None] if p],
+    )
     if a.desktop:
         os.startfile(out_dir)
     print("如发现单位明显不对（例如外包尺寸成了 30000m），加 --units mm 或 --units in 重跑即可。")

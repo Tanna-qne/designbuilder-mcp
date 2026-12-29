@@ -37,6 +37,11 @@ PALETTE = [
 ]
 
 
+def _is_auto_room_id(rid: str) -> bool:
+    """Sequential RM000001 IDs from cad2ies.py are local to one export and can shift across revisions."""
+    return bool(re.fullmatch(r"RM\d{6}", (rid or "").strip()))
+
+
 def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, int], set[str], Dict[str, List[dict]]]:
     """Load *_params.csv safely:
     - by_id: only unique room_ids (duplicates recorded in dup_ids)
@@ -268,6 +273,8 @@ def apply_params(
             ve_name_counts[bname] += 1
 
     used_csv_rows: set[int] = set()
+    conflicted_csv_rows: set[int] = set()
+    has_auto_id_mismatch = False
     deferred: List[Tuple[str, str]] = []
 
     def _bind(bid: str, row: Dict[str, str]) -> None:
@@ -291,6 +298,22 @@ def apply_params(
             continue
         row = by_id.get(bid)
         if row is not None:
+            csv_name = (row.get("name") or "").strip()
+            # Guard against applying an older revision's CSV with shifted sequential RM000001 IDs
+            if (
+                _is_auto_room_id(bid)
+                and bname
+                and csv_name
+                and bname != bid
+                and bname.strip().lower() != csv_name.strip().lower()
+            ):
+                has_auto_id_mismatch = True
+                conflicted_csv_rows.add(id(row))
+                ambiguous.append(
+                    f"{bid} (VE='{bname}' vs CSV='{csv_name}'): auto room_id name mismatch — "
+                    f"CSV may be from another revision; re-export params from current model"
+                )
+                continue
             _bind(bid, row)
         else:
             deferred.append((bid, bname))
@@ -303,6 +326,13 @@ def apply_params(
         row = by_unique_name.get(bname)
         if row is None:
             unmatched.append(f"{bid} ({bname})")
+            continue
+        if id(row) in conflicted_csv_rows or (
+            has_auto_id_mismatch and _is_auto_room_id(str(row.get("room_id") or ""))
+        ):
+            ambiguous.append(
+                f"{bid} ({bname}): skipped because CSV auto room_ids conflict with current VE model revision"
+            )
             continue
         if id(row) in used_csv_rows:
             ambiguous.append(

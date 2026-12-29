@@ -52,25 +52,37 @@ HEATING_CANDIDATES = [
 ]
 
 
-def _peak_kw_from_series(arr) -> Optional[float]:
+def _peak_kw_from_series(arr, unit: str = "kW") -> Optional[float]:
+    """Compute peak magnitude in kW using an explicit unit ('kW' or 'W') — no magic threshold jump."""
     if arr is None:
         return None
+    u = (unit or "kW").strip().lower()
+    if u == "kw":
+        scale = 1.0
+    elif u == "w":
+        scale = 1.0 / 1000.0
+    else:
+        raise ValueError(f"Unsupported load series unit: {unit!r} (use 'kW' or 'W')")
     try:
         vals = [abs(float(x)) for x in arr]
     except TypeError:
         return None
     if not vals:
         return None
-    peak = max(vals)
-    # IES VE APS room sensible loads are commonly in kW; if clearly in W (> 5000 for one room), convert
-    return peak / 1000.0 if peak > 5000.0 else peak
+    return max(vals) * scale
 
 
-def _read_room_peak_kw(reader, room_id: str, candidates: Sequence[Tuple[str, str]]) -> float:
+def _read_room_peak_kw(
+    reader,
+    room_id: str,
+    candidates: Sequence[Tuple[str, str]],
+    unit: str = "kW",
+) -> Optional[float]:
+    """Read a room's peak load (kW). Returns None if all requested variables fail (never silently 0)."""
     for aps_var, vista_var in candidates:
         try:
             arr = reader.get_room_results(room_id, aps_var, vista_var, "z", -1, -1)
-            val = _peak_kw_from_series(arr)
+            val = _peak_kw_from_series(arr, unit=unit)
             if val is not None:
                 return val
         except Exception:
@@ -78,17 +90,14 @@ def _read_room_peak_kw(reader, room_id: str, candidates: Sequence[Tuple[str, str
         try:
             d = reader.get_all_room_results(room_id, aps_var, "z", -1, -1)
             if isinstance(d, dict):
-                if vista_var in d:
-                    val = _peak_kw_from_series(d[vista_var])
-                    if val is not None:
-                        return val
-                for v in d.values():
-                    val = _peak_kw_from_series(v)
-                    if val is not None:
-                        return val
+                for key in (vista_var, aps_var):
+                    if key in d:
+                        val = _peak_kw_from_series(d[key], unit=unit)
+                        if val is not None:
+                            return val
         except Exception:
             pass
-    return 0.0
+    return None
 
 
 def _write_loads_xlsx(out_xlsx: Path, rows: List[Dict[str, object]], summary: Dict[str, object]) -> Optional[Path]:
@@ -129,16 +138,18 @@ def _write_loads_xlsx(out_xlsx: Path, rows: List[Dict[str, object]], summary: Di
     ws2["A1"].fill = ws2["B1"].fill = hdr_fill
     for k, v in [
         ("Total Rooms", summary["rooms"]),
-        ("Total Area (m2)", summary["total_area_m2"]),
-        ("Sum of Room Peak Cooling (kW)", summary["total_cooling_kw"]),
+        ("Valid Rooms (Read OK)", summary.get("valid_rooms", summary["rooms"])),
+        ("Read-Failed Rooms", len(summary.get("read_failed_rooms", []))),
+        ("Valid Area (m2)", summary["total_area_m2"]),
+        ("Sum of Room Peak Cooling (kW, non-coincident)", summary["total_cooling_kw"]),
         ("Avg Cooling Density (W/m2)", summary["avg_cooling_w_m2"]),
-        ("Sum of Room Peak Heating (kW)", summary["total_heating_kw"]),
+        ("Sum of Room Peak Heating (kW, non-coincident)", summary["total_heating_kw"]),
         ("Avg Heating Density (W/m2)", summary["avg_heating_w_m2"]),
         ("Flagged Abnormal Rooms", len(summary["flagged"])),
     ]:
         ws2.append([k, v])
-    ws2.column_dimensions["A"].width = 32
-    ws2.column_dimensions["B"].width = 16
+    ws2.column_dimensions["A"].width = 44
+    ws2.column_dimensions["B"].width = 18
 
     wb.save(out_xlsx)
     return out_xlsx
@@ -149,6 +160,7 @@ def export_loads(
     out_dir: str = OUT_DIR,
     cool_max: float = COOL_MAX_WM2,
     heat_max: float = HEAT_MAX_WM2,
+    unit: str = "kW",
     iesve_mod=None,
 ) -> Dict[str, object]:
     if iesve_mod is None:
@@ -166,7 +178,10 @@ def export_loads(
 
     checked: List[Dict[str, object]] = []
     flagged: List[Dict[str, object]] = []
+    read_failed: List[str] = []
     tot_area = tot_cool = tot_heat = 0.0
+    valid_cool_area = valid_heat_area = 0.0
+    valid_rooms = 0
 
     with iesve_mod.ResultsReader.open(str(res_path)) as reader:
         for body in rooms:
@@ -179,33 +194,47 @@ def export_loads(
                 except Exception:
                     area = 0.0
             cond = not any(k in name.lower() for k in UNCONDITIONED_KEYWORDS)
-            cool_kw = _read_room_peak_kw(reader, rid, COOLING_CANDIDATES)
-            heat_kw = _read_room_peak_kw(reader, rid, HEATING_CANDIDATES)
+            cool_kw = _read_room_peak_kw(reader, rid, COOLING_CANDIDATES, unit=unit)
+            heat_kw = _read_room_peak_kw(reader, rid, HEATING_CANDIDATES, unit=unit)
 
             flags: List[str] = []
             cool_wm2 = heat_wm2 = None
+            if cool_kw is None or heat_kw is None:
+                missing_parts = []
+                if cool_kw is None:
+                    missing_parts.append("COOLING")
+                if heat_kw is None:
+                    missing_parts.append("HEATING")
+                flags.append("READ_FAILED(" + "+".join(missing_parts) + ")")
+                read_failed.append(f"{rid} ({name})")
             if area <= 0:
                 flags.append("ZERO_OR_MISSING_AREA")
             else:
-                tot_area += area
-                tot_cool += cool_kw
-                tot_heat += heat_kw
-                cool_wm2 = cool_kw * 1000.0 / area
-                heat_wm2 = heat_kw * 1000.0 / area
-                if cond and cool_wm2 <= 0.1:
-                    flags.append("ZERO_COOLING")
-                if cool_wm2 > cool_max:
-                    flags.append(f"HIGH_COOLING>{cool_max:g}")
-                if heat_wm2 > heat_max:
-                    flags.append(f"HIGH_HEATING>{heat_max:g}")
+                if cool_kw is not None and heat_kw is not None:
+                    tot_area += area
+                    valid_rooms += 1
+                if cool_kw is not None:
+                    tot_cool += cool_kw
+                    valid_cool_area += area
+                    cool_wm2 = cool_kw * 1000.0 / area
+                    if cond and cool_wm2 <= 0.1:
+                        flags.append("ZERO_COOLING")
+                    if cool_wm2 > cool_max:
+                        flags.append(f"HIGH_COOLING>{cool_max:g}")
+                if heat_kw is not None:
+                    tot_heat += heat_kw
+                    valid_heat_area += area
+                    heat_wm2 = heat_kw * 1000.0 / area
+                    if heat_wm2 > heat_max:
+                        flags.append(f"HIGH_HEATING>{heat_max:g}")
 
             rec = {
                 "room_id": rid,
                 "name": name,
                 "area_m2": round(area, 2),
                 "conditioned": "Yes" if cond else "No",
-                "cooling_kw": round(cool_kw, 2),
-                "heating_kw": round(heat_kw, 2),
+                "cooling_kw": round(cool_kw, 2) if cool_kw is not None else "",
+                "heating_kw": round(heat_kw, 2) if heat_kw is not None else "",
                 "cooling_w_m2": round(cool_wm2, 1) if cool_wm2 is not None else "",
                 "heating_w_m2": round(heat_wm2, 1) if heat_wm2 is not None else "",
                 "flags": "; ".join(flags),
@@ -223,19 +252,23 @@ def export_loads(
 
     summary = {
         "rooms": len(checked),
+        "valid_rooms": valid_rooms,
+        "read_failed_rooms": read_failed,
         "total_area_m2": round(tot_area, 1),
         "total_cooling_kw": round(tot_cool, 2),
         "total_heating_kw": round(tot_heat, 2),
-        "avg_cooling_w_m2": round(tot_cool * 1000.0 / tot_area, 1) if tot_area > 0 else 0.0,
-        "avg_heating_w_m2": round(tot_heat * 1000.0 / tot_area, 1) if tot_area > 0 else 0.0,
+        "avg_cooling_w_m2": round(tot_cool * 1000.0 / valid_cool_area, 1) if valid_cool_area > 0 else "",
+        "avg_heating_w_m2": round(tot_heat * 1000.0 / valid_heat_area, 1) if valid_heat_area > 0 else "",
         "flagged": flagged,
         "out_csv": str(csv_path),
     }
     xlsx_path = _write_loads_xlsx(dest / f"{res_path.stem}_loads_check.xlsx", checked, summary)
     summary["out_xlsx"] = str(xlsx_path) if xlsx_path else ""
 
-    print(f"[IES VE 负荷导出体检] {summary['rooms']} 间 | 总面积 {summary['total_area_m2']} m²")
-    print(f"  总冷负荷 {summary['total_cooling_kw']} kW（平均 {summary['avg_cooling_w_m2']} W/m²） | 总热负荷 {summary['total_heating_kw']} kW（平均 {summary['avg_heating_w_m2']} W/m²）")
+    print(f"[IES VE 负荷导出体检] 共 {summary['rooms']} 间（有效读取 {valid_rooms} 间，读取失败 {len(read_failed)} 间）| 有效面积 {summary['total_area_m2']} m²")
+    print(f"  房间峰值之和（非同时峰值）冷 {summary['total_cooling_kw']} kW（平均 {summary['avg_cooling_w_m2']} W/m²）| 热 {summary['total_heating_kw']} kW（平均 {summary['avg_heating_w_m2']} W/m²）")
+    if read_failed:
+        print(f"  [读取失败房间] {', '.join(read_failed[:15])}")
     print(f"  异常房间: {len(flagged)} 间 | CSV: {csv_path}")
     if xlsx_path:
         print(f"  标红 Excel: {xlsx_path}")
@@ -406,8 +439,9 @@ def compare_results(
     for idx, cat in enumerate(cats, start=2):
         has_b = cat in base_eu
         has_p = cat in prop_eu
-        bv = round(base_eu[cat], 1) if has_b else (f"PARTIAL ({base_partial[cat]})" if cat in base_partial else "MISSING")
-        pv = round(prop_eu[cat], 1) if has_p else (f"PARTIAL ({prop_partial[cat]})" if cat in prop_partial else "MISSING")
+        # Preserve raw precision in Excel cells and format display decimals via number_format (#15)
+        bv = base_eu[cat] if has_b else (f"PARTIAL ({base_partial[cat]})" if cat in base_partial else "MISSING")
+        pv = prop_eu[cat] if has_p else (f"PARTIAL ({prop_partial[cat]})" if cat in prop_partial else "MISSING")
         if has_b and has_p:
             tot_b += base_eu[cat]
             tot_p += prop_eu[cat]
@@ -417,11 +451,16 @@ def compare_results(
                 bv,
                 pv,
                 f"=B{idx}-C{idx}",
-                f'=IF(B{idx}=0,0,(B{idx}-C{idx})/B{idx})',
-                f"=ROUND(B{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-                f"=ROUND(C{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+                f'=IF(B{idx}=0,IF(C{idx}=0,0,"N/A"),(B{idx}-C{idx})/B{idx})',
+                f"=B{idx}/{total_area_m2}" if total_area_m2 > 0 else "",
+                f"=C{idx}/{total_area_m2}" if total_area_m2 > 0 else "",
             ])
+            for ci in (2, 3, 4):
+                ws.cell(row=idx, column=ci).number_format = "#,##0.0"
             ws.cell(row=idx, column=5).number_format = "0.0%"
+            if total_area_m2 > 0:
+                ws.cell(row=idx, column=6).number_format = "0.00"
+                ws.cell(row=idx, column=7).number_format = "0.00"
         else:
             status_tag = "PARTIAL" if (cat in base_partial or cat in prop_partial) else "MISSING"
             ws.append([cat, bv, pv, "", status_tag, "", ""])
@@ -430,16 +469,25 @@ def compare_results(
 
     last_r = len(cats) + 1
     tot_r = last_r + 1
-    if incomplete:
+    if not cats:
+        ws.append(["NO COMPARABLE DATA", "", "", "", "EMPTY", "", ""])
+        for i in range(1, len(hdr) + 1):
+            c = ws.cell(row=tot_r, column=i)
+            c.font = bold
+            c.fill = miss_fill
+        chart_anchor = f"A{tot_r + 2}"
+    elif incomplete:
         ws.append([
             "TOTAL (INCOMPLETE)",
-            round(tot_b, 1),
-            round(tot_p, 1),
+            tot_b,
+            tot_p,
             "",
             "CHECK MISSING",
             "",
             "",
         ])
+        for ci in (2, 3):
+            ws.cell(row=tot_r, column=ci).number_format = "#,##0.0"
         for i in range(1, len(hdr) + 1):
             c = ws.cell(row=tot_r, column=i)
             c.font = bold
@@ -470,11 +518,16 @@ def compare_results(
             f"=SUM(B2:B{last_r})",
             f"=SUM(C2:C{last_r})",
             f"=B{tot_r}-C{tot_r}",
-            f'=IF(B{tot_r}=0,0,(B{tot_r}-C{tot_r})/B{tot_r})',
-            f"=ROUND(B{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-            f"=ROUND(C{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+            f'=IF(B{tot_r}=0,IF(C{tot_r}=0,0,"N/A"),(B{tot_r}-C{tot_r})/B{tot_r})',
+            f"=B{tot_r}/{total_area_m2}" if total_area_m2 > 0 else "",
+            f"=C{tot_r}/{total_area_m2}" if total_area_m2 > 0 else "",
         ])
+        for ci in (2, 3, 4):
+            ws.cell(row=tot_r, column=ci).number_format = "#,##0.0"
         ws.cell(row=tot_r, column=5).number_format = "0.0%"
+        if total_area_m2 > 0:
+            ws.cell(row=tot_r, column=6).number_format = "0.00"
+            ws.cell(row=tot_r, column=7).number_format = "0.00"
         for i in range(1, len(hdr) + 1):
             c = ws.cell(row=tot_r, column=i)
             c.font = bold
@@ -499,6 +552,23 @@ def compare_results(
         ws.add_chart(chart, chart_anchor)
 
     wb.save(out_p)
+    if not cats:
+        print(f"[方案对比警告] 两份输入均无任何可比能耗分项 -> {out_p}")
+        return {
+            "status": "EMPTY",
+            "baseline_kwh": 0.0,
+            "proposed_kwh": 0.0,
+            "savings_kwh": None,
+            "savings_pct": None,
+            "missing_in_baseline": [],
+            "missing_in_proposed": [],
+            "missing_in_both": [],
+            "partial_in_baseline": {},
+            "partial_in_proposed": {},
+            "duplicate_categories": [],
+            "comparable_categories": [],
+            "out_xlsx": str(out_p),
+        }
     if incomplete:
         print(
             f"[方案对比警告] 分项不完整或重复，暂不出整楼节能率 | 基准缺={missing_in_baseline} "
@@ -516,6 +586,24 @@ def compare_results(
             "partial_in_baseline": base_partial,
             "partial_in_proposed": prop_partial,
             "duplicate_categories": sorted(set(dup_base + dup_prop)),
+            "comparable_categories": comparable_cats,
+            "out_xlsx": str(out_p),
+        }
+
+    if tot_b == 0 and tot_p != 0:
+        print(f"[方案对比警告] 基准总能耗为 0 kWh、方案为 {tot_p:,.1f} kWh，节能率不可计算（保留绝对变化 {tot_b - tot_p:,.1f} kWh）-> {out_p}")
+        return {
+            "status": "ZERO_BASELINE",
+            "baseline_kwh": round(tot_b, 1),
+            "proposed_kwh": round(tot_p, 1),
+            "savings_kwh": round(tot_b - tot_p, 1),
+            "savings_pct": None,
+            "missing_in_baseline": [],
+            "missing_in_proposed": [],
+            "missing_in_both": [],
+            "partial_in_baseline": {},
+            "partial_in_proposed": {},
+            "duplicate_categories": [],
             "comparable_categories": comparable_cats,
             "out_xlsx": str(out_p),
         }

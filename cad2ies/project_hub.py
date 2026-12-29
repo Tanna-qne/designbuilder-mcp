@@ -81,6 +81,22 @@ def _similarity(fp_a: Counter, fp_b: Counter) -> float:
     return inter / union if union else 0.0
 
 
+def _rows_to_records(rows: Sequence[Dict[str, str]]) -> List[Dict[str, object]]:
+    out: List[Dict[str, object]] = []
+    for i, r in enumerate(rows):
+        out.append({
+            "idx": i,
+            "floor": (r.get("floor") or "F1").strip(),
+            "name": (r.get("name") or "").strip(),
+            "room_id": (r.get("room_id") or "").strip(),
+            "area_m2": _num(r.get("area_m2")),
+            "cx_m": _opt_num(r.get("cx_m")),
+            "cy_m": _opt_num(r.get("cy_m")),
+            "edits": {},
+        })
+    return out
+
+
 def diff_revisions(
     rev_a_csv: Path | str,
     rev_b_csv: Path | str,
@@ -88,49 +104,100 @@ def diff_revisions(
     area_tol_m2: float = 0.5,
     area_tol_pct: float = 2.0,
 ) -> Dict[str, object]:
-    """Compare Rev A rooms.csv vs Rev B rooms.csv -> structured diff + Excel + text summary."""
+    """Compare Rev A rooms.csv vs Rev B rooms.csv using 1-to-1 ID/position matching -> diff + Excel + text summary."""
     pa, pb = Path(rev_a_csv), Path(rev_b_csv)
-    ka = _room_keys(_read_rooms(pa))
-    kb = _room_keys(_read_rooms(pb))
+    rows_a = _read_rooms(pa)
+    rows_b = _read_rooms(pb)
+    recs_a = _rows_to_records(rows_a)
 
-    all_keys = sorted(set(ka.keys()) | set(kb.keys()))
+    matched_b_to_a, _skipped = _match_rooms_1to1(recs_a, rows_b)
+    matched_a = set(matched_b_to_a.values())
+
+    # Identify unmatched (floor, name) pairs that exist on both sides as unresolved duplicates -> AMBIGUOUS
+    unmatched_a_fn = Counter(
+        ((r.get("floor") or "F1").strip(), (r.get("name") or "").strip())
+        for i, r in enumerate(rows_a) if i not in matched_a
+    )
+    unmatched_b_fn = Counter(
+        ((r.get("floor") or "F1").strip(), (r.get("name") or "").strip())
+        for j, r in enumerate(rows_b) if j not in matched_b_to_a
+    )
+    ambiguous_fns = {fn for fn in unmatched_a_fn if fn in unmatched_b_fn}
+
     diff_rows: List[Dict[str, object]] = []
     counts = Counter()
 
-    for key in all_keys:
-        fl, nm, occ = key
-        ra = ka.get(key)
-        rb = kb.get(key)
-        aa = _num(ra.get("area_m2")) if ra else 0.0
-        ab = _num(rb.get("area_m2")) if rb else 0.0
+    # 1. Matched 1-to-1 pairs
+    for j, i in sorted(matched_b_to_a.items()):
+        ra, rb = rows_a[i], rows_b[j]
+        fl = (rb.get("floor") or ra.get("floor") or "F1").strip()
+        nm = (rb.get("name") or ra.get("name") or "").strip()
+        aa = _num(ra.get("area_m2"))
+        ab = _num(rb.get("area_m2"))
         delta = ab - aa
         pct = (delta / aa * 100.0) if aa > 0 else (100.0 if ab > 0 else 0.0)
-
-        if ra is None:
-            status = "ADDED"
-        elif rb is None:
-            status = "REMOVED"
-        elif abs(delta) >= area_tol_m2 or abs(pct) >= area_tol_pct:
+        if abs(delta) >= area_tol_m2 or abs(pct) >= area_tol_pct:
             status = "AREA_CHANGED"
         else:
             status = "UNCHANGED"
         counts[status] += 1
-
         diff_rows.append({
             "status": status,
             "floor": fl,
-            "name": nm if occ == 1 else f"{nm} #{occ}",
-            "old_room_id": (ra or {}).get("room_id", ""),
-            "new_room_id": (rb or {}).get("room_id", ""),
-            "old_area_m2": round(aa, 2) if ra else "",
-            "new_area_m2": round(ab, 2) if rb else "",
+            "name": nm,
+            "old_room_id": (ra.get("room_id") or "").strip(),
+            "new_room_id": (rb.get("room_id") or "").strip(),
+            "old_area_m2": round(aa, 2),
+            "new_area_m2": round(ab, 2),
             "delta_m2": round(delta, 2),
-            "delta_pct": round(pct, 1) if ra and rb else "",
+            "delta_pct": round(pct, 1),
         })
 
-    # Put changed rows first so the user sees changes immediately
-    order = {"ADDED": 0, "REMOVED": 1, "AREA_CHANGED": 2, "UNCHANGED": 3}
-    diff_rows.sort(key=lambda r: (order[str(r["status"])], str(r["floor"]), str(r["name"])))
+    # 2. Unmatched old rooms (REMOVED or AMBIGUOUS)
+    for i, ra in enumerate(rows_a):
+        if i in matched_a:
+            continue
+        fl = (ra.get("floor") or "F1").strip()
+        nm = (ra.get("name") or "").strip()
+        aa = _num(ra.get("area_m2"))
+        status = "AMBIGUOUS" if (fl, nm) in ambiguous_fns else "REMOVED"
+        counts[status] += 1
+        diff_rows.append({
+            "status": status,
+            "floor": fl,
+            "name": nm,
+            "old_room_id": (ra.get("room_id") or "").strip(),
+            "new_room_id": "",
+            "old_area_m2": round(aa, 2),
+            "new_area_m2": "",
+            "delta_m2": "" if status == "AMBIGUOUS" else round(-aa, 2),
+            "delta_pct": "",
+        })
+
+    # 3. Unmatched new rooms (ADDED or AMBIGUOUS)
+    for j, rb in enumerate(rows_b):
+        if j in matched_b_to_a:
+            continue
+        fl = (rb.get("floor") or "F1").strip()
+        nm = (rb.get("name") or "").strip()
+        ab = _num(rb.get("area_m2"))
+        status = "AMBIGUOUS" if (fl, nm) in ambiguous_fns else "ADDED"
+        counts[status] += 1
+        diff_rows.append({
+            "status": status,
+            "floor": fl,
+            "name": nm,
+            "old_room_id": "",
+            "new_room_id": (rb.get("room_id") or "").strip(),
+            "old_area_m2": "",
+            "new_area_m2": round(ab, 2),
+            "delta_m2": "" if status == "AMBIGUOUS" else round(ab, 2),
+            "delta_pct": "",
+        })
+
+    # Put changed/ambiguous rows first so the user sees changes immediately
+    order = {"AMBIGUOUS": 0, "ADDED": 1, "REMOVED": 2, "AREA_CHANGED": 3, "UNCHANGED": 4}
+    diff_rows.sort(key=lambda r: (order[str(r["status"])], str(r["floor"]), str(r["name"]), str(r["old_room_id"]), str(r["new_room_id"])))
 
     xlsx_path: Optional[Path] = None
     txt_path: Optional[Path] = None
@@ -161,6 +228,7 @@ def _write_diff_xlsx(out_xlsx: Path, rows: List[Dict[str, object]], counts: Coun
     ws.append(cols)
     hdr_fill = PatternFill("solid", fgColor="D9E1F2")
     fills = {
+        "AMBIGUOUS": PatternFill("solid", fgColor="F8CBAD"),
         "ADDED": PatternFill("solid", fgColor="E2EFDA"),
         "REMOVED": PatternFill("solid", fgColor="FCE4D6"),
         "AREA_CHANGED": PatternFill("solid", fgColor="FFF2CC"),
@@ -232,11 +300,15 @@ def _load_prev_records(
     rows: List[Dict[str, str]] = []
     if prev_params_file.suffix.lower() == ".xlsx":
         import openpyxl
-        wb = openpyxl.load_workbook(prev_params_file, data_only=True)
+        # Read formulas (data_only=False) so manual constants (e.g. 12 or 0) typed into Q
+        # are cleanly distinguished from untouched default-density formulas ('=IF(...)').
+        wb = openpyxl.load_workbook(prev_params_file, data_only=False)
         ws = wb["Rooms"] if "Rooms" in wb.sheetnames else wb.active
         headers = [str(c.value or "").strip() for c in ws[1]]
         for r in ws.iter_rows(min_row=2, values_only=True):
-            rows.append({headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))})
+            row_dict = {headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))}
+            row_dict["_from_xlsx"] = "1"
+            rows.append(row_dict)
     else:
         with prev_params_file.open(encoding="utf-8-sig", newline="") as f:
             rows = list(csv.DictReader(f))
@@ -270,12 +342,20 @@ def _load_prev_records(
         fl = (r.get("floor") or "F1").strip()
         rid = (r.get("room_id") or "").strip()
         rec: Dict[str, str] = {}
-        if (r.get("space_type") or "").strip():
-            rec["space_type"] = r["space_type"].strip()
-        if (r.get("people_from") or "").strip() == "manual" and (r.get("people") or "").strip():
-            rec["people"] = r["people"].strip()
-        if (r.get("installed_w") or "").strip():
-            rec["installed_w"] = r["installed_w"].strip()
+        st_val = (r.get("space_type") or "").strip()
+        if st_val and not st_val.startswith("="):
+            rec["space_type"] = st_val
+        ppl_val = (r.get("people") or "").strip()
+        if r.get("_from_xlsx") == "1":
+            # In Excel, any literal non-formula value in Q (including 0) is a manual override;
+            # untouched default-density cells start with '=' and are ignored.
+            if ppl_val != "" and not ppl_val.startswith("="):
+                rec["people"] = ppl_val
+        elif (r.get("people_from") or "").strip() == "manual" and ppl_val != "":
+            rec["people"] = ppl_val
+        inst_val = (r.get("installed_w") or "").strip()
+        if inst_val != "" and not inst_val.startswith("="):
+            rec["installed_w"] = inst_val
 
         g_src = geom_rows[i] if exact_order else geom_by_id.get(rid, r)
         records.append({
@@ -291,16 +371,16 @@ def _load_prev_records(
     return records
 
 
-def _match_prev_records(
+def _match_rooms_1to1(
     prev_records: Sequence[Dict[str, object]],
     new_rows: Sequence[Dict[str, str]],
-) -> Tuple[Dict[int, Dict[str, str]], List[str]]:
-    """Strict 1-to-1 room matching across revisions for safe manual-edit carry-over.
+) -> Tuple[Dict[int, int], List[str]]:
+    """Strict 1-to-1 room matching across revisions (shared by carry-over and diff_revisions).
 
-    1. Unique non-auto room_id (excludes cad2ies sequential RM000001 IDs).
+    1. Unique non-auto room_id with consistent (floor, name).
     2. Geometry centroid (cx_m, cy_m) + (floor, name) within room-scale tolerance.
     3. Globally unique (floor, name) fallback ONLY when geometry is unavailable.
-    Never reuses a consumed old room record and leaves conflicts/ambiguous rooms blank.
+    Never reuses a consumed old room record and leaves conflicts/ambiguous rooms unmatched.
     """
     matched_idx: Dict[int, int] = {}
     used_prev: set[int] = set()
@@ -322,14 +402,17 @@ def _match_prev_records(
     prev_fn_counts = Counter((str(p["floor"]), str(p["name"])) for p in prev_records)
     new_fn_counts = Counter(((r.get("floor") or "F1").strip(), (r.get("name") or "").strip()) for r in new_rows)
 
-    # Pass 1: unique persistent (non-auto) room_id
+    # Pass 1: unique persistent (non-auto) room_id with matching (floor, name)
     for ni, r in enumerate(new_rows):
         rid = (r.get("room_id") or "").strip()
+        fl = (r.get("floor") or "F1").strip()
+        nm = (r.get("name") or "").strip()
         if rid and not _is_auto_room_id(rid) and new_stable_counts[rid] == 1 and rid in prev_by_stable_id:
             pr = prev_by_stable_id[rid]
-            pidx = int(pr["idx"])
-            matched_idx[ni] = pidx
-            used_prev.add(pidx)
+            if (str(pr["floor"]), str(pr["name"])) == (fl, nm):
+                pidx = int(pr["idx"])
+                matched_idx[ni] = pidx
+                used_prev.add(pidx)
 
     # Pass 2: geometry (cx_m, cy_m) + (floor, name) strict 1-to-1 matching
     new_by_fn: Dict[Tuple[str, str], List[Tuple[int, float, float, float]]] = defaultdict(list)
@@ -405,6 +488,14 @@ def _match_prev_records(
         elif fn in prev_fn_counts and (new_fn_counts[fn] > 1 or prev_fn_counts[fn] > 1):
             skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'})")
 
+    return matched_idx, skipped_ambiguous
+
+
+def _match_prev_records(
+    prev_records: Sequence[Dict[str, object]],
+    new_rows: Sequence[Dict[str, str]],
+) -> Tuple[Dict[int, Dict[str, str]], List[str]]:
+    matched_idx, skipped_ambiguous = _match_rooms_1to1(prev_records, new_rows)
     edits_by_new_idx: Dict[int, Dict[str, str]] = {}
     for ni, pidx in matched_idx.items():
         edits = prev_records[pidx]["edits"]
@@ -451,6 +542,7 @@ def ingest_revision(
             if not confirm_match:
                 return {
                     "status": "NEEDS_CONFIRMATION",
+                    "reason": "similar_project",
                     "project": "",
                     "suggested_project": best_p,
                     "similarity": round(best_s, 2),
@@ -464,7 +556,25 @@ def ingest_revision(
                 }
             matched_proj, matched_score = best_p, best_s
         else:
-            matched_proj = src.stem.removesuffix("_rooms")
+            candidate_proj = src.stem.removesuffix("_rooms")
+            # Guard #16: never silently merge a low-similarity file into an existing project
+            # that happens to share the same filename stem (e.g. floor_rooms.csv from another building).
+            if (ws / candidate_proj / "project.json").exists() and not confirm_match:
+                return {
+                    "status": "NEEDS_CONFIRMATION",
+                    "reason": "name_collision",
+                    "project": "",
+                    "suggested_project": candidate_proj,
+                    "similarity": round(best_s, 2),
+                    "matched_existing": False,
+                    "carried_over_rooms": 0,
+                    "learned_keywords": [],
+                    "version": "",
+                    "version_dir": "",
+                    "params_xlsx": "",
+                    "diff": None,
+                }
+            matched_proj = candidate_proj
 
     pdir = ws / matched_proj
     pdir.mkdir(parents=True, exist_ok=True)
@@ -568,9 +678,17 @@ def main() -> int:
         res = ingest_revision(a.workspace, a.rooms_csv, project_name=a.project, confirm_match=a.confirm)
         if res.get("status") == "NEEDS_CONFIRMATION":
             sug = res["suggested_project"]
-            print(f"[请确认] 检测到已有相似项目「{sug}」（房间相似度 {res['similarity']:.0%}）。")
-            ans = input(f"回车归入「{sug}」，或输入新项目名称以独立建档：").strip()
-            chosen = sug if not ans else ans
+            if res.get("reason") == "name_collision":
+                print(f"[请确认] 同名项目「{sug}」已存在，但房间相似度仅 {res['similarity']:.0%}（可能是另一栋楼的同名文件）。")
+                ans = input(f"请输入新项目名称以独立建档（或输入 yes 强制归入「{sug}」）：").strip()
+                if not ans:
+                    print("[已取消] 未输入项目名，未修改原项目历史。")
+                    return 2
+                chosen = sug if ans.lower() == "yes" else ans
+            else:
+                print(f"[请确认] 检测到已有相似项目「{sug}」（房间相似度 {res['similarity']:.0%}）。")
+                ans = input(f"回车归入「{sug}」，或输入新项目名称以独立建档：").strip()
+                chosen = sug if not ans else ans
             res = ingest_revision(a.workspace, a.rooms_csv, project_name=chosen, confirm_match=True)
         tag = f"归入已有项目（相似度 {res['similarity']:.0%}）" if res["matched_existing"] else "新建项目"
         print(f"[项目归档] {res['project']} / {res['version']}（{tag}）")

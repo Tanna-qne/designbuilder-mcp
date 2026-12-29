@@ -253,7 +253,26 @@ def test_5_slanted_wall_two_floor():
     assert res_bad.returncode != 0, "Expected non-zero exit on overlapping input rooms!"
     assert "重叠" in res_bad.stdout, f"Expected overlap diagnostic:\n{res_bad.stdout}"
     assert not (out_bad / "slanted_overlap.gem").exists(), "Must not export broken overlapping GEM!"
-    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap block verified")
+
+    # 5c: Reused explicit --out folder (#11 follow-up): failed overlap run must archive stale GEM/CSV
+    import json as _json
+    reuse_dxf = d / "reuse.dxf"
+    reuse_out = d / "res_reuse"
+    shutil.copyfile(dxf_ok, reuse_dxf)
+    _run([str(reuse_dxf), "--out", str(reuse_out), "--height", "3.0,3.0"])
+    assert (reuse_out / "reuse.gem").exists()
+    shutil.copyfile(dxf_bad, reuse_dxf)
+    res_reuse = subprocess.run(
+        [sys.executable, str(SCRIPT), str(reuse_dxf), "--out", str(reuse_out), "--height", "3.6"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert res_reuse.returncode == 2
+    assert not (reuse_out / "reuse.gem").exists(), "Stale GEM must be archived out of reused --out on failure (#11)!"
+    assert not (reuse_out / "reuse_rooms.csv").exists(), "Stale CSV must be archived out of reused --out on failure (#11)!"
+    manifest = _json.loads((reuse_out / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "FAILED_OVERLAP" and manifest.get("archived_previous_dir")
+    assert (reuse_out / manifest["archived_previous_dir"] / "reuse.gem").exists(), "Old GEM should stay archived for inspection"
+    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap block & stale isolation (#11) verified")
 
 
 def test_6_split_core():
@@ -400,7 +419,12 @@ def test_9_params_xlsx():
     assert str(ws["N2"].value) == '=IF(L2="","",L2*E2)', f"Expected unrounded allowance_w formula (#12): {ws['N2'].value}"
     assert ws["E2"].number_format == "0.0" and ws["N2"].number_format == "0"
     assert str(ws["L2"].value).startswith("=IF("), f"Expected LPD lookup formula: {ws['L2'].value}"
-    assert str(ws["D4"].value).startswith("=SUM("), f"Expected TOTAL SUM formula: {ws['D4'].value}"
+    assert str(ws["D4"].value) == '=IF(COUNT(D2:D3)=0,"",SUM(D2:D3))', f"Expected COUNT-guarded TOTAL SUM (#12): {ws['D4'].value}"
+    assert str(ws["N4"].value) == '=IF(COUNT(N2:N3)=0,"",SUM(N2:N3))', f"Expected COUNT-guarded allowance TOTAL (#12): {ws['N4'].value}"
+    assert str(ws["O4"].value) == '=IF(COUNT(O2:O3)=0,"",SUM(O2:O3))', f"Expected COUNT-guarded installed TOTAL (#12): {ws['O4'].value}"
+    assert str(ws["W4"].value) == '=IF(COUNT(W2:W3)=0,"",SUM(W2:W3))', f"Expected COUNT-guarded voz TOTAL (#12): {ws['W4'].value}"
+    assert str(ws["X4"].value) == '=IF(COUNT(X2:X3)=0,"",SUM(X2:X3))', f"Expected COUNT-guarded voz_ls TOTAL (#12): {ws['X4'].value}"
+    assert "COUNT(O2:O3)" in str(ws["P4"].value), f"Expected partial coverage note in P4 (#12): {ws['P4'].value}"
     # Unmatched row 3 should have warning fill
     assert ws["A3"].fill.fgColor.rgb.endswith("FCE4D6"), f"Expected warn fill on row 3, got {ws['A3'].fill.fgColor.rgb}"
     # Boundary check (#12): 10 m2 * 10.7639 * 1.0 = 107.639 W -> installed 108 W -> NO in CSV, unrounded formula in Excel;
@@ -643,7 +667,49 @@ def test_12_iesve_apply_params_mock():
     )
     s_rev2 = iap.apply_params(params_csv=str(rev_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve4)
     assert s_rev2["matched_rooms"] == 0 and s_rev2["ambiguous_rooms"] == 2, f"Duplicate VE names must not match (#13): {s_rev2}"
-    print(f"OK T12: auto iesve_mapping.csv + mock iesve + bidirectional duplicate-name guard (#13) verified")
+
+    # Regression #13 cross-revision guard: old CSV with shifted RM000001..2 must NOT assign Z1 to 仓库 / Z2 to 会议室!
+    old_csv = d / "old_rev.csv"
+    old_csv.write_text(
+        "floor,room_id,name,space_type,zone_id\n"
+        "F1,RM000001,会议室,Conference/meeting,Z1\n"
+        "F1,RM000002,办公室,Office - enclosed,Z2\n",
+        encoding="utf-8-sig",
+    )
+    calls["group_assigns"].clear()
+    proj5 = FakeProject(FakeModel([
+        FakeBody("RM000001", "仓库", []),
+        FakeBody("RM000002", "会议室", []),
+        FakeBody("RM000003", "办公室", []),
+    ]))
+    fake_iesve5 = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj5),
+        RoomGroups=FakeRoomGroups,
+        VECdbDatabase=FakeCdb,
+    )
+    s_old = iap.apply_params(params_csv=str(old_csv), dry_run=False, template_map={}, iesve_mod=fake_iesve5)
+    assert s_old["matched_rooms"] == 0 and s_old["ambiguous_rooms"] == 3 and not calls["group_assigns"], (
+        f"Cross-revision shifted RM IDs must not write any groups (#13): {s_old}, assigns={calls['group_assigns']}"
+    )
+    # Same-revision duplicate names with matching RM IDs still match cleanly!
+    same_rev_csv = d / "same_rev.csv"
+    same_rev_csv.write_text(
+        "floor,room_id,name,space_type,zone_id\n"
+        "F1,RM000001,会议室,Conference/meeting,Z1\n"
+        "F1,RM000002,会议室,Conference/meeting,Z2\n",
+        encoding="utf-8-sig",
+    )
+    proj6 = FakeProject(FakeModel([FakeBody("RM000001", "会议室", []), FakeBody("RM000002", "会议室", [])]))
+    fake_iesve6 = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj6),
+        RoomGroups=FakeRoomGroups,
+        VECdbDatabase=FakeCdb,
+    )
+    s_same = iap.apply_params(params_csv=str(same_rev_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve6)
+    assert s_same["matched_rooms"] == 2 and s_same["ambiguous_rooms"] == 0, f"Same-rev matching IDs must bind (#13): {s_same}"
+    print(f"OK T12: auto iesve_mapping.csv + mock iesve + duplicate/cross-rev guards (#13) verified")
 
 
 def test_13_auto_3d_checklist_and_export_loads():
@@ -706,7 +772,37 @@ def test_13_auto_3d_checklist_and_export_loads():
     assert "开放办公区" not in flagged
     wb = openpyxl.load_workbook(res["out_xlsx"])
     assert wb.sheetnames == ["Room_Loads", "Summary"]
-    print(f"OK T13: 3D HTML + checklist + mock iesve_export_loads verified (flagged={flagged})")
+
+    # Regression #18: continuous unit conversion (no 5000 threshold jump) & READ_FAILED != explicit 0!
+    assert iel._peak_kw_from_series([4999], unit="kW") == 4999.0
+    assert iel._peak_kw_from_series([5000], unit="kW") == 5000.0
+    assert iel._peak_kw_from_series([5001], unit="kW") == 5001.0
+    assert abs(iel._peak_kw_from_series([5001], unit="W") - 5.001) < 1e-9
+
+    class FailZeroReader:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get_room_results(self, rid, *args):
+            if rid == "A": raise KeyError("no series")
+            if rid == "B": return [0, 0]
+            return [10, 0] if rid == "C" else [0, 10]
+
+    proj_18 = types.SimpleNamespace(
+        models=[types.SimpleNamespace(get_bodies=lambda selectedOnly=False: [
+            FakeBody(k, f"Office {k}", 100.0) for k in "ABCD"
+        ])]
+    )
+    ve_18 = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj_18),
+        ResultsReader=types.SimpleNamespace(open=lambda p: FailZeroReader()),
+    )
+    res18 = iel.export_loads(str(d / "loads18.aps"), out_dir=str(d), iesve_mod=ve_18)
+    assert res18["valid_rooms"] == 3 and len(res18["read_failed_rooms"]) == 1, res18
+    rows18 = {r["room_id"]: r for r in csv.DictReader(Path(res18["out_csv"]).open(encoding="utf-8-sig"))}
+    assert rows18["A"]["cooling_kw"] == "" and "READ_FAILED" in rows18["A"]["flags"] and "ZERO_COOLING" not in rows18["A"]["flags"], rows18["A"]
+    assert float(rows18["B"]["cooling_kw"]) == 0.0 and "ZERO_COOLING" in rows18["B"]["flags"] and "READ_FAILED" not in rows18["B"]["flags"], rows18["B"]
+    print(f"OK T13: 3D HTML + checklist + mock iesve_export_loads & #18 read-fail/unit guards verified")
 
 
 def test_14_company_keyword_learning():
@@ -890,7 +986,62 @@ def test_15_project_hub_auto_match_and_diff():
     assert len(c2_confs) == 2
     assert float(c2_confs[0]["people"]) == 4.0 and float(c2_confs[0]["installed_w"]) == 100.0, f"Old 会议室 lost edits (#14): {c2_confs}"
     assert c2_confs[1].get("people", "") == "" and c2_confs[1].get("installed_w", "") == "", f"New 会议室 wrongly inherited (#14): {c2_confs}"
-    print(f"OK T15: confirm guard + diff={counts} + DXF shift/insert/delete 1-to-1 carry-over (#14) verified")
+
+    # Regression #14 follow-up: manual literal people (12 or 0) typed into Excel Q column without editing R column!
+    import openpyxl
+    ws_xl = d / "ws_xlsx_ppl"
+    xl_src = d / "xl_rooms.csv"
+    xl_src.write_text(
+        "floor,room_id,name,area_m2,cx_m,cy_m\n"
+        "F1,RM000001,会议室,20,3,4\n"
+        "F1,RM000002,储藏间,10,8,4\n"
+        "F1,RM000003,办公室,30,14,4\n",
+        encoding="utf-8-sig",
+    )
+    rx1 = project_hub.ingest_revision(ws_xl, xl_src, project_name="XL_P", custom_keywords_csv=custom_kw)
+    p1_xlsx = Path(rx1["version_dir"]) / "params.xlsx"
+    wb_x = openpyxl.load_workbook(p1_xlsx)
+    sh_x = wb_x["Rooms"]
+    sh_x["Q2"] = 12   # manual 12 without touching R2
+    sh_x["O2"] = 300
+    sh_x["Q3"] = 0    # manual 0 without touching R3
+    # Q4 left as default formula '=IF(...)'
+    wb_x.save(p1_xlsx)
+    rx2 = project_hub.ingest_revision(ws_xl, xl_src, project_name="XL_P", custom_keywords_csv=custom_kw)
+    xl_v2 = {r["name"]: r for r in csv.DictReader((Path(rx2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig"))}
+    assert float(xl_v2["会议室"]["people"]) == 12.0 and float(xl_v2["会议室"]["installed_w"]) == 300.0, xl_v2["会议室"]
+    assert float(xl_v2["储藏间"]["people"]) == 0.0, xl_v2["储藏间"]
+    assert xl_v2["办公室"].get("people", "") == "", f"Untouched formula must stay blank (#14): {xl_v2['办公室']}"
+    sh_x2 = openpyxl.load_workbook(Path(rx2["version_dir"]) / "params.xlsx", data_only=False)["Rooms"]
+    assert float(sh_x2["Q2"].value) == 12.0 and float(sh_x2["Q3"].value) == 0.0 and str(sh_x2["Q4"].value).startswith("=IF(")
+
+    # Regression #16: same filename (floor_rooms.csv) from two different buildings with 0 similarity must NOT merge!
+    ws16 = d / "ws_16"
+    f_jia = d / "甲楼" / "floor_rooms.csv"
+    f_yi = d / "乙楼" / "floor_rooms.csv"
+    f_jia.parent.mkdir(parents=True, exist_ok=True)
+    f_yi.parent.mkdir(parents=True, exist_ok=True)
+    f_jia.write_text("room_id,name,people,area_m2\nA,会议室,16,40\nB,办公室,8,30\n", encoding="utf-8-sig")
+    f_yi.write_text("room_id,name,people,area_m2\nA,库房,,10\nB,门厅,,15\n", encoding="utf-8-sig")
+    r_jia = project_hub.ingest_revision(ws16, f_jia, custom_keywords_csv=custom_kw)
+    r_yi = project_hub.ingest_revision(ws16, f_yi, custom_keywords_csv=custom_kw)
+    assert r_jia["status"] == "OK" and r_jia["project"] == "floor"
+    assert r_yi["status"] == "NEEDS_CONFIRMATION" and r_yi["carried_over_rooms"] == 0, f"Must not merge same-filename other building (#16): {r_yi}"
+    import json as _json
+    meta_floor = _json.loads((ws16 / "floor" / "project.json").read_text(encoding="utf-8"))
+    assert len(meta_floor["versions"]) == 1, f"甲楼 must stay at v01 (#16): {meta_floor}"
+
+    # Regression #17: two same-name rooms swapping areas (20<->40) must report AREA_CHANGED=2 (+20, -20), NOT UNCHANGED=2!
+    d17_old = d / "d17_old.csv"
+    d17_new = d / "d17_new.csv"
+    d17_old.write_text("floor,room_id,name,area_m2,cx_m,cy_m\nF1,A,会议室,20,5,5\nF1,B,会议室,40,20,5\n", encoding="utf-8-sig")
+    d17_new.write_text("floor,room_id,name,area_m2,cx_m,cy_m\nF1,A,会议室,40,5,5\nF1,B,会议室,20,20,5\n", encoding="utf-8-sig")
+    diff17 = project_hub.diff_revisions(d17_old, d17_new)
+    assert diff17["counts"] == {"AREA_CHANGED": 2}, f"Swapped rooms must be AREA_CHANGED=2 (#17): {diff17}"
+    by_id17 = {r["old_room_id"]: r for r in diff17["rows"]}
+    assert by_id17["A"]["new_room_id"] == "A" and by_id17["A"]["delta_m2"] == 20.0, by_id17
+    assert by_id17["B"]["new_room_id"] == "B" and by_id17["B"]["delta_m2"] == -20.0, by_id17
+    print(f"OK T15: confirm guard + diff={counts} + #14/#16/#17 guards verified")
 
 
 def test_16_baseline_vs_proposed_compare():
@@ -993,7 +1144,32 @@ def test_16_baseline_vs_proposed_compare():
     r_aps_part = iel.compare_results(d / "a.aps", d / "b.aps", d / "rep_aps_part.xlsx", iesve_mod=ve_part)
     assert r_aps_part["status"] == "INCOMPLETE" and "Lighting" in r_aps_part["partial_in_proposed"], r_aps_part
 
-    print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & CSV/APS missing/partial guards (#15) verified")
+    # Regression #15 follow-up CSV edge cases: unrounded values (10.04 vs 9.96), 0 vs 80 baseline, and empty tables!
+    ca_r, cb_r = d / "ca_round.csv", d / "cb_round.csv"
+    ca_r.write_text("category,kwh\nCooling,10.04\n", encoding="utf-8-sig")
+    cb_r.write_text("category,kwh\nCooling,9.96\n", encoding="utf-8-sig")
+    res_rnd = iel.compare_results(ca_r, cb_r, d / "rep_round.xlsx")
+    assert res_rnd["status"] == "OK" and abs(res_rnd["savings_pct"] - 0.8) < 0.05, res_rnd
+    ws_rnd = openpyxl.load_workbook(d / "rep_round.xlsx", data_only=False)["EndUse_Comparison"]
+    assert abs(float(ws_rnd["B2"].value) - 10.04) < 1e-9 and abs(float(ws_rnd["C2"].value) - 9.96) < 1e-9, (ws_rnd["B2"].value, ws_rnd["C2"].value)
+
+    ca_z, cb_z = d / "ca_zero.csv", d / "cb_zero.csv"
+    ca_z.write_text("category,kwh\nCooling,0\n", encoding="utf-8-sig")
+    cb_z.write_text("category,kwh\nCooling,80\n", encoding="utf-8-sig")
+    res_z0 = iel.compare_results(ca_z, cb_z, d / "rep_z0.xlsx")
+    assert res_z0["status"] == "ZERO_BASELINE" and res_z0["savings_pct"] is None and res_z0["savings_kwh"] == -80.0, res_z0
+    ws_z0 = openpyxl.load_workbook(d / "rep_z0.xlsx", data_only=False)["EndUse_Comparison"]
+    assert '"N/A"' in str(ws_z0["E2"].value) and '"N/A"' in str(ws_z0["E3"].value), (ws_z0["E2"].value, ws_z0["E3"].value)
+
+    ca_e, cb_e = d / "ca_empty.csv", d / "cb_empty.csv"
+    ca_e.write_text("category,kwh\n", encoding="utf-8-sig")
+    cb_e.write_text("category,kwh\n", encoding="utf-8-sig")
+    res_emp = iel.compare_results(ca_e, cb_e, d / "rep_empty.xlsx")
+    assert res_emp["status"] == "EMPTY" and res_emp["savings_pct"] is None, res_emp
+    ws_emp = openpyxl.load_workbook(d / "rep_empty.xlsx", data_only=False)["EndUse_Comparison"]
+    assert not str(ws_emp["B2"].value or "").startswith("=SUM("), f"Empty table must not create self-ref SUM (#15): {ws_emp['B2'].value}"
+
+    print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & CSV/APS/edge guards (#15) verified")
 
 
 if __name__ == "__main__":
