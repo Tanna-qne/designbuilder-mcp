@@ -1723,6 +1723,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--single", action="store_true", help="只转换所选图，关闭自动拆层与跨层同步")
     ap.add_argument("--no-block-openings", action="store_true", help="不按天正图块估算门窗")
+    ap.add_argument("--allow-partial", action="store_true", help="多层导入存在缺图/坏图时允许输出部分草稿（状态标 PARTIAL，不发布为正式成果）")
     a = ap.parse_args(argv)
     if not a.dxf:
         from tkinter import Tk, filedialog
@@ -1767,6 +1768,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     all_rooms: List[RoomPoly] = []
     skipped_outdoor: List[str] = []
     clean_files: List[Path] = []
+    failed_inputs: List[dict] = []
     used_modes: List[str] = []
     notes: List[str] = []
     stack = []
@@ -1776,11 +1778,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dxf_path = Path(dxf_arg).resolve()
         if not dxf_path.exists():
             print(f"[错误] 找不到文件: {dxf_path}")
+            failed_inputs.append({"input": dxf_path.name, "reason": "not_found"})
             continue
         try:
             doc = _drawing(dxf_path)
         except (ValueError, OSError, ezdxf.DXFError, subprocess.SubprocessError) as ex:
             print(f"[提示] {dxf_path.name} 读取失败，请另存为普通 DXF。{ex}")
+            failed_inputs.append({"input": dxf_path.name, "reason": "read_error", "error_type": type(ex).__name__})
             continue
         saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
         editing = bool(saved_height) or ("_edit_rooms" in dxf_path.stem.lower() and "IES_ROOMS" in doc.layers)
@@ -1934,15 +1938,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             shutil.move(str(sf), str(arch_dir / sf.name))
         return arch_dir.name
 
-    def _write_manifest(status: str, published: List[Path], archived_dir: str = "", ov_list=None) -> None:
+    def _write_manifest(
+        status: str,
+        published: List[Path],
+        archived_dir: str = "",
+        ov_list=None,
+        draft_files: Optional[List[Path]] = None,
+    ) -> None:
         manifest = {
             "status": status,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "base_name": base_name,
             "inputs": [str(Path(p).resolve()) for p in a.dxf],
+            "failed_inputs": failed_inputs,
             "published_files": [p.name for p in published if p and p.exists()],
             "clean_underlays": [p.name for p in clean_files if p and p.exists()],
         }
+        if draft_files:
+            manifest["draft_files"] = [
+                str(p.relative_to(out_dir)).replace("\\", "/") for p in draft_files if p and p.exists()
+            ]
         if archived_dir:
             manifest["archived_previous_dir"] = archived_dir
         if ov_list:
@@ -1953,6 +1968,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (out_dir / "run_manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+
+    if failed_inputs and not a.allow_partial:
+        archived_rel = _archive_stale_deliverables()
+        _write_manifest("FAILED_INPUT", [], archived_dir=archived_rel)
+        print("\n[错误] 部分输入图纸缺失或读取失败，已中止正式模型导出（避免生成缺层半成品）：")
+        for fi in failed_inputs:
+            print(f"  - {fi['input']}: {fi['reason']}")
+        if archived_rel:
+            print(f"  [隔离] 目录中上一版旧成果已移至 {archived_rel}/ 备查。")
+        print("请补齐或修复上述图纸后重跑；如确需仅导出已读成功的楼层草稿，可显式加 --allow-partial。")
+        return 2
 
     if not clean_files:
         archived_rel = _archive_stale_deliverables()
@@ -2036,21 +2062,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hb_rooms = model.rooms
         except Exception as ex:
             print(f"[提示] 门窗未通过回读，保留原有模型。{ex}")
+    is_partial = bool(failed_inputs)
+    archived_partial_rel = _archive_stale_deliverables() if is_partial else ""
+    export_dir = (out_dir / "partial_draft") if is_partial else out_dir
+    if is_partial:
+        export_dir.mkdir(parents=True, exist_ok=True)
+        notes.append(f"部分楼层缺失/读取失败（{len(failed_inputs)} 份），本轮输出为草稿（partial_draft/），非完整整楼成果。")
+
     try:
-        gem_path = _export_gem(model, out_dir, base_name, ascii_gem=a.ascii_gem)
+        gem_path = _export_gem(model, export_dir, base_name, ascii_gem=a.ascii_gem)
     except Exception as ex:
         print(f"[提示] GEM 导出失败，继续生成备用文件。{ex}")
         gem_path = None
     xml_path = None
     try:
-        xml_path = _export_gbxml(model, out_dir, base_name)
+        xml_path = _export_gbxml(model, export_dir, base_name)
     except Exception as ex:
         print(f"[提示] gbXML 导出跳过（.gem 不受影响）: {ex}")
 
-    csv_path = out_dir / f"{base_name}_rooms.csv"
+    csv_path = export_dir / f"{base_name}_rooms.csv"
     _write_csv(hb_rooms, csv_path, default_h, core_min_area=a.core_min_area)
-    params_path = out_dir / f"{base_name}_params.csv"
-    params_xlsx = out_dir / f"{base_name}_params.xlsx"
+    params_path = export_dir / f"{base_name}_params.csv"
+    params_xlsx = export_dir / f"{base_name}_params.xlsx"
     checklist_path = None
     try:
         import room_params
@@ -2061,7 +2094,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[提示] 参数初表生成跳过（.gem 不受影响）: {ex}")
         params_path = None
         params_xlsx = None
-    html3d_path = out_dir / f"{base_name}_3d.html"
+    html3d_path = export_dir / f"{base_name}_3d.html"
     if gem_path and gem_path.exists():
         try:
             import gem_preview
@@ -2071,7 +2104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             html3d_path = None
     else:
         html3d_path = None
-    png_path = out_dir / f"{base_name}_preview.png"
+    png_path = export_dir / f"{base_name}_preview.png"
     if a.preview:
         _write_preview_png(hb_rooms, png_path, base_name)
 
@@ -2106,10 +2139,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:
         print(f"  [精简底图 DXF]   {cf}")
-    _write_manifest(
-        "OK" if gem_path else "FAILED_GEM",
-        [p for p in [gem_path, xml_path, csv_path, params_path, params_xlsx, checklist_path, html3d_path, png_path if a.preview else None] if p],
-    )
+    produced = [p for p in [gem_path, xml_path, csv_path, params_path, params_xlsx, checklist_path, html3d_path, png_path if a.preview else None] if p]
+    if is_partial:
+        _write_manifest(
+            "PARTIAL" if gem_path else "FAILED_GEM",
+            [],
+            archived_dir=archived_partial_rel,
+            draft_files=produced,
+        )
+    else:
+        _write_manifest("OK" if gem_path else "FAILED_GEM", produced)
     if a.desktop:
         os.startfile(out_dir)
     print("如发现单位明显不对（例如外包尺寸成了 30000m），加 --units mm 或 --units in 重跑即可。")

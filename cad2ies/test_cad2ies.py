@@ -287,7 +287,51 @@ def test_5_slanted_wall_two_floor():
     assert not (reuse_out2 / "reuse.gem").exists(), "Stale GEM must be archived when 0 rooms extracted (#11)!"
     manifest2 = _json.loads((reuse_out2 / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest2["status"] == "UNDERLAY_ONLY" and not manifest2["published_files"] and manifest2.get("archived_previous_dir")
-    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap/underlay-only stale isolation (#11) verified")
+
+    # 5e: Multi-floor missing / corrupted DXF guard (#19): default fails cleanly without publishing half-building!
+    import cad2ies as _cad2ies
+    m19_dir = d / "m19"
+    m19_dir.mkdir(parents=True, exist_ok=True)
+    f1_ok = m19_dir / "1F.dxf"
+    f2_missing = m19_dir / "2F.dxf"
+    f2_bad = m19_dir / "2F_corrupt.dxf"
+    shutil.copyfile(OUT / "t1" / "office_cn.dxf", f1_ok)
+    f2_bad.write_text("NOT_A_VALID_DXF_CONTENT", encoding="utf-8")
+
+    # Subcase 1: missing 2F.dxf -> exit 2, status=FAILED_INPUT, failed_inputs recorded, published_files=[]
+    out_miss = m19_dir / "out_miss"
+    rc_miss = _cad2ies.main([str(f1_ok), str(f2_missing), "--out", str(out_miss), "--height", "3.0,3.0"])
+    assert rc_miss == 2, f"Expected exit 2 on missing floor DXF (#19), got {rc_miss}"
+    mf_miss = _json.loads((out_miss / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_miss["status"] == "FAILED_INPUT" and not mf_miss["published_files"]
+    assert len(mf_miss["failed_inputs"]) == 1 and mf_miss["failed_inputs"][0]["reason"] == "not_found", mf_miss
+    assert not list(out_miss.glob("*.gem")), "Must not publish half-building GEM when a floor DXF is missing (#19)!"
+
+    # Subcase 2: corrupted 2F_corrupt.dxf -> exit 2, status=FAILED_INPUT, reason=read_error
+    out_corrupt = m19_dir / "out_corrupt"
+    rc_cor = _cad2ies.main([str(f1_ok), str(f2_bad), "--out", str(out_corrupt), "--height", "3.0,3.0"])
+    assert rc_cor == 2, f"Expected exit 2 on corrupted floor DXF (#19), got {rc_cor}"
+    mf_cor = _json.loads((out_corrupt / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_cor["status"] == "FAILED_INPUT" and not mf_cor["published_files"]
+    assert len(mf_cor["failed_inputs"]) == 1 and mf_cor["failed_inputs"][0]["reason"] == "read_error", mf_cor
+
+    # Subcase 3: explicit --allow-partial -> status=PARTIAL, published_files=[], draft isolated under partial_draft/
+    out_part = m19_dir / "out_partial"
+    rc_part = _cad2ies.main([str(f1_ok), str(f2_missing), "--out", str(out_part), "--height", "3.0,3.0", "--allow-partial"])
+    assert rc_part == 0
+    mf_part = _json.loads((out_part / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_part["status"] == "PARTIAL" and not mf_part["published_files"] and mf_part.get("draft_files"), mf_part
+    assert not list(out_part.glob("*.gem")) and (out_part / "partial_draft" / "1F_multi.gem").exists()
+
+    # Subcase 4: both floors present -> exit 0, status=OK, 12 rooms published
+    shutil.copyfile(f1_ok, f2_missing)
+    out_both = m19_dir / "out_both"
+    rc_both = _cad2ies.main([str(f1_ok), str(f2_missing), "--out", str(out_both), "--height", "3.0,3.0"])
+    assert rc_both == 0
+    mf_both = _json.loads((out_both / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_both["status"] == "OK" and not mf_both["failed_inputs"] and "1F_multi.gem" in mf_both["published_files"], mf_both
+    assert len(model_from_ies(str(out_both / "1F_multi.gem")).rooms) == 12
+    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + #11 stale & #19 multi-input guards verified")
 
 
 def test_6_split_core():
@@ -1235,27 +1279,46 @@ def test_17_desensitized_error_log():
     rc_ok = error_log.run_with_logging("cad2ies", lambda: 0, argv=["secret.dxf"], report_dir=rdir)
     assert rc_ok == 0 and not (rdir / "LATEST_ERROR.txt").exists(), "Success must not emit error report!"
 
-    # Case 2: crash with sensitive client path, filename, and project name must be fully redacted!
+    # Case 2: crash with sensitive client path, spaces in dir name, raw CSV cell content, and project name (#20)!
     secret_args = [
-        r"C:\Users\alice\Clients\秘密甲方大厦\1F_机密平面.dxf",
+        r"C:\Users\alice\示例项目A 客户云杉\虚构项目北楼\1F_机密平面.dxf",
         "--height", "3.6",
         "--wwr", "S:0.4",
         "--project", "迪索某保密项目A",
-        "--out", r"C:\Users\alice\Clients\秘密甲方大厦\输出",
+        "--out", r"C:\Users\alice\示例项目A 客户云杉\输出",
     ]
     def _boom():
-        raise FileNotFoundError(r"No such file: 'C:\Users\alice\Clients\秘密甲方大厦\1F_机密平面.dxf' (bare: 绝密图纸.dwg)")
+        raise ValueError("could not convert string to float: '虚构杏花楼七层机房'")
 
     rc_err = error_log.run_with_logging("cad2ies", _boom, argv=secret_args, report_dir=rdir)
     assert rc_err == 1
     latest = rdir / "LATEST_ERROR.txt"
     assert latest.exists()
     txt = latest.read_text(encoding="utf-8")
-    for forbidden in ("alice", "秘密甲方大厦", "1F_机密平面", "迪索某保密项目A", "绝密图纸"):
-        assert forbidden not in txt, f"Sensitive client text leaked into error report: {forbidden!r}\n{txt}"
+    for forbidden in ("alice", "示例项目A", "客户云杉", "虚构项目北楼", "1F_机密平面", "迪索某保密项目A", "虚构杏花楼"):
+        assert forbidden not in txt, f"Sensitive text leaked into error report (#20): {forbidden!r}\n{txt}"
     assert "--height 3.6" in txt and "--wwr S:0.4" in txt, f"Safe flags should be kept:\n{txt}"
-    assert "<INPUT_1.dxf>" in txt and "FileNotFoundError" in txt and "Python=" in txt, txt
-    assert len(txt.splitlines()) <= 30, f"Report should fit cleanly in one phone screen:\n{txt}"
+    assert "<INPUT_1.dxf>" in txt and "ErrorType: ValueError" in txt and "Python=" in txt, txt
+    assert "Frames:" in txt and len(txt.splitlines()) <= 30, f"Report should be structured & compact:\n{txt}"
+
+    # Case 2b: Real subprocess repro from #20 (iesve_export_loads.py --compare with bad cell & spaced missing path)
+    base_csv = d / "base.csv"
+    prop_csv = d / "prop.csv"
+    base_csv.write_text("category,kwh\nCooling,100\n", encoding="utf-8")
+    prop_csv.write_text("category,kwh\nCooling,虚构杏花楼七层机房\n", encoding="utf-8")
+    spaced_missing = d / "示例项目A 客户云杉" / "虚构项目北楼" / "能耗表.csv"
+    sub_env = dict(os.environ, CAD2IES_ERROR_DIR=str(rdir))
+    for target_f in (prop_csv, spaced_missing):
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "iesve_export_loads.py"), "--compare", str(base_csv), str(target_f), "--out", str(d / "out.xlsx")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=sub_env,
+        )
+        assert proc.returncode == 1
+        sub_txt = latest.read_text(encoding="utf-8")
+        combined_check = sub_txt + "\n" + proc.stdout
+        for marker in ("虚构杏花楼", "客户云杉", "虚构项目北楼", "示例项目A", "能耗表"):
+            assert marker not in combined_check, f"Marker {marker!r} leaked in report/stdout (#20)!\n{combined_check}"
+        assert "ErrorType:" in sub_txt and "Frames:" in sub_txt
 
     # Case 3: non-zero exit (e.g. overlap exit code 2) also logs without mutating exit code
     rc_nz = error_log.run_with_logging("cad2ies", lambda: 2, argv=[r"D:\Work\客户B.dxf"], report_dir=rdir)
@@ -1263,12 +1326,13 @@ def test_17_desensitized_error_log():
     txt2 = latest.read_text(encoding="utf-8")
     assert "ExitCode: 2" in txt2 and "客户B" not in txt2
 
-    # Case 4: daily summary bundles both reports into one compact file
+    # Case 4: daily summary bundles all reports into one compact file with zero leakage
     sum_path, cnt = error_log.bundle_daily_summary(report_dir=rdir)
-    assert cnt == 2 and sum_path.exists()
+    assert cnt == 4 and sum_path.exists()
     sum_txt = sum_path.read_text(encoding="utf-8")
-    assert "秘密甲方大厦" not in sum_txt and "客户B" not in sum_txt
-    print(f"OK T17: desensitized error reports ({len(txt.splitlines())} lines) + daily summary ({cnt} items) verified")
+    for marker in ("虚构杏花楼", "客户云杉", "虚构项目北楼", "客户B", "迪索某保密项目A"):
+        assert marker not in sum_txt, f"Marker {marker!r} leaked into daily summary (#20)!"
+    print(f"OK T17: allowlist-only error reports ({len(txt.splitlines())} lines) + daily summary ({cnt} items, #20) verified")
 
 
 if __name__ == "__main__":

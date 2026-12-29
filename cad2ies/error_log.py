@@ -1,13 +1,22 @@
-"""Auto-desensitized error collector for cad2ies.
+"""Allowlist-only error report collector for cad2ies.
 
-Captures unexpected crashes or non-zero exits into a compact (~25-line) plain-text
-report in cad2ies/error_reports/LATEST_ERROR.txt with ALL local paths, filenames,
-project names, and room names stripped out — safe to photograph or review offline
-without leaking any client/company data.
+Captures unexpected crashes or non-zero exits into a compact (~20-line) plain-text
+report in cad2ies/error_reports/LATEST_ERROR.txt containing ONLY structured,
+allowlisted technical metadata (tool, exit code, OS/Python/package versions, safe
+CLI switches, exception class/errno, and sanitized file:line:function frames).
+
+Raw exception messages, raw CSV cell values, source-code lines, local paths,
+filenames, project names, and room names are NEVER written into shareable reports
+(LATEST_ERROR.txt, bug_*.txt, TODAY_SUMMARY_*.txt, or the terminal summary block).
+Always inspect the short report before sharing or photographing.
+
+Optional local-only raw diagnostics: set CAD2IES_LOCAL_RAW_DIAG=1 to save full
+unredacted tracebacks strictly under error_reports/local_only/ (never included in
+LATEST_ERROR.txt or daily summaries).
 
 CLI usage:
   python error_log.py summary            # Bundle today's reports into one short text file
-  python error_log.py latest             # Print the latest desensitized report
+  python error_log.py latest             # Print the latest report
 """
 from __future__ import annotations
 
@@ -39,16 +48,10 @@ SAFE_VALUE_FLAGS = {
 }
 SAFE_BOOL_FLAGS = {
     "--ascii-gem", "--split-core", "--preview", "--desktop", "--single",
-    "--no-block-openings", "--confirm", "--help", "-h",
+    "--no-block-openings", "--confirm", "--allow-partial", "--help", "-h",
 }
 SAFE_SUBCOMMANDS = {"ingest", "diff", "uvalue", "loads", "summary", "latest"}
 KNOWN_EXT_RE = re.compile(r"\.(dwg|dxf|gem|aps|xml|xlsx|xls|csv|pdf|json|html|txt|py)$", re.I)
-
-# Match Windows drive paths, UNC paths, and POSIX user paths (quoted or unquoted)
-_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\r\n\"'<>|*?\t,;]+")
-_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|*?\r\n,;]+")
-_POSIX_USER_RE = re.compile(r"/(?:Users|home|mnt|var|tmp)/[^\s\"'<>|*?\r\n,;]+")
-_BARE_DATA_FILE_RE = re.compile(r"[^\s\"'<>|*?/\\:,;]+\.(?:dwg|dxf|gem|aps|xml|xlsx|xls|csv|pdf)\b", re.I)
 
 
 def get_report_dir(report_dir: Optional[Path | str] = None) -> Path:
@@ -60,44 +63,48 @@ def get_report_dir(report_dir: Optional[Path | str] = None) -> Path:
     return HERE / "error_reports"
 
 
-def _redact_path_str(raw: str) -> str:
-    norm = raw.replace("\\", "/")
+def _sanitize_frame_filename(raw_path: str) -> str:
+    """Map a stack frame file path to an allowlisted category + script basename only."""
+    norm = (raw_path or "").replace("\\", "/")
     parts = [p for p in norm.split("/") if p]
-    if parts:
-        last = parts[-1]
-        if last in OWN_SCRIPTS:
-            return f"cad2ies/{last}"
-        lower_parts = [p.lower() for p in parts]
-        if "site-packages" in lower_parts:
-            idx = lower_parts.index("site-packages")
-            tail = "/".join(parts[idx + 1 :])
-            return f"<site-packages>/{tail}"
-        if "lib" in lower_parts and last.endswith(".py"):
-            idx = lower_parts.index("lib")
-            tail = "/".join(parts[idx + 1 :])
-            return f"<stdlib>/{tail}"
-    m = KNOWN_EXT_RE.search(raw)
-    return f"<REDACTED_PATH.{m.group(1).lower()}>" if m else "<REDACTED_PATH>"
+    if not parts:
+        return "<unknown>"
+    last = parts[-1]
+    if last in OWN_SCRIPTS:
+        return f"cad2ies/{last}"
+    lower_parts = [p.lower() for p in parts]
+    if "site-packages" in lower_parts:
+        idx = lower_parts.index("site-packages")
+        tail = "/".join(parts[idx + 1 :])
+        return f"<site-packages>/{tail}"
+    if "lib" in lower_parts and last.endswith(".py"):
+        idx = lower_parts.index("lib")
+        tail = "/".join(parts[idx + 1 :])
+        return f"<stdlib>/{tail}"
+    if last.endswith(".py") and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", last):
+        return f"<external>/{last}"
+    return "<external>"
 
 
-def sanitize_text(text: str) -> str:
-    """Strip local paths, filenames, and user directories while keeping technical frames."""
-    if not text:
-        return ""
-    s = _WIN_PATH_RE.sub(lambda m: _redact_path_str(m.group(0)), text)
-    s = _UNC_PATH_RE.sub(lambda m: _redact_path_str(m.group(0)), s)
-    s = _POSIX_USER_RE.sub(lambda m: _redact_path_str(m.group(0)), s)
-    s = _BARE_DATA_FILE_RE.sub(
-        lambda m: f"<REDACTED_FILE.{m.group(0).rsplit('.', 1)[-1].lower()}>"
-        if not m.group(0).startswith("<REDACTED")
-        else m.group(0),
-        s,
-    )
-    return s
+def _extract_safe_frames(exc: BaseException, max_frames: int = 12) -> List[str]:
+    """Extract only (sanitized_file, lineno, func_name) from traceback — never source lines or values."""
+    frames: List[str] = []
+    tb = exc.__traceback__
+    if tb is None:
+        return frames
+    extracted = traceback.extract_tb(tb)
+    if len(extracted) > max_frames:
+        frames.append("... (earlier frames omitted) ...")
+        extracted = extracted[-max_frames:]
+    for fr in extracted:
+        sfile = _sanitize_frame_filename(fr.filename)
+        func = fr.name if re.fullmatch(r"[A-Za-z0-9_<>.-]{1,64}", fr.name or "") else "<func>"
+        frames.append(f"{sfile}:{fr.lineno} in {func}")
+    return frames
 
 
 def sanitize_argv(argv: Sequence[str]) -> List[str]:
-    """Keep safe switches/numbers and replace all file paths, project names, and custom strings."""
+    """Allowlist safe flags/numbers; replace all paths, filenames, project names, and arbitrary args."""
     out: List[str] = []
     i = 0
     file_n = 0
@@ -111,7 +118,6 @@ def sanitize_argv(argv: Sequence[str]) -> List[str]:
             out.append(tok)
             if i + 1 < len(argv):
                 val = str(argv[i + 1])
-                # Only keep short ASCII numeric/enum values
                 if re.fullmatch(r"[A-Za-z0-9.,:_*+-]{1,40}", val):
                     out.append(val)
                 else:
@@ -130,15 +136,14 @@ def sanitize_argv(argv: Sequence[str]) -> List[str]:
                 i += 1
             else:
                 out.append(tok)
-                # Redact following value if present and not another flag
-                if i + 1 < len(argv) and not str(argv[i + 1]).startswith("-"):
-                    m = KNOWN_EXT_RE.search(str(argv[i + 1]))
+                # Redact any immediately following non-flag values (handles multi-arg flags like --compare A B)
+                j = i + 1
+                while j < len(argv) and not str(argv[j]).startswith("-"):
+                    m = KNOWN_EXT_RE.search(str(argv[j]))
                     out.append(f"<REDACTED.{m.group(1).lower()}>" if m else "<REDACTED>")
-                    i += 2
-                else:
-                    i += 1
+                    j += 1
+                i = j
             continue
-        # Positional argument (likely a file/folder path or project name)
         file_n += 1
         m = KNOWN_EXT_RE.search(tok)
         out.append(f"<INPUT_{file_n}.{m.group(1).lower()}>" if m else f"<INPUT_{file_n}>")
@@ -162,16 +167,21 @@ def _env_summary() -> str:
     )
 
 
+def _safe_error_code(code: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (code or "").strip()).strip("_")
+    return cleaned[:48] if cleaned else "ERROR"
+
+
 def write_error_report(
     tool_name: str,
     exit_code: int = 1,
     exc: Optional[BaseException] = None,
-    summary_msg: str = "",
+    error_code: str = "",
     argv: Optional[Sequence[str]] = None,
     stats: Optional[Dict[str, Any]] = None,
     report_dir: Optional[Path | str] = None,
 ) -> Path:
-    """Write a compact, desensitized error report and update LATEST_ERROR.txt."""
+    """Write an allowlist-only shareable error report (no raw exception text or source lines)."""
     rdir = get_report_dir(report_dir)
     rdir.mkdir(parents=True, exist_ok=True)
 
@@ -179,17 +189,19 @@ def write_error_report(
     stamp = now.strftime("%Y%m%d_%H%M%S")
     safe_tool = re.sub(r"[^A-Za-z0-9_-]+", "_", tool_name).strip("_") or "tool"
     safe_args = " ".join(sanitize_argv(argv if argv is not None else sys.argv[1:]))
+    safe_code = _safe_error_code(error_code or ("UNHANDLED_EXCEPTION" if exc is not None else f"EXIT_{exit_code}"))
 
     lines = [
-        "=== cad2ies 脱敏错误报告（已隐藏路径/文件名/项目名，请拍照前快速扫一眼）===",
-        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S')} | Tool: {safe_tool} | ExitCode: {exit_code}",
+        "=== cad2ies 精简错误报告（仅含异常类型与调用位置，已省略原始报错文本与路径；外发前仍请人工核对）===",
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S')} | Tool: {safe_tool} | ExitCode: {exit_code} | Code: {safe_code}",
         f"Env:  {_env_summary()}",
         f"Args: {safe_args or '(none)'}",
     ]
     if stats:
-        # Only keep primitive numeric/boolean/short-ASCII diagnostic stats (never raw client text)
         safe_stats = []
         for k, v in stats.items():
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", str(k)):
+                continue
             if isinstance(v, (int, float, bool)):
                 safe_stats.append(f"{k}={v}")
             elif isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,32}", v):
@@ -197,17 +209,17 @@ def write_error_report(
         if safe_stats:
             lines.append("Stats: " + ", ".join(safe_stats))
 
-    if summary_msg:
-        lines.append("Reason: " + sanitize_text(summary_msg).strip())
-
     if exc is not None:
-        tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-        # Keep the last ~14 lines of sanitized traceback so the whole report fits in one phone photo
-        cleaned = [sanitize_text(ln).rstrip() for ln in "".join(tb_lines).splitlines() if ln.strip()]
-        if len(cleaned) > 14:
-            cleaned = ["... (earlier frames omitted) ..."] + cleaned[-14:]
-        lines.append("Traceback:")
-        lines.extend("  " + ln for ln in cleaned)
+        err_type = type(exc).__qualname__
+        errno = getattr(exc, "errno", None)
+        if isinstance(errno, int):
+            lines.append(f"ErrorType: {err_type} (errno={errno})")
+        else:
+            lines.append(f"ErrorType: {err_type}")
+        frames = _extract_safe_frames(exc)
+        if frames:
+            lines.append("Frames:")
+            lines.extend("  " + ln for ln in frames)
 
     lines.append("=== END OF REPORT ===")
     content = "\n".join(lines) + "\n"
@@ -219,6 +231,14 @@ def write_error_report(
         report_path = rdir / f"bug_{stamp}_{safe_tool}_{idx}.txt"
     report_path.write_text(content, encoding="utf-8")
     (rdir / "LATEST_ERROR.txt").write_text(content, encoding="utf-8")
+
+    # Optional local-only raw traceback when explicitly enabled (never mixed into shareable files)
+    if exc is not None and (os.environ.get("CAD2IES_LOCAL_RAW_DIAG") or "").strip() == "1":
+        local_dir = rdir / "local_only"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        (local_dir / f"raw_{stamp}_{safe_tool}.log").write_text(raw_tb, encoding="utf-8")
+
     return report_path
 
 
@@ -228,7 +248,7 @@ def run_with_logging(
     argv: Optional[Sequence[str]] = None,
     report_dir: Optional[Path | str] = None,
 ) -> int:
-    """Wrap a CLI entrypoint: on crash or non-zero exit, save a desensitized report and tell the user."""
+    """Wrap a CLI entrypoint: on crash or non-zero exit, save an allowlist-only report."""
     try:
         res = main_fn()
         rc = int(res) if isinstance(res, int) else 0
@@ -239,33 +259,33 @@ def run_with_logging(
         rc = int(code) if isinstance(code, int) else 1
         try:
             rp = write_error_report(
-                tool_name, exit_code=rc, summary_msg=f"CLI exited with code {code}",
+                tool_name, exit_code=rc, error_code=f"CLI_EXIT_{rc}",
                 argv=argv, report_dir=report_dir,
             )
-            print(f"\n[脱敏报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}（不含文件名/项目名，拍这一屏即可带回家复盘）")
+            print(f"\n[精简报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}（外发或拍照前请人工核对）")
         except Exception:
             pass
         return rc
     except Exception as exc:
         try:
             rp = write_error_report(
-                tool_name, exit_code=1, exc=exc, summary_msg=f"{type(exc).__name__}",
+                tool_name, exit_code=1, exc=exc, error_code="UNHANDLED_EXCEPTION",
                 argv=argv, report_dir=report_dir,
             )
-            print(f"\n[程序出错 · 脱敏报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}")
-            print("  已自动隐藏文件路径和项目名；用手机拍下面这份短报告即可回家一起复盘：\n")
+            print(f"\n[程序出错 · 精简报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}")
+            print("  已省略原始报错文本与文件路径，外发或拍照前仍请人工扫一眼确认：\n")
             print(rp.read_text(encoding="utf-8"))
         except Exception:
-            traceback.print_exc()
+            print(f"\n[程序出错] {type(exc).__qualname__}")
         return 1
 
     if rc != 0:
         try:
             rp = write_error_report(
-                tool_name, exit_code=rc, summary_msg=f"Returned non-zero exit code {rc}",
+                tool_name, exit_code=rc, error_code=f"NONZERO_EXIT_{rc}",
                 argv=argv, report_dir=report_dir,
             )
-            print(f"\n[脱敏报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}（不含文件名/项目名，可带回家复盘）")
+            print(f"\n[精简报错单已保存] {rp.parent / 'LATEST_ERROR.txt'}（外发或拍照前请人工核对）")
         except Exception:
             pass
     return rc
@@ -275,7 +295,7 @@ def bundle_daily_summary(
     day: Optional[str] = None,
     report_dir: Optional[Path | str] = None,
 ) -> Tuple[Path, int]:
-    """Merge all desensitized reports from a given day (YYYYMMDD, default today) into one text file."""
+    """Merge all shareable reports from a given day (YYYYMMDD, default today) into one text file."""
     rdir = get_report_dir(report_dir)
     rdir.mkdir(parents=True, exist_ok=True)
     day_str = day or datetime.now().strftime("%Y%m%d")
@@ -284,7 +304,7 @@ def bundle_daily_summary(
     if not matches:
         out_path.write_text(f"=== {day_str} 无报错记录 ===\n", encoding="utf-8")
         return out_path, 0
-    chunks = [f"=== cad2ies 今日脱敏报错汇总 ({day_str}，共 {len(matches)} 条) ===\n"]
+    chunks = [f"=== cad2ies 今日精简报错汇总 ({day_str}，共 {len(matches)} 条；外发前请人工核对) ===\n"]
     for i, p in enumerate(matches, start=1):
         chunks.append(f"\n--- [{i}/{len(matches)}] {p.name} ---\n")
         chunks.append(p.read_text(encoding="utf-8").strip() + "\n")
@@ -293,15 +313,15 @@ def bundle_daily_summary(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="cad2ies desensitized error report helper")
+    ap = argparse.ArgumentParser(description="cad2ies allowlist-only error report helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p_s = sub.add_parser("summary", help="合并今天的脱敏报错单为一份文件")
+    p_s = sub.add_parser("summary", help="合并今天的精简报错单为一份文件")
     p_s.add_argument("--day", default="", help="指定日期 YYYYMMDD（默认今天）")
-    sub.add_parser("latest", help="打印最近一条脱敏报错单")
+    sub.add_parser("latest", help="打印最近一条精简报错单")
     a = ap.parse_args(argv)
     if a.cmd == "summary":
         out, n = bundle_daily_summary(day=a.day or None)
-        print(f"[今日复盘汇总] 共 {n} 条脱敏记录 -> {out}")
+        print(f"[今日复盘汇总] 共 {n} 条记录 -> {out}")
         return 0
     if a.cmd == "latest":
         p = get_report_dir() / "LATEST_ERROR.txt"
