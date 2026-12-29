@@ -13,17 +13,30 @@ Tested offline with a mock `iesve` module; verify variable names inside live IES
 """
 from __future__ import annotations
 
+import argparse
 import csv
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 # ===================== USER SETTINGS =====================
 RESULTS_FILE = r"C:\path\to\project.aps"  # .aps, .clg, or .htg from ApacheSim / ApacheLoads
+BASELINE_APS = ""  # Optional: fill both BASELINE_APS and PROPOSED_APS to auto-build LEED comparison Excel
+PROPOSED_APS = ""
 OUT_DIR = ""  # leave empty to save beside RESULTS_FILE
 COOL_MAX_WM2 = 220.0
 HEAT_MAX_WM2 = 180.0
 UNCONDITIONED_KEYWORDS = ("garage", "stair", "车库", "楼梯", "机房", "配电", "水井", "储藏")
 # =========================================================
+
+ENDUSE_CANDIDATES = [
+    ("Heating", ("Room units heating load", "Heating plant sensible load")),
+    ("Cooling", ("Room units cooling load", "Cooling plant sensible load")),
+    ("Lighting", ("Lighting gain", "Internal lighting gain")),
+    ("Equipment", ("Equipment gain", "Miscellaneous gain")),
+    ("DHW", ("DHW demand", "DHW heating load")),
+    ("Fans", ("System fans energy", "Fans energy")),
+    ("Pumps", ("System pumps energy", "Pumps energy")),
+]
 
 COOLING_CANDIDATES = [
     ("Cooling plant sensible load", "Cooling plant sensible load"),
@@ -229,5 +242,184 @@ def export_loads(
     return summary
 
 
-if __name__ == "__main__":
+def _sum_kwh_from_series(arr) -> Optional[float]:
+    if arr is None:
+        return None
+    try:
+        vals = [abs(float(x)) for x in arr]
+    except TypeError:
+        return None
+    return sum(vals) if vals else None
+
+
+def _read_enduse_kwh_from_aps(aps_path: Path, rooms, iesve_mod) -> Dict[str, float]:
+    totals: Dict[str, float] = {cat: 0.0 for cat, _ in ENDUSE_CANDIDATES}
+    with iesve_mod.ResultsReader.open(str(aps_path)) as reader:
+        for cat, (aps_var, vista_var) in ENDUSE_CANDIDATES:
+            # Try building-level first ('a'), then sum across rooms ('z')
+            got_bldg = False
+            if hasattr(reader, "get_results"):
+                try:
+                    arr = reader.get_results(aps_var, vista_var, "a", -1, -1)
+                    s = _sum_kwh_from_series(arr)
+                    if s is not None:
+                        totals[cat] = s
+                        got_bldg = True
+                except Exception:
+                    pass
+            if not got_bldg:
+                for body in rooms:
+                    rid = str(getattr(body, "id", "") or "")
+                    for v_try in (aps_var, vista_var):
+                        try:
+                            arr = reader.get_room_results(rid, v_try, vista_var, "z", -1, -1)
+                            s = _sum_kwh_from_series(arr)
+                            if s is not None:
+                                totals[cat] += s
+                                break
+                        except Exception:
+                            pass
+    return totals
+
+
+def _read_enduse_csv(csv_path: Path) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    with csv_path.open(encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            cat = (r.get("category") or r.get("end_use") or "").strip()
+            val = (r.get("kwh") or r.get("energy_kwh") or "").strip()
+            if cat and val:
+                out[cat] = float(val)
+    return out
+
+
+def compare_results(
+    baseline_file: str | Path,
+    proposed_file: str | Path,
+    out_xlsx: str | Path,
+    total_area_m2: float = 0.0,
+    iesve_mod=None,
+) -> Dict[str, object]:
+    """Compare Baseline vs Proposed energy breakdown (.aps via iesve OR offline .csv) -> Excel + BarChart."""
+    bp, pp = Path(baseline_file), Path(proposed_file)
+    if bp.suffix.lower() == ".csv" and pp.suffix.lower() == ".csv":
+        base_eu = _read_enduse_csv(bp)
+        prop_eu = _read_enduse_csv(pp)
+    else:
+        if iesve_mod is None:
+            import iesve as iesve_mod  # type: ignore
+        project = iesve_mod.VEProject.get_current_project()
+        model = project.models[0]
+        all_bodies = model.get_bodies(selectedOnly=False)
+        room_type = getattr(getattr(iesve_mod, "VEBody_type", None), "room", None)
+        rooms = [b for b in all_bodies if room_type is None or getattr(b, "type", room_type) == room_type]
+        if total_area_m2 <= 0:
+            total_area_m2 = sum(float(getattr(b, "floor_area", 0.0) or 0.0) for b in rooms)
+        base_eu = _read_enduse_kwh_from_aps(bp, rooms, iesve_mod)
+        prop_eu = _read_enduse_kwh_from_aps(pp, rooms, iesve_mod)
+
+    cats = list(dict.fromkeys(list(base_eu.keys()) + list(prop_eu.keys())))
+    out_p = Path(out_xlsx)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "EndUse_Comparison"
+    hdr = ["End Use", "Baseline (kWh)", "Proposed (kWh)", "Savings (kWh)", "Savings (%)", "Baseline EUI (kWh/m²)", "Proposed EUI (kWh/m²)"]
+    ws.append(hdr)
+    bold = Font(bold=True)
+    hdr_fill = PatternFill("solid", fgColor="D9E1F2")
+    tot_fill = PatternFill("solid", fgColor="E2EFDA")
+    for i in range(1, len(hdr) + 1):
+        c = ws.cell(row=1, column=i)
+        c.font = bold
+        c.fill = hdr_fill
+
+    tot_b = tot_p = 0.0
+    for idx, cat in enumerate(cats, start=2):
+        bv = round(base_eu.get(cat, 0.0), 1)
+        pv = round(prop_eu.get(cat, 0.0), 1)
+        tot_b += bv
+        tot_p += pv
+        ws.append([
+            cat,
+            bv,
+            pv,
+            f"=B{idx}-C{idx}",
+            f'=IF(B{idx}=0,0,(B{idx}-C{idx})/B{idx})',
+            f"=ROUND(B{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+            f"=ROUND(C{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+        ])
+        ws.cell(row=idx, column=5).number_format = "0.0%"
+
+    last_r = len(cats) + 1
+    tot_r = last_r + 1
+    ws.append([
+        "TOTAL",
+        f"=SUM(B2:B{last_r})",
+        f"=SUM(C2:C{last_r})",
+        f"=B{tot_r}-C{tot_r}",
+        f'=IF(B{tot_r}=0,0,(B{tot_r}-C{tot_r})/B{tot_r})',
+        f"=ROUND(B{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+        f"=ROUND(C{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+    ])
+    ws.cell(row=tot_r, column=5).number_format = "0.0%"
+    for i in range(1, len(hdr) + 1):
+        c = ws.cell(row=tot_r, column=i)
+        c.font = bold
+        c.fill = tot_fill
+
+    for i, w in enumerate([16, 16, 16, 15, 13, 21, 21], start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+
+    # Embedded clustered bar chart for Baseline vs Proposed
+    if cats:
+        chart = BarChart()
+        chart.type = "col"
+        chart.title = "Baseline vs Proposed Energy by End Use (kWh)"
+        chart.y_axis.title = "kWh/yr"
+        data_ref = Reference(ws, min_col=2, max_col=3, min_row=1, max_row=last_r)
+        cats_ref = Reference(ws, min_col=1, min_row=2, max_row=last_r)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.width = 18
+        chart.height = 10
+        ws.add_chart(chart, f"A{tot_r + 2}")
+
+    wb.save(out_p)
+    sav_pct = ((tot_b - tot_p) / tot_b * 100.0) if tot_b > 0 else 0.0
+    print(f"[方案对比] Baseline {tot_b:,.0f} kWh -> Proposed {tot_p:,.0f} kWh | 节能 {tot_b - tot_p:,.0f} kWh ({sav_pct:.1f}%) -> {out_p}")
+    return {
+        "baseline_kwh": round(tot_b, 1),
+        "proposed_kwh": round(tot_p, 1),
+        "savings_kwh": round(tot_b - tot_p, 1),
+        "savings_pct": round(sav_pct, 2),
+        "out_xlsx": str(out_p),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="IES VE load exporter & Baseline vs Proposed comparator")
+    ap.add_argument("--compare", nargs=2, metavar=("BASELINE", "PROPOSED"), help="离线或 VE 内对比两份分项能耗 (.csv 或 .aps)")
+    ap.add_argument("--area", type=float, default=0.0, help="总建筑面积 m²（离线 CSV 对比算 EUI 用）")
+    ap.add_argument("--out", default="Baseline_vs_Proposed_对比报告.xlsx")
+    a = ap.parse_args()
+    if a.compare:
+        compare_results(a.compare[0], a.compare[1], a.out, total_area_m2=a.area)
+        return 0
+    if BASELINE_APS and PROPOSED_APS:
+        out_p = Path(OUT_DIR) / "Baseline_vs_Proposed_对比报告.xlsx" if OUT_DIR else Path(PROPOSED_APS).with_name("Baseline_vs_Proposed_对比报告.xlsx")
+        compare_results(BASELINE_APS, PROPOSED_APS, out_p)
+        return 0
     export_loads()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

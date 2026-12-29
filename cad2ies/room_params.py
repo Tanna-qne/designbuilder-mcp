@@ -41,16 +41,96 @@ def _slug(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_") or "Unmatched"
 
 
-def _classify(name: str, lpd_map: Dict[str, Dict[str, str]]) -> Tuple[str, str]:
-    """Longest keyword wins so 'open office' beats 'office'."""
+def _load_custom_keywords(custom_csv: Path) -> Dict[str, str]:
+    """Load learned company keywords: {keyword_lower: space_type}."""
+    if not custom_csv.exists():
+        return {}
+    out: Dict[str, str] = {}
+    for row in _read_csv(custom_csv):
+        kw = (row.get("keyword") or "").strip().lower()
+        st = (row.get("space_type") or "").strip()
+        if kw and st:
+            out[kw] = st
+    return out
+
+
+def _classify(
+    name: str,
+    lpd_map: Dict[str, Dict[str, str]],
+    custom_kw: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    """Longest keyword wins; learned company keywords beat generic ones on equal length."""
     low = name.lower()
-    best_st, best_kw = "", ""
+    best_st, best_kw, best_is_custom = "", "", False
+    if custom_kw:
+        for k, st in custom_kw.items():
+            if k and k in low and len(k) > len(best_kw):
+                best_st, best_kw, best_is_custom = st, k, True
     for st, row in lpd_map.items():
         for kw in (row.get("keywords") or "").split(";"):
             k = kw.strip().lower()
             if k and k in low and len(k) > len(best_kw):
-                best_st, best_kw = st, k
+                best_st, best_kw, best_is_custom = st, k, False
+    if best_st and best_is_custom:
+        return best_st, f"{best_kw} [公司词库]"
     return best_st, best_kw
+
+
+def learn_from_params(
+    edited_file: Path | str,
+    custom_csv: Path | str | None = None,
+    lpd_csv: Path | str | None = None,
+) -> List[Tuple[str, str]]:
+    """Learn newly filled/corrected room_name -> space_type pairs into tables/custom_keywords.csv."""
+    from datetime import date
+    src = Path(edited_file)
+    c_path = Path(custom_csv) if custom_csv else HERE / "tables" / "custom_keywords.csv"
+    l_path = Path(lpd_csv) if lpd_csv else HERE / "tables" / "lpd_90_1.csv"
+    lpd_map = {r["space_type"]: r for r in _read_csv(l_path)} if l_path.exists() else {}
+    existing = _load_custom_keywords(c_path)
+
+    rows: List[Dict[str, str]] = []
+    if src.suffix.lower() == ".xlsx":
+        import openpyxl
+        wb = openpyxl.load_workbook(src, data_only=True)
+        ws = wb["Rooms"] if "Rooms" in wb.sheetnames else wb.active
+        headers = [str(c.value or "").strip() for c in ws[1]]
+        for r in ws.iter_rows(min_row=2, values_only=True):
+            rows.append({headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))})
+    else:
+        rows = _read_csv(src)
+
+    learned: List[Tuple[str, str]] = []
+    for row in rows:
+        name = (row.get("name") or "").strip()
+        st = (row.get("space_type") or "").strip()
+        if not name or name.upper() == "TOTAL" or not st:
+            continue
+        # Strip floor prefix like "1F " or "(Core)" so keyword stays reusable across floors
+        clean_kw = re.sub(r"^(?:F\d+|\d+F|\d+层)[\s\-_]+", "", name, flags=re.I)
+        clean_kw = re.sub(r"\s*\((?:Core|Perim-[A-Z0-9]+)\)$", "", clean_kw).strip()
+        if len(clean_kw) < 2:
+            continue
+        cur_st, _ = _classify(clean_kw, lpd_map, existing)
+        if cur_st == st:
+            continue
+        key = clean_kw.lower()
+        existing[key] = st
+        learned.append((clean_kw, st))
+
+    if learned:
+        c_path.parent.mkdir(parents=True, exist_ok=True)
+        old_rows = _read_csv(c_path) if c_path.exists() else []
+        merged = {(r.get("keyword") or "").strip().lower(): r for r in old_rows if r.get("keyword")}
+        today = date.today().isoformat()
+        for kw, st in learned:
+            merged[kw.lower()] = {"keyword": kw, "space_type": st, "added_on": today, "note": f"learned from {src.name}"}
+        with c_path.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["keyword", "space_type", "added_on", "note"])
+            w.writeheader()
+            for r in merged.values():
+                w.writerow(r)
+    return learned
 
 
 def _suggest_zone_id(
@@ -298,14 +378,17 @@ def generate_params(
     oa_csv: Path | str | None = None,
     ez: float = 0.8,
     write_xlsx: bool = True,
+    custom_csv: Path | str | None = None,
 ) -> Dict[str, object]:
     rooms_path = Path(rooms_csv)
     out_path = Path(out_csv)
     lpd_path = Path(lpd_csv) if lpd_csv else HERE / "tables" / "lpd_90_1.csv"
     oa_path = Path(oa_csv) if oa_csv else HERE / "tables" / "oa_62_1.csv"
+    custom_path = Path(custom_csv) if custom_csv else HERE / "tables" / "custom_keywords.csv"
 
     lpd_map = {r["space_type"]: r for r in _read_csv(lpd_path)} if lpd_path.exists() else {}
     oa_map = {r["space_type"]: r for r in _read_csv(oa_path)} if oa_path.exists() else {}
+    custom_kw = _load_custom_keywords(custom_path)
     rooms = _read_csv(rooms_path)
 
     out_rows: List[Dict[str, object]] = []
@@ -338,7 +421,7 @@ def generate_params(
         if manual_st:
             st, how = manual_st, "manual"
         else:
-            st, kw = _classify(name, lpd_map)
+            st, kw = _classify(name, lpd_map, custom_kw)
             how = f'keyword "{kw}"' if st else "UNMATCHED - fill space_type"
             if not st:
                 unmatched.append(name)
@@ -462,12 +545,26 @@ def generate_params(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="rooms.csv -> space type, thermal zones, 90.1 LPD & 62.1 OA CSV")
-    ap.add_argument("rooms_csv", help="cad2ies 输出的 *_rooms.csv（或任何含 name,area_m2 的 CSV）")
+    ap.add_argument("rooms_csv", nargs="?", help="cad2ies 输出的 *_rooms.csv（或任何含 name,area_m2 的 CSV）")
+    ap.add_argument("--learn", default="", help="从改好的 *_params.xlsx / .csv 自动记住公司新关键词到 tables/custom_keywords.csv")
     ap.add_argument("--lpd", default="", help="ASHRAE 90.1 LPD 表路径（默认 tables/lpd_90_1.csv）")
     ap.add_argument("--oa", default="", help="ASHRAE 62.1 新风表路径（默认 tables/oa_62_1.csv）")
     ap.add_argument("--ez", type=float, default=0.8, help="送风效率 Ez（冷风吊顶 1.0，热风吊顶 0.8）")
     ap.add_argument("--out", default="", help="输出 CSV 路径（默认 <输入>_params.csv）")
     a = ap.parse_args()
+
+    if a.learn:
+        learned = learn_from_params(a.learn, lpd_csv=a.lpd or None)
+        if learned:
+            print(f"[公司词库] 已记住 {len(learned)} 条新关键词（下次所有项目自动生效）:")
+            for kw, st in learned:
+                print(f"  {kw} -> {st}")
+        else:
+            print("[公司词库] 没有发现新的未收录关键词。")
+        if not a.rooms_csv:
+            return 0
+    if not a.rooms_csv:
+        ap.error("请提供 rooms_csv，或使用 --learn 参数")
 
     inp = Path(a.rooms_csv).resolve()
     out = Path(a.out).resolve() if a.out else inp.with_name(inp.stem.removesuffix("_rooms") + "_params.csv")

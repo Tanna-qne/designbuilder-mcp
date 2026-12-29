@@ -77,7 +77,9 @@ CSV 面积取自模型，空调标记是名称推测，模型没有分配正式�
 
 - **系数表**：`tables/lpd_90_1.csv` 和 `tables/oa_62_1.csv` 默认只留空间类型与中英关键词（宿舍、办公、会议、洗衣房、学习交流等），**数值留空**；拿到项目指定版本（如 90.1-2010 / 2016）填入一次即可自动算出允许照明功率（W）和房间新风量（cfm / L/s）。
 - **热区建议（`zone_id`）**：同楼层、同用途、同空调标记且单一朝向的房间自动归入同一建议热区；多朝向或未匹配房间保留独立编号，避免误合并。
-- **IES VE 模拟后一键导出逐室负荷体检**：`iesve_export_loads.py` 在 IES VE 跑完 ApacheSim / ApacheLoads 后运行，直接用 `iesve.ResultsReader` 读取 `.aps`/`.clg`/`.htg` 逐室峰值冷热负荷，生成带异常标红（0 W/m² 或过高）的 Excel。
+- **项目版本归档与改版对比（`project_hub.py`）**：把新版 `*_rooms.csv` 归档进统一项目库，**自动按房间指纹识别是不是同一栋楼的新版本**，自动生成绿/红/黄高亮的 `RevA_vs_RevB_变更对比.xlsx` 与文字摘要，并**自动继承上一版手工填好的用途/人数**，避免每次改图重填。
+- **公司词库自动学习**：你在 `*_params.xlsx` 或 `.csv` 里改完用途后跑一次 `python room_params.py --learn 改好的表.xlsx`，新词自动记进本地 `tables/custom_keywords.csv`（已忽略不入库，防泄密），以后所有项目永久自动认出。
+- **IES VE 模拟后一键导出逐室负荷体检 & Baseline vs Proposed 对比**：`iesve_export_loads.py` 既能读单份 `.aps` 出异常标红 Excel，也能填 `BASELINE_APS` + `PROPOSED_APS`（或离线 `--compare base.csv prop.csv --area 2000`）一键出带**节能率 % 和柱状图**的 LEED 汇报对比 Excel。
 - **IES VE 批量灌参数脚本（零改字典）**：`iesve_apply_params.py` 在 IES VE 里（`Tools → Python Script Editor`）先以 `DRY_RUN = True` 跑一遍，会读取项目已有的模板与构造、**自动模糊匹配**，并在同目录生成一张 Excel 可开的 **`iesve_mapping.csv`**（附带项目里全部可选名称）；用 Excel 检查/改完保存，把 `DRY_RUN` 改为 `False` 重跑即可一键批量建 Room Group、套热模板、按朝向换墙/窗构造。
 
 ## 在另一台电脑安装

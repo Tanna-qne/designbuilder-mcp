@@ -622,6 +622,119 @@ def test_13_auto_3d_checklist_and_export_loads():
     print(f"OK T13: 3D HTML + checklist + mock iesve_export_loads verified (flagged={flagged})")
 
 
+def test_14_company_keyword_learning():
+    print("\n=== TEST 14: room_params.py auto-learning company keywords ===")
+    sys.path.insert(0, str(HERE))
+    import room_params
+
+    d = OUT / "t14"
+    d.mkdir(parents=True, exist_ok=True)
+    custom_kw = d / "custom_keywords.csv"
+    edited = d / "edited_params.csv"
+    edited.write_text(
+        "floor,room_id,name,area_m2,space_type,classified_by\n"
+        "F1,RM01,小隔间,4.5,Storage,manual\n"
+        "F1,RM02,茶歇区,18.0,Break room/pantry,manual\n",
+        encoding="utf-8-sig",
+    )
+    learned = room_params.learn_from_params(edited, custom_csv=custom_kw)
+    assert len(learned) == 2 and custom_kw.exists(), f"Expected 2 learned keywords: {learned}"
+
+    # Next project automatically recognizes both company terms!
+    next_rooms = d / "next_rooms.csv"
+    next_rooms.write_text(
+        "floor,room_id,name,area_m2,conditioned,exposure\n"
+        "F2,RM01,2F 小隔间,5.0,Yes,Core\n"
+        "F2,RM02,员工茶歇区,22.0,Yes,N\n",
+        encoding="utf-8-sig",
+    )
+    stats = room_params.generate_params(next_rooms, d / "next_params.csv", custom_csv=custom_kw)
+    assert stats["classified"] == 2 and not stats["unmatched"], f"Expected auto-classification: {stats}"
+    print(f"OK T14: learned {learned}, auto-classified 2/2 on next project")
+
+
+def test_15_project_hub_auto_match_and_diff():
+    print("\n=== TEST 15: project_hub.py auto-match, Rev A->B diff & edit carry-over ===")
+    sys.path.insert(0, str(HERE))
+    import project_hub
+
+    d = OUT / "t15"
+    ws = d / "workspace"
+    custom_kw = d / "custom_kw.csv"
+    d.mkdir(parents=True, exist_ok=True)
+
+    rev_a = d / "TowerA_Rev1_rooms.csv"
+    rev_a.write_text(
+        "floor,room_id,name,area_m2,conditioned,exposure\n"
+        "F1,RM01,开放办公区,200,Yes,S\n"
+        "F1,RM02,会议室,30,Yes,N\n"
+        "F1,RM03,走廊,50,Yes,Core\n"
+        "F1,RM04,旧杂物角,10,No,Core\n",
+        encoding="utf-8-sig",
+    )
+    r1 = project_hub.ingest_revision(ws, rev_a, project_name="上海A楼", custom_keywords_csv=custom_kw)
+    assert r1["project"] == "上海A楼" and not r1["matched_existing"]
+
+    # Simulate user manually classifying 旧杂物角 and setting people=15 on 会议室 in v01 params.csv
+    v1_params = Path(r1["version_dir"]) / "params.csv"
+    rows = list(csv.DictReader(v1_params.open(encoding="utf-8-sig")))
+    for r in rows:
+        if r["name"] == "会议室":
+            r["people"] = "15"
+            r["people_from"] = "manual"
+    with v1_params.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    # Remove v01 xlsx so ingest reads our edited v01 params.csv
+    (Path(r1["version_dir"]) / "params.xlsx").unlink(missing_ok=True)
+
+    # Now drop a completely differently named Rev B file WITHOUT specifying --project!
+    rev_b = d / "20270112_建筑师改图_rooms.csv"
+    rev_b.write_text(
+        "floor,room_id,name,area_m2,conditioned,exposure\n"
+        "F1,RM01,开放办公区,230,Yes,S\n"   # area changed +30 m2
+        "F1,RM02,会议室,30,Yes,N\n"         # unchanged (should carry over people=15!)
+        "F1,RM03,走廊,50,Yes,Core\n"        # unchanged
+        "F1,RM04,新增茶水间,18,Yes,E\n",    # added; 旧杂物角 removed
+        encoding="utf-8-sig",
+    )
+    r2 = project_hub.ingest_revision(ws, rev_b, custom_keywords_csv=custom_kw)
+    assert r2["matched_existing"] and r2["project"] == "上海A楼", f"Should auto-match 上海A楼: {r2}"
+    assert r2["carried_over_rooms"] >= 2, f"Should carry over manual edits: {r2}"
+    counts = r2["diff"]["counts"]
+    assert counts.get("ADDED") == 1 and counts.get("REMOVED") == 1 and counts.get("AREA_CHANGED") == 1 and counts.get("UNCHANGED") == 2, counts
+    assert Path(r2["diff"]["out_xlsx"]).exists() and Path(r2["diff"]["out_txt"]).exists()
+    # Verify people=15 was carried over to v02 rooms.csv
+    v2_rows = {r["name"]: r for r in csv.DictReader((Path(r2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig"))}
+    assert v2_rows["会议室"]["people"] == "15", f"Expected carried-over people=15: {v2_rows['会议室']}"
+    print(f"OK T15: auto-matched '{r2['project']}' ({r2['similarity']:.0%}), diff={counts}, carried={r2['carried_over_rooms']}")
+
+
+def test_16_baseline_vs_proposed_compare():
+    print("\n=== TEST 16: iesve_export_loads.py Baseline vs Proposed comparison + BarChart ===")
+    import openpyxl
+    sys.path.insert(0, str(HERE))
+    import iesve_export_loads as iel
+
+    d = OUT / "t16"
+    d.mkdir(parents=True, exist_ok=True)
+    b_csv = d / "baseline.csv"
+    p_csv = d / "proposed.csv"
+    b_csv.write_text("category,kwh\nHeating,40000\nCooling,80000\nLighting,50000\nEquipment,30000\n", encoding="utf-8-sig")
+    p_csv.write_text("category,kwh\nHeating,32000\nCooling,60000\nLighting,35000\nEquipment,28000\n", encoding="utf-8-sig")
+
+    out_xlsx = d / "compare.xlsx"
+    res = iel.compare_results(b_csv, p_csv, out_xlsx, total_area_m2=2000.0)
+    # 200000 -> 155000 = 45000 kWh saved = 22.5%
+    assert abs(res["savings_kwh"] - 45000.0) < 0.1 and abs(res["savings_pct"] - 22.5) < 0.1, res
+    wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+    ws = wb["EndUse_Comparison"]
+    assert str(ws["D2"].value) == "=B2-C2"
+    assert len(ws._charts) == 1, "Expected embedded BarChart in EndUse_Comparison"
+    print(f"OK T16: Baseline 200k -> Proposed 155k kWh, savings={res['savings_pct']}%, BarChart verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -638,4 +751,7 @@ if __name__ == "__main__":
     test_11_ascii_gem()
     test_12_iesve_apply_params_mock()
     test_13_auto_3d_checklist_and_export_loads()
+    test_14_company_keyword_learning()
+    test_15_project_hub_auto_match_and_diff()
+    test_16_baseline_vs_proposed_compare()
     print("\nALL TESTS PASSED")

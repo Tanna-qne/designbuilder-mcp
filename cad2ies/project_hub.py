@@ -1,0 +1,395 @@
+"""Building revision manager: keep all revisions of each building together, auto-recognize
+new drops of an existing building, diff Rev A -> Rev B, and carry over manual edits.
+
+Usage:
+  # Register a new version of a building (auto-matches existing projects by room fingerprint!)
+  python project_hub.py ingest <workspace_dir> <new_rooms.csv> [--project 项目名] [--params old_edited_params.xlsx]
+
+  # Direct diff between any two *_rooms.csv files
+  python project_hub.py diff <revA_rooms.csv> <revB_rooms.csv> [--out diff.xlsx]
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import room_params
+
+
+def _read_rooms(path: Path) -> List[Dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return [
+            r for r in csv.DictReader(f)
+            if (r.get("name") or "").strip() and (r.get("name") or "").strip().upper() != "TOTAL"
+        ]
+
+
+def _num(val: Optional[str]) -> float:
+    try:
+        return float(str(val or "").strip())
+    except ValueError:
+        return 0.0
+
+
+def _room_keys(rows: Sequence[Dict[str, str]]) -> Dict[Tuple[str, str, int], Dict[str, str]]:
+    """Stable per-room key: (floor, name, occurrence_index) ordered by area descending."""
+    by_fn: Dict[Tuple[str, str], List[Dict[str, str]]] = defaultdict(list)
+    for r in rows:
+        fl = (r.get("floor") or "F1").strip()
+        nm = (r.get("name") or "").strip()
+        by_fn[(fl, nm)].append(r)
+    out: Dict[Tuple[str, str, int], Dict[str, str]] = {}
+    for (fl, nm), group in by_fn.items():
+        group_sorted = sorted(group, key=lambda x: (-_num(x.get("area_m2")), x.get("room_id", "")))
+        for idx, rec in enumerate(group_sorted, start=1):
+            out[(fl, nm, idx)] = rec
+    return out
+
+
+def _fingerprint(rows: Sequence[Dict[str, str]]) -> Counter:
+    return Counter(((r.get("floor") or "F1").strip(), (r.get("name") or "").strip()) for r in rows)
+
+
+def _similarity(fp_a: Counter, fp_b: Counter) -> float:
+    if not fp_a or not fp_b:
+        return 0.0
+    inter = sum((fp_a & fp_b).values())
+    union = sum((fp_a | fp_b).values())
+    return inter / union if union else 0.0
+
+
+def diff_revisions(
+    rev_a_csv: Path | str,
+    rev_b_csv: Path | str,
+    out_xlsx: Path | str | None = None,
+    area_tol_m2: float = 0.5,
+    area_tol_pct: float = 2.0,
+) -> Dict[str, object]:
+    """Compare Rev A rooms.csv vs Rev B rooms.csv -> structured diff + Excel + text summary."""
+    pa, pb = Path(rev_a_csv), Path(rev_b_csv)
+    ka = _room_keys(_read_rooms(pa))
+    kb = _room_keys(_read_rooms(pb))
+
+    all_keys = sorted(set(ka.keys()) | set(kb.keys()))
+    diff_rows: List[Dict[str, object]] = []
+    counts = Counter()
+
+    for key in all_keys:
+        fl, nm, occ = key
+        ra = ka.get(key)
+        rb = kb.get(key)
+        aa = _num(ra.get("area_m2")) if ra else 0.0
+        ab = _num(rb.get("area_m2")) if rb else 0.0
+        delta = ab - aa
+        pct = (delta / aa * 100.0) if aa > 0 else (100.0 if ab > 0 else 0.0)
+
+        if ra is None:
+            status = "ADDED"
+        elif rb is None:
+            status = "REMOVED"
+        elif abs(delta) >= area_tol_m2 or abs(pct) >= area_tol_pct:
+            status = "AREA_CHANGED"
+        else:
+            status = "UNCHANGED"
+        counts[status] += 1
+
+        diff_rows.append({
+            "status": status,
+            "floor": fl,
+            "name": nm if occ == 1 else f"{nm} #{occ}",
+            "old_room_id": (ra or {}).get("room_id", ""),
+            "new_room_id": (rb or {}).get("room_id", ""),
+            "old_area_m2": round(aa, 2) if ra else "",
+            "new_area_m2": round(ab, 2) if rb else "",
+            "delta_m2": round(delta, 2),
+            "delta_pct": round(pct, 1) if ra and rb else "",
+        })
+
+    # Put changed rows first so the user sees changes immediately
+    order = {"ADDED": 0, "REMOVED": 1, "AREA_CHANGED": 2, "UNCHANGED": 3}
+    diff_rows.sort(key=lambda r: (order[str(r["status"])], str(r["floor"]), str(r["name"])))
+
+    xlsx_path: Optional[Path] = None
+    txt_path: Optional[Path] = None
+    if out_xlsx:
+        xlsx_path = Path(out_xlsx)
+        xlsx_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_diff_xlsx(xlsx_path, diff_rows, counts, pa.name, pb.name)
+        txt_path = xlsx_path.with_name(xlsx_path.stem + "_摘要.txt")
+        _write_diff_txt(txt_path, diff_rows, counts, pa.name, pb.name)
+
+    return {
+        "counts": dict(counts),
+        "rows": diff_rows,
+        "out_xlsx": str(xlsx_path) if xlsx_path else "",
+        "out_txt": str(txt_path) if txt_path else "",
+    }
+
+
+def _write_diff_xlsx(out_xlsx: Path, rows: List[Dict[str, object]], counts: Counter, name_a: str, name_b: str) -> None:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rev_Diff"
+    cols = ["status", "floor", "name", "old_room_id", "new_room_id", "old_area_m2", "new_area_m2", "delta_m2", "delta_pct"]
+    ws.append(cols)
+    hdr_fill = PatternFill("solid", fgColor="D9E1F2")
+    fills = {
+        "ADDED": PatternFill("solid", fgColor="E2EFDA"),
+        "REMOVED": PatternFill("solid", fgColor="FCE4D6"),
+        "AREA_CHANGED": PatternFill("solid", fgColor="FFF2CC"),
+    }
+    bold = Font(bold=True)
+    for i in range(1, len(cols) + 1):
+        c = ws.cell(row=1, column=i)
+        c.font = bold
+        c.fill = hdr_fill
+
+    for r_i, row in enumerate(rows, start=2):
+        ws.append([row[k] for k in cols])
+        fl = fills.get(str(row["status"]))
+        if fl:
+            for i in range(1, len(cols) + 1):
+                ws.cell(row=r_i, column=i).fill = fl
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:I{max(1, len(rows) + 1)}"
+    for i, w in enumerate([15, 8, 22, 12, 12, 13, 13, 11, 11], start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    ws2 = wb.create_sheet("Summary")
+    ws2.append(["项", "数值"])
+    ws2["A1"].font = ws2["B1"].font = bold
+    ws2["A1"].fill = ws2["B1"].fill = hdr_fill
+    for k, v in [
+        ("旧版文件", name_a),
+        ("新版文件", name_b),
+        ("新增房间 (ADDED)", counts.get("ADDED", 0)),
+        ("删除房间 (REMOVED)", counts.get("REMOVED", 0)),
+        ("面积变化 (AREA_CHANGED)", counts.get("AREA_CHANGED", 0)),
+        ("无变化 (UNCHANGED)", counts.get("UNCHANGED", 0)),
+    ]:
+        ws2.append([k, v])
+    ws2.column_dimensions["A"].width = 26
+    ws2.column_dimensions["B"].width = 28
+    wb.save(out_xlsx)
+
+
+def _write_diff_txt(out_txt: Path, rows: List[Dict[str, object]], counts: Counter, name_a: str, name_b: str) -> None:
+    lines = [
+        f"【图纸改版对比】{name_a} -> {name_b}",
+        f"新增 {counts.get('ADDED', 0)} 间 | 删除 {counts.get('REMOVED', 0)} 间 | 面积变化 {counts.get('AREA_CHANGED', 0)} 间 | 无变化 {counts.get('UNCHANGED', 0)} 间",
+        "",
+    ]
+    for status, title in [("ADDED", "新增房间"), ("REMOVED", "删除房间"), ("AREA_CHANGED", "面积变化")]:
+        items = [r for r in rows if r["status"] == status]
+        if not items:
+            continue
+        lines.append(f"== {title} ({len(items)}) ==")
+        for r in items[:25]:
+            if status == "ADDED":
+                lines.append(f"  + [{r['floor']}] {r['name']}: {r['new_area_m2']} m²")
+            elif status == "REMOVED":
+                lines.append(f"  - [{r['floor']}] {r['name']}: 原 {r['old_area_m2']} m²")
+            else:
+                lines.append(f"  ~ [{r['floor']}] {r['name']}: {r['old_area_m2']} -> {r['new_area_m2']} m² ({r['delta_m2']:+} m², {r['delta_pct']:+}%)")
+    out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _load_manual_edits(prev_params_file: Path) -> Dict[Tuple[str, str], Dict[str, str]]:
+    """Read confirmed space_type / people / installed_w from a previous _params.xlsx or .csv."""
+    if not prev_params_file.exists():
+        return {}
+    rows: List[Dict[str, str]] = []
+    if prev_params_file.suffix.lower() == ".xlsx":
+        import openpyxl
+        wb = openpyxl.load_workbook(prev_params_file, data_only=True)
+        ws = wb["Rooms"] if "Rooms" in wb.sheetnames else wb.active
+        headers = [str(c.value or "").strip() for c in ws[1]]
+        for r in ws.iter_rows(min_row=2, values_only=True):
+            rows.append({headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))})
+    else:
+        with prev_params_file.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+
+    saved: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for r in rows:
+        nm = (r.get("name") or "").strip()
+        if not nm or nm.upper() == "TOTAL":
+            continue
+        fl = (r.get("floor") or "F1").strip()
+        rec = {}
+        if (r.get("space_type") or "").strip():
+            rec["space_type"] = r["space_type"].strip()
+        if (r.get("people_from") or "").strip() == "manual" and (r.get("people") or "").strip():
+            rec["people"] = r["people"].strip()
+        if (r.get("installed_w") or "").strip():
+            rec["installed_w"] = r["installed_w"].strip()
+        if rec:
+            saved[(fl, nm)] = rec
+    return saved
+
+
+def ingest_revision(
+    workspace_dir: Path | str,
+    new_rooms_csv: Path | str,
+    project_name: str = "",
+    match_threshold: float = 0.4,
+    custom_keywords_csv: Path | str | None = None,
+) -> Dict[str, object]:
+    """Auto-match an incoming *_rooms.csv to an existing building project (or start a new one),
+    save a versioned snapshot, diff against the previous revision, and carry over manual edits.
+    """
+    ws = Path(workspace_dir).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    src = Path(new_rooms_csv).resolve()
+    new_rows = _read_rooms(src)
+    new_fp = _fingerprint(new_rows)
+
+    # 1. Auto-match against existing projects in workspace if project_name not forced
+    matched_proj = project_name.strip()
+    matched_score = 1.0 if matched_proj else 0.0
+    if not matched_proj:
+        best_p, best_s = "", 0.0
+        for pdir in sorted(ws.iterdir()):
+            idx_file = pdir / "project.json"
+            if not pdir.is_dir() or not idx_file.exists():
+                continue
+            meta = json.loads(idx_file.read_text(encoding="utf-8"))
+            old_fp = Counter({tuple(k.split("||", 1)): v for k, v in meta.get("fingerprint", {}).items()})
+            score = _similarity(old_fp, new_fp)
+            if score > best_s:
+                best_s, best_p = score, pdir.name
+        if best_s >= match_threshold:
+            matched_proj, matched_score = best_p, best_s
+        else:
+            matched_proj = src.stem.removesuffix("_rooms")
+
+    pdir = ws / matched_proj
+    pdir.mkdir(parents=True, exist_ok=True)
+    idx_file = pdir / "project.json"
+    meta = json.loads(idx_file.read_text(encoding="utf-8")) if idx_file.exists() else {"project": matched_proj, "versions": []}
+
+    ver_no = len(meta["versions"]) + 1
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ver_tag = f"v{ver_no:02d}_{stamp}"
+    vdir = pdir / ver_tag
+    vdir.mkdir(parents=True, exist_ok=True)
+
+    # Copy rooms.csv into version folder (carrying over previous manual edits if available)
+    prev_ver = meta["versions"][-1] if meta["versions"] else None
+    carried = 0
+    learned: List[Tuple[str, str]] = []
+    if prev_ver:
+        prev_dir = pdir / prev_ver["tag"]
+        prev_params = prev_dir / "params.xlsx" if (prev_dir / "params.xlsx").exists() else prev_dir / "params.csv"
+        if prev_params.exists():
+            learned = room_params.learn_from_params(prev_params, custom_csv=custom_keywords_csv)
+            saved_edits = _load_manual_edits(prev_params)
+        else:
+            saved_edits = {}
+    else:
+        saved_edits = {}
+
+    dest_rooms = vdir / "rooms.csv"
+    if saved_edits and new_rows:
+        # Enrich rooms.csv with carried-over manual space_type/people/installed_w
+        base_cols = list(new_rows[0].keys())
+        for extra in ("space_type", "people", "installed_w"):
+            if extra not in base_cols:
+                base_cols.append(extra)
+        with dest_rooms.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=base_cols)
+            w.writeheader()
+            for r in new_rows:
+                row = dict(r)
+                fl = (row.get("floor") or "F1").strip()
+                nm = (row.get("name") or "").strip()
+                if (fl, nm) in saved_edits:
+                    for k, v in saved_edits[(fl, nm)].items():
+                        if not (row.get(k) or "").strip():
+                            row[k] = v
+                    carried += 1
+                w.writerow(row)
+    else:
+        shutil.copy2(src, dest_rooms)
+
+    # Generate params.csv + params.xlsx + checklist in this version folder
+    pstats = room_params.generate_params(dest_rooms, vdir / "params.csv", custom_csv=custom_keywords_csv)
+
+    # Diff against previous version if one exists
+    diff_res = None
+    if prev_ver:
+        prev_rooms = pdir / prev_ver["tag"] / "rooms.csv"
+        if prev_rooms.exists():
+            diff_out = vdir / f"{prev_ver['tag']}_vs_{ver_tag}_变更对比.xlsx"
+            diff_res = diff_revisions(prev_rooms, dest_rooms, out_xlsx=diff_out)
+
+    meta["versions"].append({
+        "tag": ver_tag,
+        "source": src.name,
+        "rooms": len(new_rows),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    })
+    meta["fingerprint"] = {f"{fl}||{nm}": cnt for (fl, nm), cnt in new_fp.items()}
+    idx_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {
+        "project": matched_proj,
+        "version": ver_tag,
+        "matched_existing": prev_ver is not None,
+        "similarity": round(matched_score, 2),
+        "carried_over_rooms": carried,
+        "learned_keywords": learned,
+        "version_dir": str(vdir),
+        "params_xlsx": pstats.get("out_xlsx", ""),
+        "diff": diff_res,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Building project revision manager & Rev A vs Rev B diff")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_in = sub.add_parser("ingest", help="归档新版 *_rooms.csv（自动识别是否已有同一建筑，自动做变更对比与继承人工填写）")
+    p_in.add_argument("workspace", help="项目库根目录")
+    p_in.add_argument("rooms_csv", help="新版的 *_rooms.csv")
+    p_in.add_argument("--project", default="", help="手动指定项目名（留空则自动匹配）")
+
+    p_df = sub.add_parser("diff", help="直接对比两份 *_rooms.csv 的房间增删与面积变化")
+    p_df.add_argument("rev_a")
+    p_df.add_argument("rev_b")
+    p_df.add_argument("--out", default="变更对比.xlsx")
+
+    a = ap.parse_args()
+    if a.cmd == "ingest":
+        res = ingest_revision(a.workspace, a.rooms_csv, project_name=a.project)
+        tag = f"自动归入已有项目（相似度 {res['similarity']:.0%}）" if res["matched_existing"] else "新建项目"
+        print(f"[项目归档] {res['project']} / {res['version']}（{tag}）")
+        print(f"  目录: {res['version_dir']}")
+        if res["carried_over_rooms"]:
+            print(f"  已自动继承上一版手工填写: {res['carried_over_rooms']} 间")
+        if res["learned_keywords"]:
+            print(f"  已自动记住公司新词: {res['learned_keywords']}")
+        if res["diff"]:
+            print(f"  变更统计: {res['diff']['counts']}")
+            print(f"  变更对比表: {res['diff']['out_xlsx']}")
+        return 0
+    if a.cmd == "diff":
+        res = diff_revisions(a.rev_a, a.rev_b, out_xlsx=a.out)
+        print(f"[改版对比] {res['counts']} -> {res['out_xlsx']}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

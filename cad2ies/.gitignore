@@ -5,4 +5,5 @@ out/
 test_out/
 __pycache__/
 *.pyc
+tables/custom_keywords.csv
 tools/
