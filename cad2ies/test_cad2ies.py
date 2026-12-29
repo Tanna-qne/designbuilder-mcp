@@ -1519,19 +1519,34 @@ def test_19_edit_dxf_roundtrip_consistency():
         assert abs(float(r1["exterior_wall_m2"]) - float(r3["exterior_wall_m2"])) < 0.05, (r1, r3)
         assert abs(float(r1["shared_wall_m2"]) - float(r3["shared_wall_m2"])) < 0.05, (r1, r3)
 
-    # Copy-paste duplicate XDATA ID guard (#24): copying a frame in CAD must not collide room_ids!
-    edoc_cp = ezdxf.readfile(edit_dxf)
-    first_frame = next(e for e in edoc_cp.modelspace() if e.dxf.layer == "IES_ROOMS" and e.dxftype() == "LWPOLYLINE")
-    pts_shifted = [(x, y + 6.0) for x, y in first_frame.get_points("xy")]
-    dup_frame = edoc_cp.modelspace().add_lwpolyline(pts_shifted, close=True, dxfattribs={"layer": "IES_ROOMS"})
-    dup_frame.set_xdata("CAD2IES", list(first_frame.get_xdata("CAD2IES")))
-    edoc_cp.modelspace().add_text("复制间", height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"}).set_placement((2.5, 8.0))
-    cp_dxf = d / "two_adj_copied_edit_rooms.dxf"
-    edoc_cp.saveas(cp_dxf)
-    out_cp = d / "run_cp"
-    assert cad2ies.main([str(cp_dxf), "--out", str(out_cp)]) == 0
-    rows_cp = list(csv.DictReader((out_cp / "two_adj_copied_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
-    assert len(rows_cp) == 3 and len({r["room_id"] for r in rows_cp}) == 3, f"Copied XDATA ID caused collision (#24): {rows_cp}"
+    # Copy-paste duplicate XDATA ID guard (#25): copying a frame UP (+6m) or DOWN (-6m),
+    # including with the SAME room name, must keep original rooms' RM IDs intact and assign
+    # a brand-new ID to the copy (never letting the copy steal RM000001!).
+    before_ids = {r["name"]: r["room_id"] for r in rows1}
+    before_pos_id = {(r["name"], r["cx_m"], r["cy_m"]): r["room_id"] for r in rows1}
+    for tag, dy, copy_name in [("up", 6.0, "复制间"), ("down", -6.0, "复制间"), ("up_same_name", 6.0, "办公室A")]:
+        edoc_cp = ezdxf.readfile(edit_dxf)
+        first_frame = next(e for e in edoc_cp.modelspace() if e.dxf.layer == "IES_ROOMS" and e.dxftype() == "LWPOLYLINE")
+        pts_shifted = [(x, y + dy) for x, y in first_frame.get_points("xy")]
+        dup_frame = edoc_cp.modelspace().add_lwpolyline(pts_shifted, close=True, dxfattribs={"layer": "IES_ROOMS"})
+        dup_frame.set_xdata("CAD2IES", list(first_frame.get_xdata("CAD2IES")))
+        cy_lbl = (min(y for _, y in pts_shifted) + max(y for _, y in pts_shifted)) / 2.0
+        cx_lbl = (min(x for x, _ in pts_shifted) + max(x for x, _ in pts_shifted)) / 2.0
+        edoc_cp.modelspace().add_text(copy_name, height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"}).set_placement((cx_lbl, cy_lbl))
+        cp_dxf = d / f"two_adj_copied_{tag}_edit_rooms.dxf"
+        edoc_cp.saveas(cp_dxf)
+        out_cp = d / f"run_cp_{tag}"
+        assert cad2ies.main([str(cp_dxf), "--out", str(out_cp)]) == 0
+        rows_cp = list(csv.DictReader((out_cp / f"two_adj_copied_{tag}_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+        assert len(rows_cp) == 3 and len({r["room_id"] for r in rows_cp}) == 3, f"ID collision ({tag}, #25): {rows_cp}"
+        # Verify by original position (works even when copy has the exact same room name!)
+        after_pos_id = {(r["name"], r["cx_m"], r["cy_m"]): r["room_id"] for r in rows_cp}
+        for key, orig_rid in before_pos_id.items():
+            assert after_pos_id.get(key) == orig_rid, f"Original room {key} lost ID {orig_rid} on copy {tag} (#25): {rows_cp}"
+        new_rooms = [r for r in rows_cp if (r["name"], r["cx_m"], r["cy_m"]) not in before_pos_id]
+        assert len(new_rooms) == 1 and new_rooms[0]["room_id"] not in set(before_ids.values()), (
+            f"Copied room stole an original RM ID ({tag}, #25): {new_rooms}"
+        )
 
     # Human-added boundary test: a newly drawn room with an intentional 180mm gap must NOT be auto-shifted!
     edoc2 = ezdxf.readfile(edit_dxf)

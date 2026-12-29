@@ -82,6 +82,7 @@ class RoomPoly:
     height_m: float = 3.0
     conditioned: bool = True
     room_id: str = ""
+    retired_room_id: str = ""
     origin_x_m: float = 0.0
     origin_y_m: float = 0.0
     auto_frame: bool = False
@@ -838,9 +839,10 @@ def _extract_mode_a(
     if not floor_groups:
         return []
 
-    id_seen_counts = Counter(v for v in auto_ids.values() if v)
     labels_map = _split_labels_by_floor(entities, label_keys, sorted(floor_groups))
     results: List[RoomPoly] = []
+    # Keep track of (RoomPoly, saved_id) so we resolve ID ownership AFTER verifying geometry signature (#25)
+    candidates_with_id: List[Tuple[RoomPoly, str]] = []
     for fidx in sorted(floor_groups):
         floor_labels = labels_map.get(fidx, [])
         raw_polys = list(floor_groups[fidx])
@@ -873,20 +875,36 @@ def _extract_mode_a(
             saved_sig = poly_sig_map.get(pd, "")
             is_unmodified_auto = bool(saved_sig and isinstance(pm, Polygon) and _poly_sig(pm) == saved_sig)
             saved_id = poly_id_map.get(pd, "")
-            carried_id = saved_id if (is_unmodified_auto and saved_id and id_seen_counts[saved_id] == 1) else ""
-            results.append(
-                RoomPoly(
-                    floor=f"F{fidx}",
-                    floor_idx=fidx,
-                    z_m=z_m,
-                    name=name,
-                    labels=hits,
-                    polygon_m=pm,
-                    raw_area_m2=ra,
-                    room_id=carried_id,
-                    auto_frame=is_unmodified_auto,
-                )
+            rp = RoomPoly(
+                floor=f"F{fidx}",
+                floor_idx=fidx,
+                z_m=z_m,
+                name=name,
+                labels=hits,
+                polygon_m=pm,
+                raw_area_m2=ra,
+                room_id="",
+                auto_frame=is_unmodified_auto,
             )
+            results.append(rp)
+            if saved_id:
+                candidates_with_id.append((rp, saved_id))
+
+    # Resolve carried IDs (#25): group by saved_id; if exactly ONE frame still matches its
+    # original position/geometry signature, preserve the ID on that original frame and give
+    # copied/moved frames brand-new IDs. If ownership is ambiguous (0 or >1 unmodified matches),
+    # retire the old ID so no copied/new frame steals it.
+    by_saved_id: dict[str, List[RoomPoly]] = defaultdict(list)
+    for rp, sid in candidates_with_id:
+        by_saved_id[sid].append(rp)
+    for sid, grp in by_saved_id.items():
+        unmodified = [r for r in grp if r.auto_frame]
+        if len(unmodified) == 1:
+            unmodified[0].room_id = sid
+        else:
+            for r in grp:
+                r.retired_room_id = sid
+                r.warnings.append(f"原编号 {sid} 无法唯一确认归属，已保留旧号不分配给副本/改框")
     return results
 
 
@@ -1256,10 +1274,13 @@ def _build_honeybee_model(
     from honeybee.typing import clean_string
     from ladybug_geometry.geometry3d import Face3D, Point3D, Polyface3D
 
-    # Preserve carried unique room_ids (e.g. from unmodified _edit_rooms.dxf frames, #24)
-    # and allocate fresh non-colliding RM000001..N IDs for all other rooms.
+    # Preserve carried unique room_ids (e.g. from unmodified _edit_rooms.dxf frames, #24/#25),
+    # never hand out retired/conflicted old IDs to new or copied frames, and allocate fresh
+    # non-colliding RM000001..N IDs for all other rooms.
     carried_counts = Counter(rp.room_id for rp in rooms if rp.room_id)
     reserved_ids = {rid for rid, cnt in carried_counts.items() if cnt == 1}
+    retired_ids = {rp.retired_room_id for rp in rooms if rp.retired_room_id}
+    blocked_ids = reserved_ids | retired_ids
     used_ids: set[str] = set()
     next_seq = 1
 
@@ -1271,7 +1292,7 @@ def _build_honeybee_model(
         while True:
             cand = f"RM{next_seq:06d}"
             next_seq += 1
-            if cand not in reserved_ids and cand not in used_ids:
+            if cand not in blocked_ids and cand not in used_ids:
                 used_ids.add(cand)
                 return cand
 
