@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import re
 import shutil
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -35,6 +37,21 @@ def _num(val: Optional[str]) -> float:
         return float(str(val or "").strip())
     except ValueError:
         return 0.0
+
+
+def _opt_num(val: Optional[str]) -> Optional[float]:
+    s = str(val or "").strip()
+    if s == "":
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _is_auto_room_id(rid: str) -> bool:
+    """Sequential RM000001 IDs from cad2ies.py are local to one export, not persistent across revisions."""
+    return bool(re.fullmatch(r"RM\d{6}", (rid or "").strip()))
 
 
 def _room_keys(rows: Sequence[Dict[str, str]]) -> Dict[Tuple[str, str, int], Dict[str, str]]:
@@ -205,14 +222,13 @@ def _write_diff_txt(out_txt: Path, rows: List[Dict[str, object]], counts: Counte
     out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _load_manual_edits(prev_params_file: Path) -> Tuple[Dict[str, Dict[str, str]], Dict[Tuple[str, str], Dict[str, str]]]:
-    """Read confirmed space_type / people / installed_w from a previous _params.xlsx or .csv.
-
-    Returns (by_unique_room_id, by_unique_floor_name). Duplicate IDs or duplicate (floor, name)
-    pairs are excluded from fallback so rooms never overwrite each other.
-    """
+def _load_prev_records(
+    prev_params_file: Path,
+    prev_rooms_file: Optional[Path] = None,
+) -> List[Dict[str, object]]:
+    """Read previous revision rooms + confirmed manual edits, enriched with centroid coordinates."""
     if not prev_params_file.exists():
-        return {}, {}
+        return []
     rows: List[Dict[str, str]] = []
     if prev_params_file.suffix.lower() == ".xlsx":
         import openpyxl
@@ -225,12 +241,32 @@ def _load_manual_edits(prev_params_file: Path) -> Tuple[Dict[str, Dict[str, str]
         with prev_params_file.open(encoding="utf-8-sig", newline="") as f:
             rows = list(csv.DictReader(f))
 
-    raw_by_id: Dict[str, List[Dict[str, str]]] = defaultdict(list)
-    raw_by_fn: Dict[Tuple[str, str], List[Dict[str, str]]] = defaultdict(list)
-    for r in rows:
+    param_rows = [
+        r for r in rows
+        if (r.get("name") or "").strip() and (r.get("name") or "").strip().upper() != "TOTAL"
+    ]
+    geom_rows = _read_rooms(prev_rooms_file) if (prev_rooms_file and prev_rooms_file.exists()) else []
+
+    # Join same-version rooms.csv to params rows for centroid coordinates (cx_m, cy_m)
+    geom_by_id: Dict[str, Dict[str, str]] = {}
+    id_counts = Counter((gr.get("room_id") or "").strip() for gr in geom_rows if (gr.get("room_id") or "").strip())
+    for gr in geom_rows:
+        grid = (gr.get("room_id") or "").strip()
+        if grid and id_counts[grid] == 1:
+            geom_by_id[grid] = gr
+
+    exact_order = (
+        len(param_rows) == len(geom_rows)
+        and all(
+            (p.get("room_id") or "").strip() == (g.get("room_id") or "").strip()
+            and (p.get("name") or "").strip() == (g.get("name") or "").strip()
+            for p, g in zip(param_rows, geom_rows)
+        )
+    )
+
+    records: List[Dict[str, object]] = []
+    for i, r in enumerate(param_rows):
         nm = (r.get("name") or "").strip()
-        if not nm or nm.upper() == "TOTAL":
-            continue
         fl = (r.get("floor") or "F1").strip()
         rid = (r.get("room_id") or "").strip()
         rec: Dict[str, str] = {}
@@ -240,13 +276,141 @@ def _load_manual_edits(prev_params_file: Path) -> Tuple[Dict[str, Dict[str, str]
             rec["people"] = r["people"].strip()
         if (r.get("installed_w") or "").strip():
             rec["installed_w"] = r["installed_w"].strip()
-        if rid:
-            raw_by_id[rid].append(rec)
-        raw_by_fn[(fl, nm)].append(rec)
 
-    by_id = {k: v[0] for k, v in raw_by_id.items() if len(v) == 1 and v[0]}
-    by_fn = {k: v[0] for k, v in raw_by_fn.items() if len(v) == 1 and v[0]}
-    return by_id, by_fn
+        g_src = geom_rows[i] if exact_order else geom_by_id.get(rid, r)
+        records.append({
+            "idx": i,
+            "floor": fl,
+            "name": nm,
+            "room_id": rid,
+            "area_m2": _num(r.get("area_m2") or g_src.get("area_m2")),
+            "cx_m": _opt_num(g_src.get("cx_m")),
+            "cy_m": _opt_num(g_src.get("cy_m")),
+            "edits": rec,
+        })
+    return records
+
+
+def _match_prev_records(
+    prev_records: Sequence[Dict[str, object]],
+    new_rows: Sequence[Dict[str, str]],
+) -> Tuple[Dict[int, Dict[str, str]], List[str]]:
+    """Strict 1-to-1 room matching across revisions for safe manual-edit carry-over.
+
+    1. Unique non-auto room_id (excludes cad2ies sequential RM000001 IDs).
+    2. Geometry centroid (cx_m, cy_m) + (floor, name) within room-scale tolerance.
+    3. Globally unique (floor, name) fallback ONLY when geometry is unavailable.
+    Never reuses a consumed old room record and leaves conflicts/ambiguous rooms blank.
+    """
+    matched_idx: Dict[int, int] = {}
+    used_prev: set[int] = set()
+    skipped_ambiguous: List[str] = []
+
+    prev_stable_counts = Counter(
+        str(p["room_id"]) for p in prev_records
+        if p["room_id"] and not _is_auto_room_id(str(p["room_id"]))
+    )
+    new_stable_counts = Counter(
+        (r.get("room_id") or "").strip() for r in new_rows
+        if (r.get("room_id") or "").strip() and not _is_auto_room_id((r.get("room_id") or "").strip())
+    )
+    prev_by_stable_id = {
+        str(p["room_id"]): p for p in prev_records
+        if p["room_id"] and not _is_auto_room_id(str(p["room_id"])) and prev_stable_counts[str(p["room_id"])] == 1
+    }
+
+    prev_fn_counts = Counter((str(p["floor"]), str(p["name"])) for p in prev_records)
+    new_fn_counts = Counter(((r.get("floor") or "F1").strip(), (r.get("name") or "").strip()) for r in new_rows)
+
+    # Pass 1: unique persistent (non-auto) room_id
+    for ni, r in enumerate(new_rows):
+        rid = (r.get("room_id") or "").strip()
+        if rid and not _is_auto_room_id(rid) and new_stable_counts[rid] == 1 and rid in prev_by_stable_id:
+            pr = prev_by_stable_id[rid]
+            pidx = int(pr["idx"])
+            matched_idx[ni] = pidx
+            used_prev.add(pidx)
+
+    # Pass 2: geometry (cx_m, cy_m) + (floor, name) strict 1-to-1 matching
+    new_by_fn: Dict[Tuple[str, str], List[Tuple[int, float, float, float]]] = defaultdict(list)
+    prev_by_fn_xy: Dict[Tuple[str, str], List[Tuple[int, float, float, float]]] = defaultdict(list)
+    for ni, r in enumerate(new_rows):
+        if ni in matched_idx:
+            continue
+        nx, ny = _opt_num(r.get("cx_m")), _opt_num(r.get("cy_m"))
+        if nx is not None and ny is not None:
+            fn = ((r.get("floor") or "F1").strip(), (r.get("name") or "").strip())
+            new_by_fn[fn].append((ni, nx, ny, _num(r.get("area_m2"))))
+    for p in prev_records:
+        pidx = int(p["idx"])
+        if pidx in used_prev:
+            continue
+        px, py = p["cx_m"], p["cy_m"]
+        if px is not None and py is not None:
+            fn = (str(p["floor"]), str(p["name"]))
+            prev_by_fn_xy[fn].append((pidx, float(px), float(py), float(p["area_m2"])))
+
+    for fn, n_list in new_by_fn.items():
+        p_list = prev_by_fn_xy.get(fn, [])
+        if not p_list:
+            continue
+        pairs: List[Tuple[float, int, int]] = []
+        for ni, nx, ny, na in n_list:
+            for pidx, px, py, pa in p_list:
+                tol = max(0.5, min(2.0, 0.35 * math.sqrt(max(min(na, pa), 0.1))))
+                d = math.hypot(nx - px, ny - py)
+                if d <= tol:
+                    pairs.append((d, ni, pidx))
+        pairs.sort(key=lambda t: t[0])
+        # Reject exact distance ties to avoid arbitrary selection
+        tied_new: set[int] = set()
+        tied_prev: set[int] = set()
+        for i in range(len(pairs) - 1):
+            d1, n1, p1 = pairs[i]
+            d2, n2, p2 = pairs[i + 1]
+            if abs(d1 - d2) <= 1e-3 and (n1 == n2 or p1 == p2):
+                tied_new.update((n1, n2))
+                tied_prev.update((p1, p2))
+        for d, ni, pidx in pairs:
+            if ni in matched_idx or pidx in used_prev or ni in tied_new or pidx in tied_prev:
+                continue
+            matched_idx[ni] = pidx
+            used_prev.add(pidx)
+
+    # Pass 3: globally unique (floor, name) fallback ONLY when coordinates are unavailable
+    prev_by_unique_fn = {
+        (str(p["floor"]), str(p["name"])): p
+        for p in prev_records
+        if prev_fn_counts[(str(p["floor"]), str(p["name"]))] == 1
+    }
+    for ni, r in enumerate(new_rows):
+        if ni in matched_idx:
+            continue
+        fl = (r.get("floor") or "F1").strip()
+        nm = (r.get("name") or "").strip()
+        rid = (r.get("room_id") or "").strip()
+        fn = (fl, nm)
+        n_has_xy = _opt_num(r.get("cx_m")) is not None and _opt_num(r.get("cy_m")) is not None
+        if new_fn_counts[fn] == 1 and fn in prev_by_unique_fn:
+            pr = prev_by_unique_fn[fn]
+            pidx = int(pr["idx"])
+            p_has_xy = pr["cx_m"] is not None and pr["cy_m"] is not None
+            if pidx in used_prev:
+                skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'})")
+            elif n_has_xy and p_has_xy:
+                skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'}): position shifted")
+            else:
+                matched_idx[ni] = pidx
+                used_prev.add(pidx)
+        elif fn in prev_fn_counts and (new_fn_counts[fn] > 1 or prev_fn_counts[fn] > 1):
+            skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'})")
+
+    edits_by_new_idx: Dict[int, Dict[str, str]] = {}
+    for ni, pidx in matched_idx.items():
+        edits = prev_records[pidx]["edits"]
+        if isinstance(edits, dict) and edits:
+            edits_by_new_idx[ni] = edits
+    return edits_by_new_idx, skipped_ambiguous
 
 
 def ingest_revision(
@@ -313,26 +477,23 @@ def ingest_revision(
     vdir = pdir / ver_tag
     vdir.mkdir(parents=True, exist_ok=True)
 
-    # Load previous manual edits (prefer unique room_id, fallback only to unique (floor, name))
+    # Load previous revision rooms + manual edits and match 1-to-1 across revisions
     prev_ver = meta["versions"][-1] if meta["versions"] else None
     carried = 0
     skipped_ambiguous: List[str] = []
     learned: List[Tuple[str, str]] = []
-    prev_by_id: Dict[str, Dict[str, str]] = {}
-    prev_by_fn: Dict[Tuple[str, str], Dict[str, str]] = {}
+    prev_records: List[Dict[str, object]] = []
     if prev_ver:
         prev_dir = pdir / prev_ver["tag"]
         prev_params = prev_dir / "params.xlsx" if (prev_dir / "params.xlsx").exists() else prev_dir / "params.csv"
+        prev_rooms_path = prev_dir / "rooms.csv"
         if prev_params.exists():
             learned = room_params.learn_from_params(prev_params, custom_csv=custom_keywords_csv)
-            prev_by_id, prev_by_fn = _load_manual_edits(prev_params)
-
-    # Track uniqueness in the new revision as well
-    new_id_counts = Counter((r.get("room_id") or "").strip() for r in new_rows if (r.get("room_id") or "").strip())
-    new_fn_counts = Counter(((r.get("floor") or "F1").strip(), (r.get("name") or "").strip()) for r in new_rows)
+            prev_records = _load_prev_records(prev_params, prev_rooms_path)
 
     dest_rooms = vdir / "rooms.csv"
-    if (prev_by_id or prev_by_fn) and new_rows:
+    if prev_records and new_rows:
+        matched_edits, skipped_ambiguous = _match_prev_records(prev_records, new_rows)
         base_cols = list(new_rows[0].keys())
         for extra in ("space_type", "people", "installed_w"):
             if extra not in base_cols:
@@ -340,18 +501,9 @@ def ingest_revision(
         with dest_rooms.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.DictWriter(f, fieldnames=base_cols)
             w.writeheader()
-            for r in new_rows:
+            for ni, r in enumerate(new_rows):
                 row = dict(r)
-                fl = (row.get("floor") or "F1").strip()
-                nm = (row.get("name") or "").strip()
-                rid = (row.get("room_id") or "").strip()
-                src_edits = None
-                if rid and new_id_counts[rid] == 1 and rid in prev_by_id:
-                    src_edits = prev_by_id[rid]
-                elif new_fn_counts[(fl, nm)] == 1 and (fl, nm) in prev_by_fn:
-                    src_edits = prev_by_fn[(fl, nm)]
-                elif new_fn_counts[(fl, nm)] > 1:
-                    skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'})")
+                src_edits = matched_edits.get(ni)
                 if src_edits:
                     for k, v in src_edits.items():
                         if not (row.get(k) or "").strip():

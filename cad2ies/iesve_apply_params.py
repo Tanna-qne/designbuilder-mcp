@@ -251,22 +251,28 @@ def apply_params(
     unmatched: List[str] = []
     ambiguous: List[str] = []
 
-    for body in rooms:
-        bid = str(getattr(body, "id", "") or "")
-        bname = str(getattr(body, "name", "") or "")
-        if bid in dup_ids:
-            ambiguous.append(f"{bid} ({bname}): duplicate room_id in CSV")
-            continue
-        row = by_id.get(bid)
-        if row is None:
-            if bname in dup_names:
-                cands = [f"{c.get('floor','')}:{c.get('room_id','')}:{c.get('zone_id','')}" for c in dup_names[bname]]
-                ambiguous.append(f"{bid} ({bname}): ambiguous name ({', '.join(cands)})")
-                continue
-            row = by_unique_name.get(bname)
-        if row is None:
-            unmatched.append(f"{bid} ({bname})")
-            continue
+    # Two-pass strict 1-to-1 matching:
+    # Pass 1 binds unique room_id matches and consumes those CSV rows so no second
+    # VE room with the same name can borrow an already-bound record.
+    # Pass 2 falls back to name ONLY when unique on BOTH CSV and VE sides and unconsumed.
+    body_info = [
+        (str(getattr(body, "id", "") or ""), str(getattr(body, "name", "") or ""))
+        for body in rooms
+    ]
+    ve_id_counts: Dict[str, int] = defaultdict(int)
+    ve_name_counts: Dict[str, int] = defaultdict(int)
+    for bid, bname in body_info:
+        if bid:
+            ve_id_counts[bid] += 1
+        if bname:
+            ve_name_counts[bname] += 1
+
+    used_csv_rows: set[int] = set()
+    deferred: List[Tuple[str, str]] = []
+
+    def _bind(bid: str, row: Dict[str, str]) -> None:
+        nonlocal matched
+        used_csv_rows.add(id(row))
         matched += 1
         st = (row.get("space_type") or "").strip()
         zid = (row.get("zone_id") or "").strip()
@@ -275,6 +281,40 @@ def apply_params(
         tpl_name = tmap.get(st, "")
         if tpl_name:
             by_template[tpl_name].append(bid)
+
+    for bid, bname in body_info:
+        if bid in dup_ids:
+            ambiguous.append(f"{bid} ({bname}): duplicate room_id in CSV")
+            continue
+        if bid and ve_id_counts[bid] > 1:
+            ambiguous.append(f"{bid} ({bname}): duplicate room_id in VE model")
+            continue
+        row = by_id.get(bid)
+        if row is not None:
+            _bind(bid, row)
+        else:
+            deferred.append((bid, bname))
+
+    for bid, bname in deferred:
+        if bname in dup_names:
+            cands = [f"{c.get('floor','')}:{c.get('room_id','')}:{c.get('zone_id','')}" for c in dup_names[bname]]
+            ambiguous.append(f"{bid} ({bname}): ambiguous name in CSV ({', '.join(cands)})")
+            continue
+        row = by_unique_name.get(bname)
+        if row is None:
+            unmatched.append(f"{bid} ({bname})")
+            continue
+        if id(row) in used_csv_rows:
+            ambiguous.append(
+                f"{bid} ({bname}): CSV row already bound by room_id ({row.get('room_id', '')})"
+            )
+            continue
+        if ve_name_counts[bname] > 1:
+            ambiguous.append(
+                f"{bid} ({bname}): duplicate room name in VE model ({ve_name_counts[bname]} rooms)"
+            )
+            continue
+        _bind(bid, row)
 
     print(f"Matched rooms: {matched}/{len(rooms)} (unmatched: {len(unmatched)}, ambiguous/conflict: {len(ambiguous)})")
     for msg in ambiguous[:15]:

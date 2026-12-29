@@ -252,11 +252,23 @@ def _sum_kwh_from_series(arr) -> Optional[float]:
     return sum(vals) if vals else None
 
 
-def _read_enduse_kwh_from_aps(aps_path: Path, rooms, iesve_mod) -> Dict[str, float]:
-    totals: Dict[str, float] = {cat: 0.0 for cat, _ in ENDUSE_CANDIDATES}
+def _read_enduse_kwh_from_aps(
+    aps_path: Path, rooms, iesve_mod
+) -> Tuple[Dict[str, float], List[str], Dict[str, str]]:
+    """Read annual end-use kWh from an .aps file without turning read failures into 0.
+
+    Returns (totals, failed_cats, partial_failures):
+      - totals: only categories read cleanly (building-level succeeded OR all rooms succeeded;
+        explicit 0.0 series IS included).
+      - failed_cats: categories where building-level failed and 0 rooms succeeded.
+      - partial_failures: categories where building-level failed and only some rooms succeeded.
+    """
+    totals: Dict[str, float] = {}
+    failed_cats: List[str] = []
+    partial_failures: Dict[str, str] = {}
     with iesve_mod.ResultsReader.open(str(aps_path)) as reader:
         for cat, (aps_var, vista_var) in ENDUSE_CANDIDATES:
-            # Try building-level first ('a'), then sum across rooms ('z')
+            # Try building-level first ('a'), then sum across all rooms ('z')
             got_bldg = False
             if hasattr(reader, "get_results"):
                 try:
@@ -267,19 +279,44 @@ def _read_enduse_kwh_from_aps(aps_path: Path, rooms, iesve_mod) -> Dict[str, flo
                         got_bldg = True
                 except Exception:
                     pass
-            if not got_bldg:
-                for body in rooms:
-                    rid = str(getattr(body, "id", "") or "")
-                    for v_try in (aps_var, vista_var):
-                        try:
-                            arr = reader.get_room_results(rid, v_try, vista_var, "z", -1, -1)
-                            s = _sum_kwh_from_series(arr)
-                            if s is not None:
-                                totals[cat] += s
-                                break
-                        except Exception:
-                            pass
-    return totals
+            if got_bldg:
+                continue
+
+            if not rooms:
+                failed_cats.append(cat)
+                continue
+
+            cat_sum = 0.0
+            ok_rooms = 0
+            failed_room_ids: List[str] = []
+            for body in rooms:
+                rid = str(getattr(body, "id", "") or "")
+                room_val: Optional[float] = None
+                for v_try in (aps_var, vista_var):
+                    try:
+                        arr = reader.get_room_results(rid, v_try, vista_var, "z", -1, -1)
+                        s = _sum_kwh_from_series(arr)
+                        if s is not None:
+                            room_val = s
+                            break
+                    except Exception:
+                        pass
+                if room_val is not None:
+                    cat_sum += room_val
+                    ok_rooms += 1
+                else:
+                    failed_room_ids.append(rid or "?")
+
+            if ok_rooms == len(rooms):
+                totals[cat] = cat_sum
+            elif ok_rooms == 0:
+                failed_cats.append(cat)
+            else:
+                partial_failures[cat] = (
+                    f"{len(failed_room_ids)}/{len(rooms)} rooms failed "
+                    f"({', '.join(failed_room_ids[:5])}{'...' if len(failed_room_ids) > 5 else ''})"
+                )
+    return totals, failed_cats, partial_failures
 
 
 def _read_enduse_csv(csv_path: Path) -> Tuple[Dict[str, float], List[str]]:
@@ -307,16 +344,20 @@ def compare_results(
 ) -> Dict[str, object]:
     """Compare Baseline vs Proposed energy breakdown (.aps via iesve OR offline .csv) -> Excel + BarChart.
 
-    Distinguishes missing categories from explicit 0 kWh. If any category is missing on
-    either side (or duplicated in input), comparable rows are still shown, missing items
-    are highlighted, and whole-building savings_pct is withheld (None) to avoid fake savings.
+    Distinguishes missing / failed / partially-failed categories from explicit 0 kWh.
+    If any category is missing, partially failed, or duplicated on either side (or missing
+    on both sides in APS mode), comparable rows are still shown, problem rows are highlighted,
+    and whole-building savings_pct is withheld (None) to avoid fake savings.
     """
     bp, pp = Path(baseline_file), Path(proposed_file)
     dup_base: List[str] = []
     dup_prop: List[str] = []
+    base_partial: Dict[str, str] = {}
+    prop_partial: Dict[str, str] = {}
     if bp.suffix.lower() == ".csv" and pp.suffix.lower() == ".csv":
         base_eu, dup_base = _read_enduse_csv(bp)
         prop_eu, dup_prop = _read_enduse_csv(pp)
+        cats = list(dict.fromkeys(list(base_eu.keys()) + list(prop_eu.keys())))
     else:
         if iesve_mod is None:
             import iesve as iesve_mod  # type: ignore
@@ -327,13 +368,16 @@ def compare_results(
         rooms = [b for b in all_bodies if room_type is None or getattr(b, "type", room_type) == room_type]
         if total_area_m2 <= 0:
             total_area_m2 = sum(float(getattr(b, "floor_area", 0.0) or 0.0) for b in rooms)
-        base_eu = _read_enduse_kwh_from_aps(bp, rooms, iesve_mod)
-        prop_eu = _read_enduse_kwh_from_aps(pp, rooms, iesve_mod)
+        base_eu, _base_failed, base_partial = _read_enduse_kwh_from_aps(bp, rooms, iesve_mod)
+        prop_eu, _prop_failed, prop_partial = _read_enduse_kwh_from_aps(pp, rooms, iesve_mod)
+        cats = [cat for cat, _ in ENDUSE_CANDIDATES]
 
-    cats = list(dict.fromkeys(list(base_eu.keys()) + list(prop_eu.keys())))
-    missing_in_baseline = [c for c in cats if c not in base_eu]
-    missing_in_proposed = [c for c in cats if c not in prop_eu]
-    incomplete = bool(missing_in_baseline or missing_in_proposed or dup_base or dup_prop)
+    missing_in_baseline = [c for c in cats if c not in base_eu and c not in base_partial]
+    missing_in_proposed = [c for c in cats if c not in prop_eu and c not in prop_partial]
+    missing_in_both = [c for c in cats if c in missing_in_baseline and c in missing_in_proposed]
+    incomplete = bool(
+        missing_in_baseline or missing_in_proposed or base_partial or prop_partial or dup_base or dup_prop
+    )
 
     out_p = Path(out_xlsx)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -362,8 +406,8 @@ def compare_results(
     for idx, cat in enumerate(cats, start=2):
         has_b = cat in base_eu
         has_p = cat in prop_eu
-        bv = round(base_eu[cat], 1) if has_b else "MISSING"
-        pv = round(prop_eu[cat], 1) if has_p else "MISSING"
+        bv = round(base_eu[cat], 1) if has_b else (f"PARTIAL ({base_partial[cat]})" if cat in base_partial else "MISSING")
+        pv = round(prop_eu[cat], 1) if has_p else (f"PARTIAL ({prop_partial[cat]})" if cat in prop_partial else "MISSING")
         if has_b and has_p:
             tot_b += base_eu[cat]
             tot_p += prop_eu[cat]
@@ -379,7 +423,8 @@ def compare_results(
             ])
             ws.cell(row=idx, column=5).number_format = "0.0%"
         else:
-            ws.append([cat, bv, pv, "", "MISSING", "", ""])
+            status_tag = "PARTIAL" if (cat in base_partial or cat in prop_partial) else "MISSING"
+            ws.append([cat, bv, pv, "", status_tag, "", ""])
             for col_i in range(1, len(hdr) + 1):
                 ws.cell(row=idx, column=col_i).fill = miss_fill
 
@@ -401,10 +446,18 @@ def compare_results(
             c.fill = miss_fill
         note_r = tot_r + 1
         msgs = []
-        if missing_in_baseline:
-            msgs.append("基准侧缺项: " + ", ".join(missing_in_baseline))
-        if missing_in_proposed:
-            msgs.append("方案侧缺项: " + ", ".join(missing_in_proposed))
+        if missing_in_both:
+            msgs.append("两侧均缺项: " + ", ".join(missing_in_both))
+        only_b = [c for c in missing_in_baseline if c not in missing_in_both]
+        only_p = [c for c in missing_in_proposed if c not in missing_in_both]
+        if only_b:
+            msgs.append("基准侧缺项: " + ", ".join(only_b))
+        if only_p:
+            msgs.append("方案侧缺项: " + ", ".join(only_p))
+        if base_partial:
+            msgs.append("基准侧部分房间失败: " + "; ".join(f"{k}({v})" for k, v in base_partial.items()))
+        if prop_partial:
+            msgs.append("方案侧部分房间失败: " + "; ".join(f"{k}({v})" for k, v in prop_partial.items()))
         if dup_base:
             msgs.append("基准侧重复分项: " + ", ".join(dup_base))
         if dup_prop:
@@ -447,7 +500,10 @@ def compare_results(
 
     wb.save(out_p)
     if incomplete:
-        print(f"[方案对比警告] 分项不完整或重复，暂不出整楼节能率 | 基准缺={missing_in_baseline} 方案缺={missing_in_proposed} 重复={dup_base + dup_prop} -> {out_p}")
+        print(
+            f"[方案对比警告] 分项不完整或重复，暂不出整楼节能率 | 基准缺={missing_in_baseline} "
+            f"方案缺={missing_in_proposed} 部分失败={base_partial or prop_partial} 重复={dup_base + dup_prop} -> {out_p}"
+        )
         return {
             "status": "INCOMPLETE",
             "baseline_kwh": round(tot_b, 1),
@@ -456,6 +512,9 @@ def compare_results(
             "savings_pct": None,
             "missing_in_baseline": missing_in_baseline,
             "missing_in_proposed": missing_in_proposed,
+            "missing_in_both": missing_in_both,
+            "partial_in_baseline": base_partial,
+            "partial_in_proposed": prop_partial,
             "duplicate_categories": sorted(set(dup_base + dup_prop)),
             "comparable_categories": comparable_cats,
             "out_xlsx": str(out_p),
@@ -471,6 +530,9 @@ def compare_results(
         "savings_pct": round(sav_pct, 2),
         "missing_in_baseline": [],
         "missing_in_proposed": [],
+        "missing_in_both": [],
+        "partial_in_baseline": {},
+        "partial_in_proposed": {},
         "duplicate_categories": [],
         "comparable_categories": comparable_cats,
         "out_xlsx": str(out_p),

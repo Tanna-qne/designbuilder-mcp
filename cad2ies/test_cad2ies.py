@@ -403,14 +403,23 @@ def test_9_params_xlsx():
     assert str(ws["D4"].value).startswith("=SUM("), f"Expected TOTAL SUM formula: {ws['D4'].value}"
     # Unmatched row 3 should have warning fill
     assert ws["A3"].fill.fgColor.rgb.endswith("FCE4D6"), f"Expected warn fill on row 3, got {ws['A3'].fill.fgColor.rgb}"
-    # Boundary check (#12): 10 m2 * 10.7639 * 1.0 = 107.639 W -> installed 108 W -> NO in CSV, unrounded formula in Excel
+    # Boundary check (#12): 10 m2 * 10.7639 * 1.0 = 107.639 W -> installed 108 W -> NO in CSV, unrounded formula in Excel;
+    # and high-precision area 10.004 m2 * 10.7639 = 107.682 W vs 107.65 W -> YES in CSV & raw 10.004 preserved in D2!
     b_rooms = d / "b_rooms.csv"
-    b_rooms.write_text("name,room_id,area_m2,space_type,installed_w\nOffice,A,10,X,108\nOffice2,B,10,X,107\n", encoding="utf-8-sig")
+    b_rooms.write_text(
+        "name,room_id,area_m2,space_type,installed_w\n"
+        "Office,A,10,X,108\n"
+        "Office2,B,10,X,107\n"
+        "Office3,C,10.004,X,107.65\n",
+        encoding="utf-8-sig",
+    )
     b_lpd = d / "b_lpd.csv"
     b_lpd.write_text("space_type,lpd_w_per_ft2\nX,1\n", encoding="utf-8-sig")
     room_params.generate_params(b_rooms, d / "b_params.csv", lpd_csv=b_lpd)
     b_rows = {r["room_id"]: r for r in csv.DictReader((d / "b_params.csv").open(encoding="utf-8-sig")) if r["room_id"]}
-    assert b_rows["A"]["lighting_ok"] == "NO" and b_rows["B"]["lighting_ok"] == "YES"
+    assert b_rows["A"]["lighting_ok"] == "NO" and b_rows["B"]["lighting_ok"] == "YES" and b_rows["C"]["lighting_ok"] == "YES"
+    b_ws = openpyxl.load_workbook(d / "b_params.xlsx", data_only=False)["Rooms"]
+    assert abs(float(b_ws["D4"].value) - 10.004) < 1e-9, f"Expected full precision 10.004 in Excel D4 (#12): {b_ws['D4'].value}"
     print(f"OK T9: xlsx sheets={wb.sheetnames}, unrounded precision (#12) & highlight verified")
 
 
@@ -609,7 +618,32 @@ def test_12_iesve_apply_params_mock():
         )
         s_dup = iap.apply_params(params_csv=str(dup_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve2)
         assert s_dup["matched_rooms"] == 1 and s_dup["ambiguous_rooms"] == 1, f"Expected 1 ID hit + 1 ambiguous skip (#13): {s_dup}"
-    print(f"OK T12: auto iesve_mapping.csv + mock iesve + duplicate-name guard (#13) verified")
+
+    # Regression #13 follow-up: reverse duplicate in VE model (CSV has 1 row VE-1/会议室, VE has VE-1 & VE-2 both named 会议室)
+    rev_csv = d / "rev_dup.csv"
+    rev_csv.write_text("floor,room_id,name,space_type,zone_id\nF1,VE-1,会议室,Conference/meeting,Z1\n", encoding="utf-8-sig")
+    calls["group_assigns"].clear()
+    proj3 = FakeProject(FakeModel([FakeBody("VE-1", "会议室", []), FakeBody("VE-2", "会议室", [])]))
+    fake_iesve3 = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj3),
+        RoomGroups=FakeRoomGroups,
+        VECdbDatabase=FakeCdb,
+    )
+    s_rev = iap.apply_params(params_csv=str(rev_csv), dry_run=False, template_map={}, iesve_mod=fake_iesve3)
+    assert s_rev["matched_rooms"] == 1 and s_rev["ambiguous_rooms"] == 1, f"VE-2 must not borrow VE-1's CSV row (#13): {s_rev}"
+    assert calls["group_assigns"] == [(101, "g_Z1", ["VE-1"])], f"Z1 must only contain VE-1 (#13): {calls['group_assigns']}"
+    # Also when neither VE room matches by ID but both share a name matching a single CSV row -> both ambiguous (0 matched)
+    proj4 = FakeProject(FakeModel([FakeBody("VE-2", "会议室", []), FakeBody("VE-3", "会议室", [])]))
+    fake_iesve4 = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj4),
+        RoomGroups=FakeRoomGroups,
+        VECdbDatabase=FakeCdb,
+    )
+    s_rev2 = iap.apply_params(params_csv=str(rev_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve4)
+    assert s_rev2["matched_rooms"] == 0 and s_rev2["ambiguous_rooms"] == 2, f"Duplicate VE names must not match (#13): {s_rev2}"
+    print(f"OK T12: auto iesve_mapping.csv + mock iesve + bidirectional duplicate-name guard (#13) verified")
 
 
 def test_13_auto_3d_checklist_and_export_loads():
@@ -793,7 +827,70 @@ def test_15_project_hub_auto_match_and_diff():
     other_b.write_text("floor,room_id,name,area_m2\nF1,Q1,会议室,12\nF1,Q2,会议室,15\n", encoding="utf-8-sig")
     r_other = project_hub.ingest_revision(ws2, other_b, custom_keywords_csv=custom_kw)
     assert r_other["status"] == "NEEDS_CONFIRMATION" and r_other["carried_over_rooms"] == 0
-    print(f"OK T15: confirm guard + diff={counts} + same-floor duplicate ID isolation (#14) verified")
+
+    # Regression #14 follow-up: DXF export auto RM000001..N numbering shifts when inserting/deleting rooms!
+    import cad2ies
+
+    def _export_dxf_rev(tag: str, items: list[tuple[str, float, float, float, float]], edits: dict[str, tuple[int, int]] | None = None) -> Path:
+        ddir = d / f"dxf_{tag}"
+        ddir.mkdir(parents=True, exist_ok=True)
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        doc.layers.add("IES_ROOMS")
+        doc.layers.add("TEXT")
+        msp = doc.modelspace()
+        for nm, x, y, w, h in items:
+            _add_rect(msp, x, y, w, h, "IES_ROOMS")
+            _add_text(msp, nm, x + w / 2, y + h / 2)
+        df = ddir / "floor.dxf"
+        doc.saveas(df)
+        out_r = ddir / "out"
+        assert cad2ies.main([str(df), "--out", str(out_r), "--height", "3.6"]) == 0
+        raw = out_r / "floor_rooms.csv"
+        if edits:
+            rr = list(csv.DictReader(raw.open(encoding="utf-8-sig")))
+            for row in rr:
+                if row["name"] in edits:
+                    row["people"], row["installed_w"] = edits[row["name"]]
+            with raw.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rr[0].keys()))
+                w.writeheader()
+                w.writerows(rr)
+        return raw
+
+    base_items = [("会议室", 0, 0, 5000, 4000), ("办公室", 6000, 0, 6000, 4000)]
+    # Subcase A: insert 仓库 ABOVE (shifts RM000001->仓库, RM000002->会议室, RM000003->办公室)
+    ws_dxf_a = d / "ws_dxf_a"
+    raw_a1 = _export_dxf_rev("a1", base_items, edits={"会议室": (4, 100), "办公室": (16, 400)})
+    project_hub.ingest_revision(ws_dxf_a, raw_a1, project_name="DXF_A", custom_keywords_csv=custom_kw)
+    raw_a2 = _export_dxf_rev("a2", base_items + [("仓库", 0, 6000, 3000, 3000)])
+    ra2 = project_hub.ingest_revision(ws_dxf_a, raw_a2, project_name="DXF_A", custom_keywords_csv=custom_kw)
+    a2_by_name = {r["name"]: r for r in csv.DictReader((Path(ra2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig"))}
+    assert a2_by_name["仓库"].get("people", "") == "" and a2_by_name["仓库"].get("installed_w", "") == "", f"仓库 must not inherit (#14): {a2_by_name['仓库']}"
+    assert a2_by_name["仓库"].get("space_type", "") == "", f"仓库 must not inherit Conference (#14): {a2_by_name['仓库']}"
+    assert float(a2_by_name["会议室"]["people"]) == 4.0 and float(a2_by_name["会议室"]["installed_w"]) == 100.0
+    assert float(a2_by_name["办公室"]["people"]) == 16.0 and float(a2_by_name["办公室"]["installed_w"]) == 400.0
+
+    # Subcase B: delete first room (会议室) -> remaining RM000001 办公室 must keep 16/400 (not 4/100!)
+    ws_dxf_b = d / "ws_dxf_b"
+    project_hub.ingest_revision(ws_dxf_b, raw_a1, project_name="DXF_B", custom_keywords_csv=custom_kw)
+    raw_b2 = _export_dxf_rev("b2", [("办公室", 6000, 0, 6000, 4000)])
+    rb2 = project_hub.ingest_revision(ws_dxf_b, raw_b2, project_name="DXF_B", custom_keywords_csv=custom_kw)
+    b2_rows = list(csv.DictReader((Path(rb2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig")))
+    assert len(b2_rows) == 1 and b2_rows[0]["name"] == "办公室"
+    assert float(b2_rows[0]["people"]) == 16.0 and float(b2_rows[0]["installed_w"]) == 400.0, f"Delete-first shifted (#14): {b2_rows}"
+
+    # Subcase C: insert a SECOND same-name 会议室 above existing 会议室 (plus shift left origin!)
+    ws_dxf_c = d / "ws_dxf_c"
+    project_hub.ingest_revision(ws_dxf_c, raw_a1, project_name="DXF_C", custom_keywords_csv=custom_kw)
+    raw_c2 = _export_dxf_rev("c2", base_items + [("会议室", -4000, 6000, 3000, 3000)])
+    rc2 = project_hub.ingest_revision(ws_dxf_c, raw_c2, project_name="DXF_C", custom_keywords_csv=custom_kw)
+    c2_rows = list(csv.DictReader((Path(rc2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig")))
+    c2_confs = sorted([r for r in c2_rows if r["name"] == "会议室"], key=lambda r: float(r["cy_m"]))
+    assert len(c2_confs) == 2
+    assert float(c2_confs[0]["people"]) == 4.0 and float(c2_confs[0]["installed_w"]) == 100.0, f"Old 会议室 lost edits (#14): {c2_confs}"
+    assert c2_confs[1].get("people", "") == "" and c2_confs[1].get("installed_w", "") == "", f"New 会议室 wrongly inherited (#14): {c2_confs}"
+    print(f"OK T15: confirm guard + diff={counts} + DXF shift/insert/delete 1-to-1 carry-over (#14) verified")
 
 
 def test_16_baseline_vs_proposed_compare():
@@ -838,7 +935,65 @@ def test_16_baseline_vs_proposed_compare():
     # Case 4: missing in baseline -> INCOMPLETE
     r_bmiss = iel.compare_results(pb_miss, ba, d / "rep_bmiss.xlsx")
     assert r_bmiss["status"] == "INCOMPLETE" and r_bmiss["missing_in_baseline"] == ["Lighting"], r_bmiss
-    print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & missing-category guard (#15) verified")
+
+    # Regression #15 follow-up: APS reading path must distinguish read failure / partial failure from explicit 0!
+    from contextlib import nullcontext
+    from types import SimpleNamespace as S
+
+    def _make_aps_ve(rooms_list, bldg_fn, room_fn):
+        class Reader:
+            def __init__(self, path): self.path = path
+            def get_results(self, key, *args): return bldg_fn(self.path, key)
+            def get_room_results(self, rid, key, *args): return room_fn(self.path, rid, key)
+        model = S(get_bodies=lambda **kw: rooms_list)
+        return S(
+            VEProject=S(get_current_project=lambda: S(models=[model])),
+            ResultsReader=S(open=lambda path: nullcontext(Reader(path))),
+        )
+
+    # APS Case A: proposed Lighting raises KeyError (and room fallback fails) -> INCOMPLETE, not fake 20%!
+    def _bldg_fail_prop_light(path, key):
+        if key == "Room units cooling load": return [80]
+        if key == "Lighting gain":
+            if path.endswith("b.aps"): raise KeyError(key)
+            return [20]
+        return [0]
+    ve_fail = _make_aps_ve([S(id="A")], _bldg_fail_prop_light, lambda p, r, k: (_ for _ in ()).throw(KeyError("unavail")))
+    r_aps_fail = iel.compare_results(d / "a.aps", d / "b.aps", d / "rep_aps_fail.xlsx", iesve_mod=ve_fail)
+    assert r_aps_fail["status"] == "INCOMPLETE" and r_aps_fail["savings_pct"] is None and "Lighting" in r_aps_fail["missing_in_proposed"], r_aps_fail
+
+    # APS Case B: proposed Lighting explicitly returns [0] -> OK, 20.0% savings!
+    def _bldg_zero_prop_light(path, key):
+        if key == "Room units cooling load": return [80]
+        if key == "Lighting gain": return [0] if path.endswith("b.aps") else [20]
+        return [0]
+    ve_zero = _make_aps_ve([S(id="A")], _bldg_zero_prop_light, lambda p, r, k: (_ for _ in ()).throw(KeyError("unavail")))
+    r_aps_zero = iel.compare_results(d / "a.aps", d / "b.aps", d / "rep_aps_zero.xlsx", iesve_mod=ve_zero)
+    assert r_aps_zero["status"] == "OK" and abs(r_aps_zero["savings_pct"] - 20.0) < 0.01 and not r_aps_zero["missing_in_proposed"], r_aps_zero
+
+    # APS Case C: both sides fail Equipment -> explicitly flagged in missing_in_both, INCOMPLETE!
+    def _bldg_both_fail_eq(path, key):
+        if key == "Equipment gain": raise KeyError(key)
+        if key == "Room units cooling load": return [80]
+        return [0]
+    ve_both = _make_aps_ve([S(id="A")], _bldg_both_fail_eq, lambda p, r, k: (_ for _ in ()).throw(KeyError("unavail")))
+    r_aps_both = iel.compare_results(d / "a.aps", d / "b.aps", d / "rep_aps_both.xlsx", iesve_mod=ve_both)
+    assert r_aps_both["status"] == "INCOMPLETE" and "Equipment" in r_aps_both["missing_in_both"], r_aps_both
+
+    # APS Case D: partial room failure (room A ok, room B fails on Lighting in proposed) -> INCOMPLETE + partial_in_proposed!
+    def _room_partial(path, rid, key):
+        if path.endswith("b.aps") and rid == "B":
+            raise KeyError("room B failed")
+        return [10]
+    ve_part = _make_aps_ve(
+        [S(id="A"), S(id="B")],
+        lambda p, k: [0] if k != "Lighting gain" else (_ for _ in ()).throw(KeyError("no bldg")),
+        _room_partial,
+    )
+    r_aps_part = iel.compare_results(d / "a.aps", d / "b.aps", d / "rep_aps_part.xlsx", iesve_mod=ve_part)
+    assert r_aps_part["status"] == "INCOMPLETE" and "Lighting" in r_aps_part["partial_in_proposed"], r_aps_part
+
+    print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & CSV/APS missing/partial guards (#15) verified")
 
 
 if __name__ == "__main__":

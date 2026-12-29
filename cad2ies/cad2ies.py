@@ -80,6 +80,8 @@ class RoomPoly:
     height_m: float = 3.0
     conditioned: bool = True
     room_id: str = ""
+    origin_x_m: float = 0.0
+    origin_y_m: float = 0.0
     warnings: List[str] = field(default_factory=list)
 
 
@@ -241,6 +243,7 @@ def _split_perimeter_core(
             name=f"{rp.name} (Core)", labels=list(rp.labels),
             polygon_m=core, raw_area_m2=core.area, height_m=rp.height_m,
             conditioned=rp.conditioned,
+            origin_x_m=rp.origin_x_m, origin_y_m=rp.origin_y_m,
         ))
         for dname, p in pieces:
             out.append(RoomPoly(
@@ -248,6 +251,7 @@ def _split_perimeter_core(
                 name=f"{rp.name} (Perim-{dname})", labels=list(rp.labels),
                 polygon_m=p, raw_area_m2=p.area, height_m=rp.height_m,
                 conditioned=rp.conditioned,
+                origin_x_m=rp.origin_x_m, origin_y_m=rp.origin_y_m,
             ))
     return out
 
@@ -1061,12 +1065,15 @@ def _build_honeybee_model(
             continue
 
         room.display_name = rp.name
+        c_pt = rp.polygon_m.centroid
         room.user_data = {
             "floor": rp.floor,
             "floor_idx": rp.floor_idx,
             "conditioned": rp.conditioned,
             "raw_area_m2": round(rp.raw_area_m2, 2),
             "height_m": round(rp.height_m, 4),
+            "cx_m": round(c_pt.x + rp.origin_x_m, 3),
+            "cy_m": round(c_pt.y + rp.origin_y_m, 3),
         }
         rp.room_id = room.identifier
         hb_rooms.append(room)
@@ -1320,6 +1327,7 @@ def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float =
         "floor", "room_id", "name", "area_m2", "height_m", "volume_m3",
         "conditioned", "exterior_wall_m2", "window_m2", "exposure", "perimeter_hint",
         "adjacent_room_ids", "shared_wall_m2", "windows", "internal_doors",
+        "cx_m", "cy_m",
     ]
     with out_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -1356,6 +1364,8 @@ def _write_csv(hb_rooms, out_path: Path, height_m: float, core_min_area: float =
                 "internal_doors": sum(len(fc.doors) for fc in shared),
                 "exposure": _room_exposure(r),
                 "perimeter_hint": hint,
+                "cx_m": r.user_data.get("cx_m", ""),
+                "cy_m": r.user_data.get("cy_m", ""),
             })
 
 
@@ -1868,6 +1878,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[提示] 自动围合失败，已保留底图。{ex}")
         for room in floor_rooms:
             room.polygon_m = translate(room.polygon_m, -shared_origin[0], -shared_origin[1])
+            room.origin_x_m = float(shared_origin[0])
+            room.origin_y_m = float(shared_origin[1])
 
         used_modes.append(f"{dxf_path.name}:{'模式A(闭合房间线)' if mode == 'rooms' else '模式B(墙线自动扣房)'}")
         # footprint report for quick unit sanity check

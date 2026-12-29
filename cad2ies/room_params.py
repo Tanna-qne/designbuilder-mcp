@@ -232,12 +232,14 @@ def _write_xlsx(
         is_manual_people = row.get("people_from") == "manual" and row.get("people") != ""
         dens_idx = _idx_expr("E", r)
         # Keep full precision in formulas (matching CSV) and control display decimals via number_format.
-        people_cell = row["people"] if is_manual_people else f'=IF({dens_idx}="","",{dens_idx}*E{r}/1000)'
+        raw_area = row.get("_area_m2_raw", row["area_m2"])
+        raw_people = row.get("_people_raw", row["people"])
+        people_cell = raw_people if is_manual_people else f'=IF({dens_idx}="","",{dens_idx}*E{r}/1000)'
         values = [
             row["floor"],
             row["room_id"],
             row["name"],
-            row["area_m2"],
+            raw_area,
             f"=D{r}*10.7639",
             row["conditioned"],
             row["exposure"],
@@ -472,6 +474,7 @@ def generate_params(
             "room_id": room_id,
             "name": name,
             "area_m2": round(area_m2, 2),
+            "_area_m2_raw": area_m2,
             "area_ft2": round(area_ft2, 1),
             "conditioned": conditioned,
             "exposure": exposure,
@@ -485,6 +488,7 @@ def generate_params(
             "installed_w": inst_w if inst_w is not None else "",
             "lighting_ok": ("YES" if inst_w <= allow_w else "NO") if (inst_w is not None and allow_w is not None) else "",
             "people": round(people, 1) if people is not None else "",
+            "_people_raw": people if people is not None else "",
             "people_from": people_from,
             "rp_cfm_p": rp if rp is not None else "",
             "ra_cfm_ft2": ra if ra is not None else "",
@@ -504,7 +508,7 @@ def generate_params(
     ]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         for row in out_rows:
             w.writerow(row)
