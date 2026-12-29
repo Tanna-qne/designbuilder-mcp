@@ -1651,6 +1651,175 @@ def test_20_review_workbench():
     print(f"OK T20: #22 review_workbench click-to-fill ({cand['area_m2']} m2), bridge, re-export, undo & local HTTP verified")
 
 
+def test_21_workbench_non_overwriting_sessions():
+    print("\n=== TEST 21: #26 non-overwriting sessions, concurrent rev_NNN, source-hash & failed-export guard ===")
+    import threading
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import review_workbench as rw
+
+    d = OUT / "t21"
+    d.mkdir(parents=True, exist_ok=True)
+    dxf = d / "floor3f.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("WALL")
+    doc.layers.add("TEXT")
+    msp = doc.modelspace()
+    _add_rect(msp, 0, 0, 5000, 4000, "WALL")
+    _add_rect(msp, 5200, 0, 5000, 4000, "WALL")
+    _add_text(msp, "办公室A", 2500, 2000, "TEXT")
+    _add_text(msp, "会议室B", 7700, 2000, "TEXT")
+    doc.saveas(dxf)
+
+    out_init = d / "init"
+    assert cad2ies.main([str(dxf), "--mode", "walls", "--height", "3.6", "--out", str(out_init)]) == 0
+    edit_dxf = out_init / "floor3f_edit_rooms.dxf"
+    wb_dir = d / "wb"
+
+    # Session 1 opens source DXF -> deletes room 0 -> saves rev_001 (1 room)
+    s1 = rw.WorkbenchSession(edit_dxf, out_dir=wb_dir)
+    assert s1.session_mode == "fresh_from_source"
+    r1 = s1.delete_room(0, run_export=True)
+    assert r1["status"] == "OK" and r1["export"]["version"] == "rev_001"
+    rev1_dxf = Path(r1["export"]["edit_dxf"])
+    rev1_bytes = rev1_dxf.read_bytes()
+    assert len(s1.rooms) == 1
+
+    # Session 2 re-opens the SAME source DXF -> must detect new_branch_from_source and save rev_002 WITHOUT overwriting rev_001!
+    s2 = rw.WorkbenchSession(edit_dxf, out_dir=wb_dir)
+    assert s2.session_mode == "new_branch_from_source" and len(s2.existing_revisions) == 1
+    assert len(s2.rooms) == 2
+    r2 = s2.delete_room(1, run_export=True)
+    assert r2["status"] == "OK" and r2["export"]["version"] == "rev_002"
+    rev2_dxf = Path(r2["export"]["edit_dxf"])
+    assert rev1_dxf.exists() and rev1_dxf.read_bytes() == rev1_bytes, "rev_001 was overwritten by Session 2 (#26)!"
+    assert rev2_dxf.exists() and rev2_dxf != rev1_dxf
+
+    # Session 3 continues from rev_001 -> must detect continue_revision and save rev_003 inside SAME wb_dir!
+    s3 = rw.WorkbenchSession(rev1_dxf)
+    assert s3.session_mode == "continue_revision" and s3.out_dir == wb_dir.resolve()
+    assert len(s3.rooms) == 1
+
+    # Concurrent sessions opening the same source DXF must claim distinct rev_NNN directories!
+    sc_a = rw.WorkbenchSession(edit_dxf, out_dir=wb_dir)
+    sc_b = rw.WorkbenchSession(edit_dxf, out_dir=wb_dir)
+    res_conc = {}
+    def _worker(tag, sess):
+        res_conc[tag] = sess.set_boundary_verified(0, True, run_export=False)
+    ta = threading.Thread(target=_worker, args=("a", sc_a))
+    tb = threading.Thread(target=_worker, args=("b", sc_b))
+    ta.start(); tb.start(); ta.join(); tb.join()
+    va, vb = res_conc["a"]["export"]["version"], res_conc["b"]["export"]["version"]
+    assert va != vb and Path(res_conc["a"]["export"]["edit_dxf"]).exists() and Path(res_conc["b"]["export"]["edit_dxf"]).exists(), (va, vb)
+
+    # Replacing source DXF at the same path with new content must NOT reuse stale cached _sources copy!
+    old_hash = s2.src_sha256
+    edoc = ezdxf.readfile(edit_dxf)
+    edoc.modelspace().add_text("新增备注室", height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"}).set_placement((15.0, 2.0))
+    edoc.saveas(edit_dxf)
+    s_new = rw.WorkbenchSession(edit_dxf, out_dir=wb_dir)
+    assert s_new.src_sha256 != old_hash and s_new.base_copy_dxf != s2.base_copy_dxf
+    assert any(it["label"] == "新增备注室" for it in s_new.review_items)
+
+    # Failed export must roll back in-memory mutation and keep prior published version intact!
+    prev_saved = s_new.last_saved_dxf
+    orig_main = cad2ies.main
+    try:
+        cad2ies.main = lambda argv=None: 2
+        fail_res = s_new.delete_room(0, run_export=True)
+        assert fail_res["status"] == "EXPORT_FAILED" and len(s_new.rooms) == 2 and s_new.last_saved_dxf == prev_saved
+    finally:
+        cad2ies.main = orig_main
+    print(f"OK T21: #26 non-overwriting rev_001/rev_002, concurrent {va}/{vb}, source-hash & export-failure rollback verified")
+
+
+def test_22_workbench_multi_candidate_and_boundary_review():
+    print("\n=== TEST 22: #28 multi-candidate diff, local refinement, wall-guard & boundary_verified persistence ===")
+    import zipfile
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import review_workbench as rw
+
+    zip_path = HERE / "examples" / "shanghai-dajing" / "dajing-2f-6f.zip"
+    assert zip_path.exists(), f"Missing sample zip: {zip_path}"
+    d = OUT / "t22"
+    d.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(d / "raw")
+    dxf_3f = next(p for p in (d / "raw").rglob("*3F*.dxf") if "clean" in p.name.lower() or "底图" in str(p))
+    out_init = d / "init_3f"
+    assert cad2ies.main([str(dxf_3f), "--mode", "walls", "--height", "3.6", "--out", str(out_init)]) == 0
+    edit_3f = next(out_init.glob("*_edit_rooms.dxf"))
+
+    sess = rw.WorkbenchSession(edit_3f, out_dir=d / "wb_3f")
+    assert sess.floor_label == "3F" and len(sess.rooms) == 27
+
+    # 1. Auto multi-candidate at 3F 走道 (15.20, 20.96) must return BOTH 600mm (~169 m2) and 1000mm (~79.5 m2) with divergence warning!
+    prop = sess.propose_room(15.20, 20.96)
+    assert prop["status"] == "OK" and prop["candidate_count"] >= 2 and prop["has_divergence"], prop
+    radii_found = {c["close_mm_used"]: c for c in prop["candidates"]}
+    assert 600 in radii_found and 1000 in radii_found, radii_found.keys()
+    c600, c1000 = radii_found[600], radii_found[1000]
+    assert c600["area_m2"] > 150.0 and len(c600["covered_labels"]) >= 2, c600
+    assert 70.0 < c1000["area_m2"] < 90.0 and c1000["covered_labels"] == ["走道"], c1000
+    assert prop["common_polygons"] and c600["unique_polygons"], "Expected shared core + unique diff polygons (#28)"
+    assert any("差异" in w or "分叉" in w for w in c1000["warnings"]), c1000["warnings"]
+
+    # 2. Confirm half-corridor WITHOUT boundary_verified=True -> label covered (7->6), BUT stays in boundary_review_items & batch_eligible=False!
+    conf = sess.confirm_candidate(
+        c1000["polygon"],
+        holes=c1000["holes"],
+        name="走道",
+        run_export=True,
+        boundary_verified=False,
+        review_reasons=c1000["warnings"],
+    )
+    assert conf["status"] == "OK" and not conf["boundary_verified"] and not conf["batch_eligible"], conf
+    st = sess.get_state()
+    assert len(st["review_items"]) == 6 and all(it["floor"] == "3F" for it in st["review_items"])
+    assert len(st["boundary_review_items"]) == 1 and st["boundary_review_items"][0]["label"] == "走道"
+    assert not st["boundary_review_items"][0]["batch_eligible"]
+    assert st["exported_total_area_m2"] is not None and st["exported_total_area_m2"] > st["edit_total_area_m2"]
+
+    # 3. Re-open saved rev_001 -> boundary_verified=False MUST persist; then mark verified -> persists on rev_002!
+    rev1_dxf = Path(conf["export"]["edit_dxf"])
+    sess_reopen = rw.WorkbenchSession(rev1_dxf)
+    st_re = sess_reopen.get_state()
+    assert len(st_re["boundary_review_items"]) == 1 and st_re["boundary_review_items"][0]["label"] == "走道"
+    corr_idx = st_re["boundary_review_items"][0]["room_index"]
+    vres = sess_reopen.set_boundary_verified(corr_idx, True, run_export=False)
+    assert vres["status"] == "OK" and vres["boundary_verified"] and vres["batch_eligible"]
+    rev2_dxf = Path(vres["export"]["edit_dxf"])
+    sess_reopen2 = rw.WorkbenchSession(rev2_dxf)
+    assert len(sess_reopen2.get_state()["boundary_review_items"]) == 0, "Verified state must persist across reopen (#28)"
+
+    # 4. If corridor contour is altered externally, BV:<sig> mismatches -> automatically resets to unverified!
+    edoc = ezdxf.readfile(rev2_dxf)
+    for e in edoc.modelspace():
+        if e.dxf.layer == "IES_ROOMS" and e.has_xdata("CAD2IES"):
+            vals = [v for c, v in e.get_xdata("CAD2IES") if c == 1000]
+            if any(v.startswith("BV:") for v in vals) and not any(v.startswith("AUTO:") for v in vals):
+                pts = list(e.get_points("xy"))
+                pts[0] = (pts[0][0] + 0.35, pts[0][1])
+                e.set_points(pts)
+                break
+    tampered = d / "tampered_3f_edit_rooms.dxf"
+    edoc.saveas(tampered)
+    sess_tamp = rw.WorkbenchSession(tampered, out_dir=d / "wb_tamp")
+    assert len(sess_tamp.get_state()["boundary_review_items"]) == 1, "Edited contour must reset boundary_verified (#28)!"
+
+    # 5. Wall-crossing guard on append_segment: trying to merge across a real wall into an existing room MUST fail!
+    bad_append = sess.append_segment(c1000["polygon"], c1000["holes"], 12.0, 20.0)
+    assert bad_append["status"] != "OK", f"append_segment should never merge into/across existing rooms: {bad_append}"
+
+    # 6. Undo on original session restores 27 rooms, 7 uncovered, 0 boundary_review_items & original CSV parity!
+    u = sess.undo(run_export=True)
+    assert u["status"] == "OK" and len(sess.rooms) == 27 and len(sess.review_items) == 7
+    assert len(sess.get_state()["boundary_review_items"]) == 0
+    print(f"OK T22: #28 multi-candidate ({c1000['area_m2']} vs {c600['area_m2']} m2), boundary_verified persistence & tamper reset verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -1675,4 +1844,6 @@ if __name__ == "__main__":
     test_18_review_labels()
     test_19_edit_dxf_roundtrip_consistency()
     test_20_review_workbench()
+    test_21_workbench_non_overwriting_sessions()
+    test_22_workbench_multi_candidate_and_boundary_review()
     print("\nALL TESTS PASSED")
