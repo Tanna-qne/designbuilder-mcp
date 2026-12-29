@@ -473,6 +473,8 @@ def _iter_entities(msp, depth=0, inherited="0", symbols=None):
     """Resolve nested blocks, including ByBlock linework on layer 0."""
     for e in msp:
         layer = e.dxf.layer
+        if layer.upper() == "IES_REVIEW":
+            continue
         if layer == "0" and inherited != "0":
             e.dxf.layer = layer = inherited
         if e.dxftype() == "INSERT":
@@ -867,12 +869,145 @@ def _write_clean_underlay(
     return count, len(labels)
 
 
-def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float, symbols=()) -> Path:
+def _audit_room_labels(
+    rooms: Sequence[RoomPoly],
+    labels_by_floor: dict[int, List[Tuple[str, Point]]],
+    edge_tol_m: float = 0.05,
+    skip_outdoor_re: str = "",
+) -> List[dict]:
+    """Check valid room labels against final room polygons in the same meter coordinate system.
+
+    Separates:
+      - UNCOVERED: label falls outside all room polygons (respecting interior holes)
+      - MULTI_BOX: one label hits multiple room polygons
+      - MULTI_LABEL: one room polygon covers >1 distinct room label
+    Never modifies room geometry or auto-adds boxes.
+    """
+    rooms_by_fl: dict[int, List[RoomPoly]] = defaultdict(list)
+    for r in rooms:
+        rooms_by_fl[r.floor_idx].append(r)
+
+    items: List[dict] = []
+    all_floors = sorted(set(labels_by_floor.keys()) | set(rooms_by_fl.keys()))
+    for fi in all_floors:
+        fl_rooms = rooms_by_fl.get(fi, [])
+        fl_name = fl_rooms[0].floor if fl_rooms else f"F{fi}"
+        fl_labels = labels_by_floor.get(fi, [])
+        if not fl_labels:
+            continue
+
+        room_hit_labels: dict[int, List[str]] = defaultdict(list)
+        for text, pt in fl_labels:
+            strict_hits: List[int] = []
+            for idx, r in enumerate(fl_rooms):
+                poly = r.polygon_m
+                if isinstance(poly, Polygon) and not poly.is_empty and poly.covers(pt):
+                    strict_hits.append(idx)
+
+            if strict_hits:
+                hits = strict_hits
+            else:
+                # Skip explicitly excluded outdoor labels when outside all indoor rooms
+                if skip_outdoor_re and re.search(skip_outdoor_re, text, re.I):
+                    continue
+                edge_hits: List[Tuple[float, int]] = []
+                for idx, r in enumerate(fl_rooms):
+                    poly = r.polygon_m
+                    if not isinstance(poly, Polygon) or poly.is_empty:
+                        continue
+                    # Never let an outer polygon swallow a label sitting inside an interior hole
+                    if any(Polygon(ring).covers(pt) for ring in poly.interiors):
+                        continue
+                    dist = poly.distance(pt)
+                    if dist <= edge_tol_m:
+                        edge_hits.append((dist, idx))
+                if edge_hits:
+                    min_d = min(d for d, _ in edge_hits)
+                    hits = [idx for d, idx in edge_hits if d <= min_d + 1e-3]
+                else:
+                    hits = []
+
+            if not hits:
+                nearest_name = ""
+                nearest_dist: Optional[float] = None
+                for r in fl_rooms:
+                    if isinstance(r.polygon_m, Polygon) and not r.polygon_m.is_empty:
+                        d = r.polygon_m.distance(pt)
+                        if nearest_dist is None or d < nearest_dist:
+                            nearest_dist = d
+                            nearest_name = r.name
+                items.append({
+                    "floor": fl_name,
+                    "floor_idx": fi,
+                    "status": "UNCOVERED",
+                    "label": text,
+                    "x_m": round(pt.x, 2),
+                    "y_m": round(pt.y, 2),
+                    "matched_rooms": "",
+                    "nearest_room": nearest_name,
+                    "distance_m": round(nearest_dist, 2) if nearest_dist is not None else "",
+                    "note": "房名落在所有房间框外，可能漏框或门洞未封",
+                })
+            elif len(hits) > 1:
+                names = [fl_rooms[i].name for i in hits]
+                items.append({
+                    "floor": fl_name,
+                    "floor_idx": fi,
+                    "status": "MULTI_BOX",
+                    "label": text,
+                    "x_m": round(pt.x, 2),
+                    "y_m": round(pt.y, 2),
+                    "matched_rooms": "; ".join(names),
+                    "nearest_room": names[0],
+                    "distance_m": 0.0,
+                    "note": "房名同时落入多个房间框，请核对归属",
+                })
+            else:
+                room_hit_labels[hits[0]].append(text)
+
+        for ridx, hit_texts in sorted(room_hit_labels.items()):
+            distinct = list(dict.fromkeys(hit_texts))
+            if len(distinct) > 1:
+                r = fl_rooms[ridx]
+                c = r.polygon_m.representative_point()
+                items.append({
+                    "floor": fl_name,
+                    "floor_idx": fi,
+                    "status": "MULTI_LABEL",
+                    "label": " / ".join(distinct),
+                    "x_m": round(c.x, 2),
+                    "y_m": round(c.y, 2),
+                    "matched_rooms": r.name,
+                    "nearest_room": r.name,
+                    "distance_m": 0.0,
+                    "note": "同一房间框内包含多个不同房名，可能漏画隔墙",
+                })
+
+    order = {"UNCOVERED": 0, "MULTI_BOX": 1, "MULTI_LABEL": 2}
+    items.sort(key=lambda r: (r["floor_idx"], order.get(r["status"], 9), -r["y_m"], r["x_m"]))
+    return items
+
+
+def _write_review_csv(items: Sequence[dict], out_path: Path) -> Path:
+    cols = ["floor", "status", "label", "x_m", "y_m", "matched_rooms", "nearest_room", "distance_m", "note"]
+    with out_path.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(items)
+    return out_path
+
+
+def _write_editable(
+    underlay: Path,
+    rooms: Sequence[RoomPoly],
+    height_m: float,
+    symbols=(),
+    review_items: Sequence[dict] = (),
+) -> Path:
     """Add independently editable, already-snapped contours to a copy in metres."""
     path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
     # An explicit --out may point back at an earlier hand-edited draft.
     if path.exists():
-        import time
         path = path.with_stem(f"{path.stem}_{time.time_ns()}")
     doc = ezdxf.readfile(underlay)
     msp = doc.modelspace()
@@ -901,6 +1036,19 @@ def _write_editable(underlay: Path, rooms: Sequence[RoomPoly], height_m: float, 
             if "IES_VOID" not in doc.layers:
                 doc.layers.add("IES_VOID", color=6)
             msp.add_lwpolyline(list(ring.coords)[:-1], close=True, dxfattribs={"layer": "IES_VOID"})
+    if review_items:
+        # Toggleable review marker layer (ignored on re-import so user can hide/keep safely)
+        if "IES_REVIEW" not in doc.layers:
+            doc.layers.add("IES_REVIEW", color=1, lineweight=35)
+        tag_map = {"UNCOVERED": "漏框", "MULTI_BOX": "多框", "MULTI_LABEL": "一框多名"}
+        for item in review_items:
+            rx, ry = float(item["x_m"]), float(item["y_m"])
+            msp.add_circle((rx, ry), 0.55, dxfattribs={"layer": "IES_REVIEW"})
+            msp.add_line((rx - 0.75, ry), (rx + 0.75, ry), dxfattribs={"layer": "IES_REVIEW"})
+            msp.add_line((rx, ry - 0.75), (rx, ry + 0.75), dxfattribs={"layer": "IES_REVIEW"})
+            tag = tag_map.get(str(item["status"]), "复核")
+            lbl = msp.add_text(f"[{tag}] {item['label']}", height=0.28, dxfattribs={"layer": "IES_REVIEW"})
+            lbl.set_placement((rx + 0.65, ry + 0.2))
     # Include the unrecognised part of the drawing in the initial view too.
     points = [p for e in msp.query("LWPOLYLINE") for p in e.get_points("xy")]
     if points:
@@ -1486,7 +1634,8 @@ def _write_stack(plans, folder, clean_files):
         clean.parent.mkdir(exist_ok=True)
         _write_clean_underlay(clean, plan.walls, plan.openings, plan.labels, 1, (0, 0))
         clean_files.append(clean)
-        draft = _write_editable(clean, plan.rooms, plan.height, plan.symbols)
+        rev_plan = _audit_room_labels(plan.rooms, {plan.number: plan.labels})
+        draft = _write_editable(clean, plan.rooms, plan.height, plan.symbols, review_items=rev_plan)
         dest = folder / (name + "_edit_rooms.dxf")
         draft.replace(dest)
         index[str(plan.number)] = {
@@ -1769,6 +1918,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     skipped_outdoor: List[str] = []
     clean_files: List[Path] = []
     failed_inputs: List[dict] = []
+    labels_by_floor: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
     used_modes: List[str] = []
     notes: List[str] = []
     stack = []
@@ -1831,6 +1981,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     folder = Path(tempfile.mkdtemp(prefix="标准层编辑_", dir=out_dir))
                 _write_stack(stack, folder, clean_files)
                 by_floor = {p.number: p.symbols for p in stack}
+                for plan in stack:
+                    labels_by_floor[plan.number].extend(plan.labels)
                 all_rooms = [room for plan in stack for room in plan.rooms]
                 for room in all_rooms:
                     if a.unconditioned and re.search(a.unconditioned, room.name, re.I):
@@ -1906,10 +2058,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if a.unconditioned and re.search(a.unconditioned, rp.name, re.I):
                 rp.conditioned = False
             all_rooms.append(rp)
+
+        # Record valid room labels in the exact same meter coordinate system as room.polygon_m
+        labels_m = [
+            (word, Point(pt.x * scale - shared_origin[0], pt.y * scale - shared_origin[1]))
+            for word, pt in labels
+        ]
+        dxf_floors = sorted({r.floor_idx for r in all_rooms[start:]}) or [fidx]
+        cur_labels_by_fl: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
+        for word, pt_m in labels_m:
+            if len(dxf_floors) == 1:
+                cur_labels_by_fl[dxf_floors[0]].append((word, pt_m))
+            else:
+                m_fl = re.match(r"^(?:F(\d+)|(\d+)F|(\d+)层)(?:\s|[-_])", word, re.I)
+                tagged = int(next(g for g in m_fl.groups() if g)) if m_fl else None
+                if tagged is not None and tagged in dxf_floors:
+                    cur_labels_by_fl[tagged].append((word, pt_m))
+                else:
+                    for dfi in dxf_floors:
+                        cur_labels_by_fl[dfi].append((word, pt_m))
+        for dfi, lbls in cur_labels_by_fl.items():
+            labels_by_floor[dfi].extend(lbls)
+
         if mode == "walls":
             try:
-                draft = _write_editable(underlay_path, all_rooms[start:], cur_height, local_symbols)
-                print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框")
+                draft_review = _audit_room_labels(
+                    all_rooms[start:], cur_labels_by_fl, skip_outdoor_re=a.outdoor or "",
+                )
+                draft = _write_editable(
+                    underlay_path, all_rooms[start:], cur_height, local_symbols,
+                    review_items=draft_review,
+                )
+                rev_msg = f"，红圈待复核 {len(draft_review)} 处（IES_REVIEW 层可开关）" if draft_review else ""
+                print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框{rev_msg}")
                 notes.append("打开 " + draft.name + "，删错框、补漏框，保存后把这份图拖回桌面工具。")
             except (OSError, ValueError, ezdxf.DXFError) as ex:
                 print(f"[提示] 可编辑图写入失败，继续导出模型。{ex}")
@@ -1923,6 +2104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"{base_name}_params.xlsx",
             f"{base_name}_3d.html",
             f"{base_name}_待确认清单.txt",
+            f"{base_name}_review_labels.csv",
             f"{base_name}_preview.png",
         ]
         stale_existing = [out_dir / fn for fn in stale_names if (out_dir / fn).exists()]
@@ -1944,6 +2126,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         archived_dir: str = "",
         ov_list=None,
         draft_files: Optional[List[Path]] = None,
+        review_count: int = 0,
+        review_csv: Optional[Path] = None,
     ) -> None:
         manifest = {
             "status": status,
@@ -1953,7 +2137,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "failed_inputs": failed_inputs,
             "published_files": [p.name for p in published if p and p.exists()],
             "clean_underlays": [p.name for p in clean_files if p and p.exists()],
+            "review_labels_count": review_count,
         }
+        if review_csv and review_csv.exists():
+            manifest["review_labels_csv"] = str(review_csv.relative_to(out_dir)).replace("\\", "/")
         if draft_files:
             manifest["draft_files"] = [
                 str(p.relative_to(out_dir)).replace("\\", "/") for p in draft_files if p and p.exists()
@@ -2108,6 +2295,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.preview:
         _write_preview_png(hb_rooms, png_path, base_name)
 
+    # Audit valid room labels against final room polygons (#21) — never alters geometry
+    skip_out_pat = (a.outdoor or "") if any("模式B" in m for m in used_modes) else ""
+    review_items = _audit_room_labels(all_rooms, labels_by_floor, skip_outdoor_re=skip_out_pat)
+    review_csv_path: Optional[Path] = None
+    stale_rev = export_dir / f"{base_name}_review_labels.csv"
+    if review_items:
+        review_csv_path = _write_review_csv(review_items, stale_rev)
+    elif stale_rev.exists():
+        stale_rev.unlink()
+
     from honeybee.boundarycondition import boundary_conditions as bcs
     from honeybee.facetype import Wall
     ext_walls = sum(1 for r in hb_rooms for fc in r.faces if isinstance(fc.type, Wall) and fc.boundary_condition == bcs.outdoors)
@@ -2118,6 +2315,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("\n================ 导出完成 ================")
     print(f"模式: {', '.join(used_modes)}")
     print(f"房间: {len(hb_rooms)} 间 | 总面积: {total_area:.1f} m² | 外墙: {ext_walls} | 配对内墙: {int_walls} | 窗: {windows}")
+    if review_items:
+        rc_cnt = Counter(it["status"] for it in review_items)
+        parts_r = [f"{k}={v}" for k, v in rc_cnt.items()]
+        print(f"[复核提醒] 房名待复核 {len(review_items)} 处（{', '.join(parts_r)}）-> {review_csv_path}")
+        for it in review_items[:10]:
+            print(f"  - [{it['floor']}][{it['status']}] 「{it['label']}」 @ ({it['x_m']}, {it['y_m']}) 最近房间: {it['nearest_room'] or '无'}")
     if skipped_outdoor:
         print(f"已跳过室外空间: {', '.join(skipped_outdoor)}")
     for n in notes:
@@ -2127,6 +2330,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if xml_path:
         print(f"  [gbXML 备用]  {xml_path}")
     print(f"  [房间面积清单]   {csv_path}")
+    if review_csv_path and review_csv_path.exists():
+        print(f"  [待复核房名清单] {review_csv_path}")
     if params_path and params_path.exists():
         print(f"  [用途/热区/照明新风表] {params_path}")
     if params_xlsx and params_xlsx.exists():
@@ -2139,16 +2344,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  [平面预览图]     {png_path}")
     for cf in clean_files:
         print(f"  [精简底图 DXF]   {cf}")
-    produced = [p for p in [gem_path, xml_path, csv_path, params_path, params_xlsx, checklist_path, html3d_path, png_path if a.preview else None] if p]
+    produced = [p for p in [gem_path, xml_path, csv_path, review_csv_path, params_path, params_xlsx, checklist_path, html3d_path, png_path if a.preview else None] if p]
     if is_partial:
         _write_manifest(
             "PARTIAL" if gem_path else "FAILED_GEM",
             [],
             archived_dir=archived_partial_rel,
             draft_files=produced,
+            review_count=len(review_items),
+            review_csv=review_csv_path,
         )
     else:
-        _write_manifest("OK" if gem_path else "FAILED_GEM", produced)
+        _write_manifest(
+            "OK" if gem_path else "FAILED_GEM",
+            produced,
+            review_count=len(review_items),
+            review_csv=review_csv_path,
+        )
     if a.desktop:
         os.startfile(out_dir)
     print("如发现单位明显不对（例如外包尺寸成了 30000m），加 --units mm 或 --units in 重跑即可。")

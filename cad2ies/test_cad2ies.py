@@ -1335,6 +1335,83 @@ def test_17_desensitized_error_log():
     print(f"OK T17: allowlist-only error reports ({len(txt.splitlines())} lines) + daily summary ({cnt} items, #20) verified")
 
 
+def test_18_review_labels():
+    print("\n=== TEST 18: #21 uncovered / multi-label / multi-box room-name audit & IES_REVIEW layer ===")
+    import json
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    from shapely.geometry import Point, Polygon
+
+    d = OUT / "t18"
+    d.mkdir(parents=True, exist_ok=True)
+
+    # 18a: Direct unit check of _audit_room_labels — holes, edge tolerance, UNCOVERED, MULTI_BOX, MULTI_LABEL
+    ring_poly = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)], holes=[[(3, 3), (7, 3), (7, 7), (3, 7)]])
+    adj_poly = Polygon([(10, 0), (16, 0), (16, 10), (10, 10)])
+    rooms = [
+        cad2ies.RoomPoly("F1", 1, 0.0, "走道", ["走道"], ring_poly, ring_poly.area),
+        cad2ies.RoomPoly("F1", 1, 0.0, "办公区", ["办公区"], adj_poly, adj_poly.area),
+    ]
+    labels_by_fl = {
+        1: [
+            ("走道", Point(1.0, 1.0)),         # inside ring_poly
+            ("走道", Point(8.5, 8.5)),         # duplicate identical label in same ring_poly -> NOT MULTI_LABEL!
+            ("楼梯间", Point(5.0, 5.0)),       # inside hole -> MUST be UNCOVERED (not swallowed by ring_poly!)
+            ("门厅", Point(25.0, 5.0)),        # outside all rooms -> UNCOVERED
+            ("办公区", Point(13.0, 5.0)),      # inside adj_poly
+            ("茶水间", Point(14.0, 8.0)),      # second distinct label in adj_poly -> MULTI_LABEL!
+            ("贴边标签", Point(16.02, 5.0)),   # 2 cm outside exterior edge -> covered within 5 cm tolerance!
+            ("骑墙标签", Point(10.0, 5.0)),    # on shared boundary between ring_poly & adj_poly -> MULTI_BOX!
+        ]
+    }
+    rev = cad2ies._audit_room_labels(rooms, labels_by_fl, edge_tol_m=0.05)
+    by_st = {}
+    for item in rev:
+        by_st.setdefault(item["status"], []).append(item)
+    uncov_labels = {it["label"] for it in by_st.get("UNCOVERED", [])}
+    assert uncov_labels == {"楼梯间", "门厅"}, f"Expected hole + outside UNCOVERED (#21), got {by_st}"
+    assert any(it["label"] == "骑墙标签" for it in by_st.get("MULTI_BOX", [])), f"Expected MULTI_BOX (#21), got {by_st}"
+    ml_items = by_st.get("MULTI_LABEL", [])
+    assert len(ml_items) == 1 and "办公区" in ml_items[0]["label"] and "茶水间" in ml_items[0]["label"], f"Expected 1 MULTI_LABEL (#21), got {ml_items}"
+
+    # 18b: End-to-end Mode B -> IES_REVIEW layer written in _edit_rooms.dxf -> re-import ignores IES_REVIEW!
+    dxf_b = d / "miss_corridor.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("WALL")
+    doc.layers.add("TEXT")
+    msp = doc.modelspace()
+    # Closed office (0..5m x 0..4m) + open corridor label at (8m, 2m) with no enclosing box
+    _add_rect(msp, 0, 0, 5000, 4000, "WALL")
+    _add_text(msp, "办公室", 2500, 2000, "TEXT")
+    _add_text(msp, "走道", 8000, 2000, "TEXT")
+    doc.saveas(dxf_b)
+
+    out_b = d / "res_b"
+    assert cad2ies.main([str(dxf_b), "--mode", "walls", "--height", "3.6", "--out", str(out_b)]) == 0
+    mf_b = json.loads((out_b / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_b["review_labels_count"] == 1 and mf_b.get("review_labels_csv"), mf_b
+    rev_rows = list(csv.DictReader((out_b / mf_b["review_labels_csv"]).open(encoding="utf-8-sig")))
+    assert len(rev_rows) == 1 and rev_rows[0]["status"] == "UNCOVERED" and rev_rows[0]["label"] == "走道", rev_rows
+
+    # Verify toggleable IES_REVIEW layer exists in _edit_rooms.dxf
+    edit_dxf = out_b / "miss_corridor_edit_rooms.dxf"
+    edoc = ezdxf.readfile(edit_dxf)
+    rev_ents = [e for e in edoc.modelspace() if e.dxf.layer == "IES_REVIEW"]
+    assert rev_ents, "Expected toggleable IES_REVIEW markers in _edit_rooms.dxf (#21)"
+
+    # Simulate user adding the missing 走道 box in IES_ROOMS WITHOUT deleting IES_REVIEW -> re-import has 0 review items!
+    edoc.modelspace().add_lwpolyline([(5.0, 0.0), (10.0, 0.0), (10.0, 4.0), (5.0, 4.0)], close=True, dxfattribs={"layer": "IES_ROOMS"})
+    edoc.saveas(edit_dxf)
+    out_fixed = d / "res_fixed"
+    assert cad2ies.main([str(edit_dxf), "--mode", "rooms", "--height", "3.6", "--out", str(out_fixed)]) == 0
+    mf_f = json.loads((out_fixed / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_f["review_labels_count"] == 0, f"Expected 0 review items after covering 走道 (and ignoring IES_REVIEW) (#21): {mf_f}"
+    fixed_rooms = list(csv.DictReader((out_fixed / "miss_corridor_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+    assert {r["name"] for r in fixed_rooms} == {"办公室", "走道"}, f"IES_REVIEW text must not leak into room names (#21): {fixed_rooms}"
+    print(f"OK T18: #21 UNCOVERED/MULTI_BOX/MULTI_LABEL + hole/edge tol + IES_REVIEW toggle/re-import verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -1356,4 +1433,5 @@ if __name__ == "__main__":
     test_15_project_hub_auto_match_and_diff()
     test_16_baseline_vs_proposed_compare()
     test_17_desensitized_error_log()
+    test_18_review_labels()
     print("\nALL TESTS PASSED")
