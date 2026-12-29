@@ -75,7 +75,7 @@ CSV 面积取自模型，空调标记是名称推测，模型没有分配正式�
 
 - **系数表**：`tables/lpd_90_1.csv` 和 `tables/oa_62_1.csv` 默认只留空间类型与中英关键词（宿舍、办公、会议、洗衣房、学习交流等），**数值留空**；拿到项目指定版本（如 90.1-2010 / 2016）填入一次即可自动算出允许照明功率（W）和房间新风量（cfm / L/s）。
 - **热区建议（`zone_id`）**：同楼层、同用途、同空调标记且单一朝向的房间自动归入同一建议热区；多朝向或未匹配房间保留独立编号，避免误合并。
-- **IES VE 批量灌参数起手脚本**：`iesve_apply_params.py` 是给 IES VE 内置 Python 编辑器用的模板（默认 `DRY_RUN = True`），等装上 IES VE 后核对 API 字段即可一键按 `room_id` 批量套模板。
+- **IES VE 批量灌参数脚本**：`iesve_apply_params.py` 已按官方 `iesve` Python API 写好**按 `zone_id` 批量建 Room Group、按 `space_type` 批量套热模板（`assign_thermal_template_to_rooms`）、按立面朝向 N/E/S/W 批量换墙/窗构造（`assign_construction` + `rebuild_adjacencies`）**。默认 `DRY_RUN = True`，在 IES VE 里的 `Tools → Python Script Editor` 先跑一遍会列出当前项目的模板名，填进 `TEMPLATE_MAP` 后改 `DRY_RUN = False` 即可一键批量套完。
 
 ## 在另一台电脑安装
 

@@ -439,6 +439,111 @@ def test_11_ascii_gem():
     print(f"OK T11: pure ASCII GEM ({len(gm.rooms)} rooms), Chinese names preserved in CSV")
 
 
+def test_12_iesve_apply_params_mock():
+    print("\n=== TEST 12: iesve_apply_params.py with mock iesve API ===")
+    sys.path.insert(0, str(HERE))
+    import types
+    import iesve_apply_params as iap
+
+    d = OUT / "t12"
+    d.mkdir(parents=True, exist_ok=True)
+    pcsv = d / "mock_params.csv"
+    pcsv.write_text(
+        "floor,room_id,name,area_m2,space_type,zone_id\n"
+        "F1,RM000001,开放办公区,200,Office - open plan,F1_Office_S\n"
+        "F1,RM000002,会议室,35,Conference/meeting,F1_Conf_N\n"
+        "F1,RM000003,走廊,50,Corridor,F1_Corr_Core\n",
+        encoding="utf-8-sig",
+    )
+
+    calls = {"schemes": [], "groups": [], "group_assigns": [], "tpl_assigns": [], "const_assigns": [], "rebuilt": 0}
+
+    class FakeSurf:
+        def __init__(self, stype, ori):
+            self._p = {"type": stype, "orientation": ori, "is_external": True}
+        def get_properties(self):
+            return self._p
+
+    class FakeBody:
+        def __init__(self, bid, name, surfs):
+            self.id = bid
+            self.name = name
+            self.type = "room"
+            self._surfs = surfs
+        def get_surfaces(self):
+            return self._surfs
+        def assign_construction(self, cobj, surf):
+            calls["const_assigns"].append((self.id, cobj, surf.get_properties()["orientation"]))
+
+    class FakeModel:
+        def __init__(self, bodies):
+            self._bodies = bodies
+        def get_bodies(self, selectedOnly=False):
+            return self._bodies
+        def assign_thermal_template_to_rooms(self, tpl, rids):
+            calls["tpl_assigns"].append((tpl.name, list(rids)))
+        def rebuild_adjacencies(self):
+            calls["rebuilt"] += 1
+
+    class FakeTpl:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeProject:
+        def __init__(self, model):
+            self.models = [model]
+        def thermal_templates(self, assigned=False):
+            return {
+                "h1": FakeTpl("Office - Open Plan"),
+                "h2": FakeTpl("Conference"),
+                "h3": FakeTpl("Corridor"),
+            }
+
+    class FakeRoomGroups:
+        def create_grouping_scheme(self, name):
+            calls["schemes"].append(name)
+            return 101
+        def create_room_group(self, scheme, name, colour=(0, 0, 0)):
+            calls["groups"].append((scheme, name))
+            return f"g_{name}"
+        def assign_rooms_to_group(self, scheme, gh, rids):
+            calls["group_assigns"].append((scheme, gh, list(rids)))
+
+    class FakeCdbProj:
+        def get_constructions(self):
+            return {"GLZ_S": "OBJ_GLZ_S", "WALL_ALL": "OBJ_WALL_ALL"}
+
+    class FakeCdb:
+        @staticmethod
+        def get_current_database():
+            obj = types.SimpleNamespace(get_projects=lambda: [FakeCdbProj()])
+            return obj
+
+    b1 = FakeBody("RM000001", "开放办公区", [FakeSurf("ext_wall", 180.0), FakeSurf("ext_glazing", 180.0)])
+    b2 = FakeBody("RM000002", "会议室", [FakeSurf("ext_wall", 0.0)])
+    b3 = FakeBody("RM000003", "走廊", [])
+    proj = FakeProject(FakeModel([b1, b2, b3]))
+
+    fake_iesve = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj),
+        RoomGroups=FakeRoomGroups,
+        VECdbDatabase=FakeCdb,
+    )
+
+    stats = iap.apply_params(
+        params_csv=str(pcsv),
+        dry_run=False,
+        wall_constructions={"*": "WALL_ALL"},
+        glazing_constructions={"S": "GLZ_S"},
+        iesve_mod=fake_iesve,
+    )
+    assert stats["matched_rooms"] == 3 and stats["groups"] == 3 and stats["template_assigned_rooms"] == 3
+    assert stats["facade_surfaces"] == 3 and calls["rebuilt"] == 1
+    assert ("RM000001", "OBJ_GLZ_S", 180.0) in calls["const_assigns"]
+    print(f"OK T12: mock iesve apply_params verified ({stats})")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -453,4 +558,5 @@ if __name__ == "__main__":
     test_9_params_xlsx()
     test_10_check_tools()
     test_11_ascii_gem()
+    test_12_iesve_apply_params_mock()
     print("\nALL TESTS PASSED")
