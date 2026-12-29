@@ -82,13 +82,10 @@ CSV 面积取自模型，空调标记是名称推测，模型没有分配正式�
 - **IES VE 模拟后一键导出逐室负荷体检 & Baseline vs Proposed 对比**：`iesve_export_loads.py` 既能读单份 `.aps` 出异常标红 Excel，也能填 `BASELINE_APS` + `PROPOSED_APS`（或离线 `--compare base.csv prop.csv --area 2000`）一键出带**节能率 % 和柱状图**的 LEED 汇报对比 Excel。
 - **IES VE 批量灌参数脚本（零改字典）**：`iesve_apply_params.py` 在 IES VE 里（`Tools → Python Script Editor`）先以 `DRY_RUN = True` 跑一遍，会读取项目已有的模板与构造、**自动模糊匹配**，并在同目录生成一张 Excel 可开的 **`iesve_mapping.csv`**（附带项目里全部可选名称）；用 Excel 检查/改完保存，把 `DRY_RUN` 改为 `False` 重跑即可一键批量建 Room Group、套热模板、按朝向换墙/窗构造。
 
-## 在另一台电脑安装
+## 在另一台电脑安装（一键完成）
 
-在本目录用 Python 3.12 建立 `.venv`，安装 `requirements.txt`。直接读 DWG 需另行提供 LibreDWG 的 dwg2dxf.exe 及配套 DLL，放在本目录下的 tools 中，或配置 DBMCP_DWG2DXF。原图文字恢复还需要同目录的 dwgread.exe。仓库不包含这些二进制文件。
+把仓库下载解压后，**直接双击 `setup.bat`**（或者直接把 DXF 拖到 `cad2ies.bat`，首次运行会自动调用 `setup.bat` 建好 `.venv` 并装完依赖；默认源失败时会自动切国内清华镜像）。直接读 DWG 需另行提供 LibreDWG 的 `dwg2dxf.exe` 及配套 DLL，放在本目录下的 `tools` 中，或配置 `DBMCP_DWG2DXF`（仓库不含二进制文件）。
 
-```powershell
-uv venv .venv --python 3.12
-uv pip install --python .venv/Scripts/python.exe -r requirements.txt
-```
+> 如果公司电脑限制装包：`room_params.py`（CSV 版）、`check_tools.py`、`iesve_apply_params.py`、`iesve_export_loads.py` 均为纯 Python 标准库，直接用 IES VE 自带 Python 即可运行，不需要 `.venv`。
 
 命令行可用 `--units mm` 指定毫米，`--height 3.6` 指定层高，`--wwr 0.25` 估算 25% 窗墙比，`--preview` 另存平面预览。多个独立文件按输入顺序逐层处理，须预先对齐。
