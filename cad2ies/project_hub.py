@@ -205,10 +205,14 @@ def _write_diff_txt(out_txt: Path, rows: List[Dict[str, object]], counts: Counte
     out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _load_manual_edits(prev_params_file: Path) -> Dict[Tuple[str, str], Dict[str, str]]:
-    """Read confirmed space_type / people / installed_w from a previous _params.xlsx or .csv."""
+def _load_manual_edits(prev_params_file: Path) -> Tuple[Dict[str, Dict[str, str]], Dict[Tuple[str, str], Dict[str, str]]]:
+    """Read confirmed space_type / people / installed_w from a previous _params.xlsx or .csv.
+
+    Returns (by_unique_room_id, by_unique_floor_name). Duplicate IDs or duplicate (floor, name)
+    pairs are excluded from fallback so rooms never overwrite each other.
+    """
     if not prev_params_file.exists():
-        return {}
+        return {}, {}
     rows: List[Dict[str, str]] = []
     if prev_params_file.suffix.lower() == ".xlsx":
         import openpyxl
@@ -221,22 +225,28 @@ def _load_manual_edits(prev_params_file: Path) -> Dict[Tuple[str, str], Dict[str
         with prev_params_file.open(encoding="utf-8-sig", newline="") as f:
             rows = list(csv.DictReader(f))
 
-    saved: Dict[Tuple[str, str], Dict[str, str]] = {}
+    raw_by_id: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    raw_by_fn: Dict[Tuple[str, str], List[Dict[str, str]]] = defaultdict(list)
     for r in rows:
         nm = (r.get("name") or "").strip()
         if not nm or nm.upper() == "TOTAL":
             continue
         fl = (r.get("floor") or "F1").strip()
-        rec = {}
+        rid = (r.get("room_id") or "").strip()
+        rec: Dict[str, str] = {}
         if (r.get("space_type") or "").strip():
             rec["space_type"] = r["space_type"].strip()
         if (r.get("people_from") or "").strip() == "manual" and (r.get("people") or "").strip():
             rec["people"] = r["people"].strip()
         if (r.get("installed_w") or "").strip():
             rec["installed_w"] = r["installed_w"].strip()
-        if rec:
-            saved[(fl, nm)] = rec
-    return saved
+        if rid:
+            raw_by_id[rid].append(rec)
+        raw_by_fn[(fl, nm)].append(rec)
+
+    by_id = {k: v[0] for k, v in raw_by_id.items() if len(v) == 1 and v[0]}
+    by_fn = {k: v[0] for k, v in raw_by_fn.items() if len(v) == 1 and v[0]}
+    return by_id, by_fn
 
 
 def ingest_revision(
@@ -244,10 +254,14 @@ def ingest_revision(
     new_rooms_csv: Path | str,
     project_name: str = "",
     match_threshold: float = 0.4,
+    confirm_match: bool = False,
     custom_keywords_csv: Path | str | None = None,
 ) -> Dict[str, object]:
-    """Auto-match an incoming *_rooms.csv to an existing building project (or start a new one),
-    save a versioned snapshot, diff against the previous revision, and carry over manual edits.
+    """Archive an incoming *_rooms.csv, diff against the previous revision, and safely carry over edits.
+
+    When project_name is omitted and an existing project looks similar, this returns
+    status='NEEDS_CONFIRMATION' (with 0 carry-over) unless confirm_match=True, so a
+    different building with similar generic room names never silently inherits another project's data.
     """
     ws = Path(workspace_dir).resolve()
     ws.mkdir(parents=True, exist_ok=True)
@@ -270,6 +284,20 @@ def ingest_revision(
             if score > best_s:
                 best_s, best_p = score, pdir.name
         if best_s >= match_threshold:
+            if not confirm_match:
+                return {
+                    "status": "NEEDS_CONFIRMATION",
+                    "project": "",
+                    "suggested_project": best_p,
+                    "similarity": round(best_s, 2),
+                    "matched_existing": False,
+                    "carried_over_rooms": 0,
+                    "learned_keywords": [],
+                    "version": "",
+                    "version_dir": "",
+                    "params_xlsx": "",
+                    "diff": None,
+                }
             matched_proj, matched_score = best_p, best_s
         else:
             matched_proj = src.stem.removesuffix("_rooms")
@@ -285,24 +313,26 @@ def ingest_revision(
     vdir = pdir / ver_tag
     vdir.mkdir(parents=True, exist_ok=True)
 
-    # Copy rooms.csv into version folder (carrying over previous manual edits if available)
+    # Load previous manual edits (prefer unique room_id, fallback only to unique (floor, name))
     prev_ver = meta["versions"][-1] if meta["versions"] else None
     carried = 0
+    skipped_ambiguous: List[str] = []
     learned: List[Tuple[str, str]] = []
+    prev_by_id: Dict[str, Dict[str, str]] = {}
+    prev_by_fn: Dict[Tuple[str, str], Dict[str, str]] = {}
     if prev_ver:
         prev_dir = pdir / prev_ver["tag"]
         prev_params = prev_dir / "params.xlsx" if (prev_dir / "params.xlsx").exists() else prev_dir / "params.csv"
         if prev_params.exists():
             learned = room_params.learn_from_params(prev_params, custom_csv=custom_keywords_csv)
-            saved_edits = _load_manual_edits(prev_params)
-        else:
-            saved_edits = {}
-    else:
-        saved_edits = {}
+            prev_by_id, prev_by_fn = _load_manual_edits(prev_params)
+
+    # Track uniqueness in the new revision as well
+    new_id_counts = Counter((r.get("room_id") or "").strip() for r in new_rows if (r.get("room_id") or "").strip())
+    new_fn_counts = Counter(((r.get("floor") or "F1").strip(), (r.get("name") or "").strip()) for r in new_rows)
 
     dest_rooms = vdir / "rooms.csv"
-    if saved_edits and new_rows:
-        # Enrich rooms.csv with carried-over manual space_type/people/installed_w
+    if (prev_by_id or prev_by_fn) and new_rows:
         base_cols = list(new_rows[0].keys())
         for extra in ("space_type", "people", "installed_w"):
             if extra not in base_cols:
@@ -314,8 +344,16 @@ def ingest_revision(
                 row = dict(r)
                 fl = (row.get("floor") or "F1").strip()
                 nm = (row.get("name") or "").strip()
-                if (fl, nm) in saved_edits:
-                    for k, v in saved_edits[(fl, nm)].items():
+                rid = (row.get("room_id") or "").strip()
+                src_edits = None
+                if rid and new_id_counts[rid] == 1 and rid in prev_by_id:
+                    src_edits = prev_by_id[rid]
+                elif new_fn_counts[(fl, nm)] == 1 and (fl, nm) in prev_by_fn:
+                    src_edits = prev_by_fn[(fl, nm)]
+                elif new_fn_counts[(fl, nm)] > 1:
+                    skipped_ambiguous.append(f"[{fl}] {nm} ({rid or 'no-id'})")
+                if src_edits:
+                    for k, v in src_edits.items():
                         if not (row.get(k) or "").strip():
                             row[k] = v
                     carried += 1
@@ -344,11 +382,13 @@ def ingest_revision(
     idx_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
+        "status": "OK",
         "project": matched_proj,
         "version": ver_tag,
         "matched_existing": prev_ver is not None,
         "similarity": round(matched_score, 2),
         "carried_over_rooms": carried,
+        "skipped_ambiguous": skipped_ambiguous,
         "learned_keywords": learned,
         "version_dir": str(vdir),
         "params_xlsx": pstats.get("out_xlsx", ""),
@@ -360,10 +400,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Building project revision manager & Rev A vs Rev B diff")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_in = sub.add_parser("ingest", help="归档新版 *_rooms.csv（自动识别是否已有同一建筑，自动做变更对比与继承人工填写）")
+    p_in = sub.add_parser("ingest", help="归档新版 *_rooms.csv（自动推荐已有项目，确认后归档、对比与继承）")
     p_in.add_argument("workspace", help="项目库根目录")
     p_in.add_argument("rooms_csv", help="新版的 *_rooms.csv")
-    p_in.add_argument("--project", default="", help="手动指定项目名（留空则自动匹配）")
+    p_in.add_argument("--project", default="", help="手动指定项目名")
+    p_in.add_argument("--confirm", action="store_true", help="非交互模式下自动确认归入推荐的已有项目")
 
     p_df = sub.add_parser("diff", help="直接对比两份 *_rooms.csv 的房间增删与面积变化")
     p_df.add_argument("rev_a")
@@ -372,12 +413,20 @@ def main() -> int:
 
     a = ap.parse_args()
     if a.cmd == "ingest":
-        res = ingest_revision(a.workspace, a.rooms_csv, project_name=a.project)
-        tag = f"自动归入已有项目（相似度 {res['similarity']:.0%}）" if res["matched_existing"] else "新建项目"
+        res = ingest_revision(a.workspace, a.rooms_csv, project_name=a.project, confirm_match=a.confirm)
+        if res.get("status") == "NEEDS_CONFIRMATION":
+            sug = res["suggested_project"]
+            print(f"[请确认] 检测到已有相似项目「{sug}」（房间相似度 {res['similarity']:.0%}）。")
+            ans = input(f"回车归入「{sug}」，或输入新项目名称以独立建档：").strip()
+            chosen = sug if not ans else ans
+            res = ingest_revision(a.workspace, a.rooms_csv, project_name=chosen, confirm_match=True)
+        tag = f"归入已有项目（相似度 {res['similarity']:.0%}）" if res["matched_existing"] else "新建项目"
         print(f"[项目归档] {res['project']} / {res['version']}（{tag}）")
         print(f"  目录: {res['version_dir']}")
         if res["carried_over_rooms"]:
-            print(f"  已自动继承上一版手工填写: {res['carried_over_rooms']} 间")
+            print(f"  已安全继承上一版手工填写: {res['carried_over_rooms']} 间")
+        if res.get("skipped_ambiguous"):
+            print(f"  同名且无唯一编号、保留空值待核对: {', '.join(res['skipped_ambiguous'][:10])}")
         if res["learned_keywords"]:
             print(f"  已自动记住公司新词: {res['learned_keywords']}")
         if res["diff"]:

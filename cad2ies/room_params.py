@@ -231,13 +231,14 @@ def _write_xlsx(
         r = offset
         is_manual_people = row.get("people_from") == "manual" and row.get("people") != ""
         dens_idx = _idx_expr("E", r)
-        people_cell = row["people"] if is_manual_people else f'=IF({dens_idx}="","",ROUND({dens_idx}*E{r}/1000,1))'
+        # Keep full precision in formulas (matching CSV) and control display decimals via number_format.
+        people_cell = row["people"] if is_manual_people else f'=IF({dens_idx}="","",{dens_idx}*E{r}/1000)'
         values = [
             row["floor"],
             row["room_id"],
             row["name"],
             row["area_m2"],
-            f"=ROUND(D{r}*10.7639,1)",
+            f"=D{r}*10.7639",
             row["conditioned"],
             row["exposure"],
             row["zone_id"],
@@ -245,20 +246,22 @@ def _write_xlsx(
             row["space_type"],
             row["classified_by"],
             f"={_idx_expr('B', r)}",
-            f'=IF(L{r}="","",ROUND(L{r}*10.7639,2))',
-            f'=IF(L{r}="","",ROUND(L{r}*E{r},0))',
+            f'=IF(L{r}="","",L{r}*10.7639)',
+            f'=IF(L{r}="","",L{r}*E{r})',
             row["installed_w"] if row["installed_w"] != "" else None,
             f'=IF(OR(N{r}="",O{r}=""),"",IF(O{r}<=N{r},"YES","NO"))',
             people_cell,
             row["people_from"],
             f"={_idx_expr('C', r)}",
             f"={_idx_expr('D', r)}",
-            f'=IF(OR(Q{r}="",S{r}="",T{r}=""),"",ROUND(S{r}*Q{r}+T{r}*E{r},0))',
+            f'=IF(OR(Q{r}="",S{r}="",T{r}=""),"",S{r}*Q{r}+T{r}*E{r})',
             ez,
-            f'=IF(U{r}="","",ROUND(U{r}/V{r},0))',
-            f'=IF(W{r}="","",ROUND(W{r}*0.471947,1))',
+            f'=IF(U{r}="","",U{r}/V{r})',
+            f'=IF(W{r}="","",W{r}*0.471947)',
         ]
         ws.append(values)
+        for col_i, fmt in [(4, "0.00"), (5, "0.0"), (13, "0.00"), (14, "0"), (17, "0.0"), (21, "0"), (23, "0"), (24, "0.0")]:
+            ws.cell(row=r, column=col_i).number_format = fmt
         if not row["space_type"]:
             for col_i in range(1, len(cols) + 1):
                 ws.cell(row=r, column=col_i).fill = warn_fill

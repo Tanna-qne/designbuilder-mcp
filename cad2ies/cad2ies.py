@@ -988,6 +988,28 @@ def _slug_ascii(text: str) -> str:
     return s[:20] if s else "Room"
 
 
+def _find_floor_overlaps(rooms: Sequence[RoomPoly], tol_m2: float = 0.01) -> List[Tuple[str, str, str, float]]:
+    """Detect real planar overlaps (> tol_m2) among rooms on the same floor."""
+    by_fl: dict[int, List[RoomPoly]] = defaultdict(list)
+    for r in rooms:
+        by_fl[r.floor_idx].append(r)
+    hits: List[Tuple[str, str, str, float]] = []
+    for fi in sorted(by_fl):
+        grp = by_fl[fi]
+        for i in range(len(grp)):
+            pi = grp[i].polygon_m
+            if not isinstance(pi, Polygon) or pi.is_empty:
+                continue
+            for j in range(i + 1, len(grp)):
+                pj = grp[j].polygon_m
+                if not isinstance(pj, Polygon) or pj.is_empty or not pi.intersects(pj):
+                    continue
+                ov = pi.intersection(pj).area
+                if ov > tol_m2:
+                    hits.append((grp[i].floor, grp[i].name, grp[j].name, round(ov, 3)))
+    return hits
+
+
 def _build_honeybee_model(
     rooms: List[RoomPoly],
     model_name: str,
@@ -1925,6 +1947,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         all_rooms = _split_perimeter_core(all_rooms, depth_m=a.core_depth, min_area_m2=a.core_min_area)
         if len(all_rooms) != before_n:
             print(f"[分区] 周边/核心区切分（进深 {a.core_depth:g}m）：{before_n} -> {len(all_rooms)} 个空间")
+
+    overlaps = _find_floor_overlaps(all_rooms, tol_m2=0.01)
+    if overlaps:
+        print("\n[错误] 检测到同层房间轮廓实体重叠，已中止正式 GEM 与面积汇总导出（底图/编辑图已保留）：")
+        for fl, na, nb, ov in overlaps[:20]:
+            print(f"  - [{fl}] 「{na}」与「{nb}」重叠 {ov:.3f} m²")
+        print("请先在 CAD 编辑图中修正重叠框后重跑。")
+        return 2
 
     default_h = heights[0] if heights else 3.0
     model, hb_rooms = _build_honeybee_model(all_rooms, base_name, default_h, wwr_map, bool(stack) and not a.split_core)

@@ -37,9 +37,13 @@ PALETTE = [
 ]
 
 
-def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, int]]:
-    by_id: Dict[str, dict] = {}
-    by_name: Dict[str, dict] = {}
+def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, int], set[str], Dict[str, List[dict]]]:
+    """Load *_params.csv safely:
+    - by_id: only unique room_ids (duplicates recorded in dup_ids)
+    - by_unique_name: only names that appear exactly once (duplicates recorded in dup_names)
+    """
+    raw_by_id: Dict[str, List[dict]] = defaultdict(list)
+    raw_by_name: Dict[str, List[dict]] = defaultdict(list)
     type_counts: Dict[str, int] = defaultdict(int)
     with Path(csv_path).open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
@@ -48,12 +52,16 @@ def load_params(csv_path: str) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[s
                 continue
             rid = (row.get("room_id") or "").strip()
             if rid:
-                by_id[rid] = row
-            by_name[name] = row
+                raw_by_id[rid].append(row)
+            raw_by_name[name].append(row)
             st = (row.get("space_type") or "").strip()
             if st:
                 type_counts[st] += 1
-    return by_id, by_name, dict(type_counts)
+    dup_ids = {k for k, v in raw_by_id.items() if len(v) > 1}
+    by_id = {k: v[0] for k, v in raw_by_id.items() if len(v) == 1}
+    by_unique_name = {k: v[0] for k, v in raw_by_name.items() if len(v) == 1}
+    dup_names = {k: v for k, v in raw_by_name.items() if len(v) > 1}
+    return by_id, by_unique_name, dict(type_counts), dup_ids, dup_names
 
 
 def _tokens(s: str) -> set[str]:
@@ -196,7 +204,9 @@ def apply_params(
     p_path = Path(params_csv)
     m_path = Path(mapping_csv) if mapping_csv else p_path.with_name("iesve_mapping.csv")
 
-    by_id, by_name, type_counts = load_params(str(p_path))
+    by_id, by_unique_name, type_counts, dup_ids, dup_names = load_params(str(p_path))
+    if dup_ids:
+        print(f"[警告] CSV 中存在重复 room_id（已跳过写入，请核对）: {sorted(dup_ids)}")
     project = iesve_mod.VEProject.get_current_project()
     if not project:
         raise RuntimeError("No active IES VE project open.")
@@ -239,11 +249,21 @@ def apply_params(
     by_template: Dict[str, List[str]] = defaultdict(list)
     matched = 0
     unmatched: List[str] = []
+    ambiguous: List[str] = []
 
     for body in rooms:
         bid = str(getattr(body, "id", "") or "")
         bname = str(getattr(body, "name", "") or "")
-        row = by_id.get(bid) or by_name.get(bname)
+        if bid in dup_ids:
+            ambiguous.append(f"{bid} ({bname}): duplicate room_id in CSV")
+            continue
+        row = by_id.get(bid)
+        if row is None:
+            if bname in dup_names:
+                cands = [f"{c.get('floor','')}:{c.get('room_id','')}:{c.get('zone_id','')}" for c in dup_names[bname]]
+                ambiguous.append(f"{bid} ({bname}): ambiguous name ({', '.join(cands)})")
+                continue
+            row = by_unique_name.get(bname)
         if row is None:
             unmatched.append(f"{bid} ({bname})")
             continue
@@ -256,7 +276,9 @@ def apply_params(
         if tpl_name:
             by_template[tpl_name].append(bid)
 
-    print(f"Matched rooms: {matched}/{len(rooms)} (unmatched: {len(unmatched)})")
+    print(f"Matched rooms: {matched}/{len(rooms)} (unmatched: {len(unmatched)}, ambiguous/conflict: {len(ambiguous)})")
+    for msg in ambiguous[:15]:
+        print(f"  [SKIP CONFLICT] {msg}")
 
     # 4. Room Groups by zone_id
     groups_created = 0
@@ -316,6 +338,8 @@ def apply_params(
     return {
         "matched_rooms": matched,
         "unmatched_rooms": len(unmatched),
+        "ambiguous_rooms": len(ambiguous),
+        "duplicate_ids": sorted(dup_ids),
         "groups": groups_created,
         "template_assigned_rooms": tpl_assigned_rooms,
         "facade_surfaces": surf_assigned,

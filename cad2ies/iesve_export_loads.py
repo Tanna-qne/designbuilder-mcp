@@ -282,15 +282,20 @@ def _read_enduse_kwh_from_aps(aps_path: Path, rooms, iesve_mod) -> Dict[str, flo
     return totals
 
 
-def _read_enduse_csv(csv_path: Path) -> Dict[str, float]:
+def _read_enduse_csv(csv_path: Path) -> Tuple[Dict[str, float], List[str]]:
     out: Dict[str, float] = {}
+    dups: List[str] = []
     with csv_path.open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
             cat = (r.get("category") or r.get("end_use") or "").strip()
             val = (r.get("kwh") or r.get("energy_kwh") or "").strip()
-            if cat and val:
+            if not cat:
+                continue
+            if cat in out:
+                dups.append(cat)
+            if val != "":
                 out[cat] = float(val)
-    return out
+    return out, sorted(set(dups))
 
 
 def compare_results(
@@ -300,11 +305,18 @@ def compare_results(
     total_area_m2: float = 0.0,
     iesve_mod=None,
 ) -> Dict[str, object]:
-    """Compare Baseline vs Proposed energy breakdown (.aps via iesve OR offline .csv) -> Excel + BarChart."""
+    """Compare Baseline vs Proposed energy breakdown (.aps via iesve OR offline .csv) -> Excel + BarChart.
+
+    Distinguishes missing categories from explicit 0 kWh. If any category is missing on
+    either side (or duplicated in input), comparable rows are still shown, missing items
+    are highlighted, and whole-building savings_pct is withheld (None) to avoid fake savings.
+    """
     bp, pp = Path(baseline_file), Path(proposed_file)
+    dup_base: List[str] = []
+    dup_prop: List[str] = []
     if bp.suffix.lower() == ".csv" and pp.suffix.lower() == ".csv":
-        base_eu = _read_enduse_csv(bp)
-        prop_eu = _read_enduse_csv(pp)
+        base_eu, dup_base = _read_enduse_csv(bp)
+        prop_eu, dup_prop = _read_enduse_csv(pp)
     else:
         if iesve_mod is None:
             import iesve as iesve_mod  # type: ignore
@@ -319,6 +331,10 @@ def compare_results(
         prop_eu = _read_enduse_kwh_from_aps(pp, rooms, iesve_mod)
 
     cats = list(dict.fromkeys(list(base_eu.keys()) + list(prop_eu.keys())))
+    missing_in_baseline = [c for c in cats if c not in base_eu]
+    missing_in_proposed = [c for c in cats if c not in prop_eu]
+    incomplete = bool(missing_in_baseline or missing_in_proposed or dup_base or dup_prop)
+
     out_p = Path(out_xlsx)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
@@ -335,51 +351,88 @@ def compare_results(
     bold = Font(bold=True)
     hdr_fill = PatternFill("solid", fgColor="D9E1F2")
     tot_fill = PatternFill("solid", fgColor="E2EFDA")
+    miss_fill = PatternFill("solid", fgColor="FCE4D6")
     for i in range(1, len(hdr) + 1):
         c = ws.cell(row=1, column=i)
         c.font = bold
         c.fill = hdr_fill
 
     tot_b = tot_p = 0.0
+    comparable_cats = []
     for idx, cat in enumerate(cats, start=2):
-        bv = round(base_eu.get(cat, 0.0), 1)
-        pv = round(prop_eu.get(cat, 0.0), 1)
-        tot_b += bv
-        tot_p += pv
-        ws.append([
-            cat,
-            bv,
-            pv,
-            f"=B{idx}-C{idx}",
-            f'=IF(B{idx}=0,0,(B{idx}-C{idx})/B{idx})',
-            f"=ROUND(B{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-            f"=ROUND(C{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-        ])
-        ws.cell(row=idx, column=5).number_format = "0.0%"
+        has_b = cat in base_eu
+        has_p = cat in prop_eu
+        bv = round(base_eu[cat], 1) if has_b else "MISSING"
+        pv = round(prop_eu[cat], 1) if has_p else "MISSING"
+        if has_b and has_p:
+            tot_b += base_eu[cat]
+            tot_p += prop_eu[cat]
+            comparable_cats.append(cat)
+            ws.append([
+                cat,
+                bv,
+                pv,
+                f"=B{idx}-C{idx}",
+                f'=IF(B{idx}=0,0,(B{idx}-C{idx})/B{idx})',
+                f"=ROUND(B{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+                f"=ROUND(C{idx}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+            ])
+            ws.cell(row=idx, column=5).number_format = "0.0%"
+        else:
+            ws.append([cat, bv, pv, "", "MISSING", "", ""])
+            for col_i in range(1, len(hdr) + 1):
+                ws.cell(row=idx, column=col_i).fill = miss_fill
 
     last_r = len(cats) + 1
     tot_r = last_r + 1
-    ws.append([
-        "TOTAL",
-        f"=SUM(B2:B{last_r})",
-        f"=SUM(C2:C{last_r})",
-        f"=B{tot_r}-C{tot_r}",
-        f'=IF(B{tot_r}=0,0,(B{tot_r}-C{tot_r})/B{tot_r})',
-        f"=ROUND(B{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-        f"=ROUND(C{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
-    ])
-    ws.cell(row=tot_r, column=5).number_format = "0.0%"
-    for i in range(1, len(hdr) + 1):
-        c = ws.cell(row=tot_r, column=i)
-        c.font = bold
-        c.fill = tot_fill
+    if incomplete:
+        ws.append([
+            "TOTAL (INCOMPLETE)",
+            round(tot_b, 1),
+            round(tot_p, 1),
+            "",
+            "CHECK MISSING",
+            "",
+            "",
+        ])
+        for i in range(1, len(hdr) + 1):
+            c = ws.cell(row=tot_r, column=i)
+            c.font = bold
+            c.fill = miss_fill
+        note_r = tot_r + 1
+        msgs = []
+        if missing_in_baseline:
+            msgs.append("基准侧缺项: " + ", ".join(missing_in_baseline))
+        if missing_in_proposed:
+            msgs.append("方案侧缺项: " + ", ".join(missing_in_proposed))
+        if dup_base:
+            msgs.append("基准侧重复分项: " + ", ".join(dup_base))
+        if dup_prop:
+            msgs.append("方案侧重复分项: " + ", ".join(dup_prop))
+        ws.cell(row=note_r, column=1, value="警告（暂不出整楼节能率）：" + "；".join(msgs)).font = bold
+        chart_anchor = f"A{note_r + 2}"
+    else:
+        ws.append([
+            "TOTAL",
+            f"=SUM(B2:B{last_r})",
+            f"=SUM(C2:C{last_r})",
+            f"=B{tot_r}-C{tot_r}",
+            f'=IF(B{tot_r}=0,0,(B{tot_r}-C{tot_r})/B{tot_r})',
+            f"=ROUND(B{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+            f"=ROUND(C{tot_r}/{total_area_m2:.2f},2)" if total_area_m2 > 0 else "",
+        ])
+        ws.cell(row=tot_r, column=5).number_format = "0.0%"
+        for i in range(1, len(hdr) + 1):
+            c = ws.cell(row=tot_r, column=i)
+            c.font = bold
+            c.fill = tot_fill
+        chart_anchor = f"A{tot_r + 2}"
 
-    for i, w in enumerate([16, 16, 16, 15, 13, 21, 21], start=1):
+    for i, w in enumerate([18, 16, 16, 15, 15, 21, 21], start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = "A2"
 
-    # Embedded clustered bar chart for Baseline vs Proposed
-    if cats:
+    if cats and not incomplete:
         chart = BarChart()
         chart.type = "col"
         chart.title = "Baseline vs Proposed Energy by End Use (kWh)"
@@ -390,16 +443,36 @@ def compare_results(
         chart.set_categories(cats_ref)
         chart.width = 18
         chart.height = 10
-        ws.add_chart(chart, f"A{tot_r + 2}")
+        ws.add_chart(chart, chart_anchor)
 
     wb.save(out_p)
+    if incomplete:
+        print(f"[方案对比警告] 分项不完整或重复，暂不出整楼节能率 | 基准缺={missing_in_baseline} 方案缺={missing_in_proposed} 重复={dup_base + dup_prop} -> {out_p}")
+        return {
+            "status": "INCOMPLETE",
+            "baseline_kwh": round(tot_b, 1),
+            "proposed_kwh": round(tot_p, 1),
+            "savings_kwh": None,
+            "savings_pct": None,
+            "missing_in_baseline": missing_in_baseline,
+            "missing_in_proposed": missing_in_proposed,
+            "duplicate_categories": sorted(set(dup_base + dup_prop)),
+            "comparable_categories": comparable_cats,
+            "out_xlsx": str(out_p),
+        }
+
     sav_pct = ((tot_b - tot_p) / tot_b * 100.0) if tot_b > 0 else 0.0
     print(f"[方案对比] Baseline {tot_b:,.0f} kWh -> Proposed {tot_p:,.0f} kWh | 节能 {tot_b - tot_p:,.0f} kWh ({sav_pct:.1f}%) -> {out_p}")
     return {
+        "status": "OK",
         "baseline_kwh": round(tot_b, 1),
         "proposed_kwh": round(tot_p, 1),
         "savings_kwh": round(tot_b - tot_p, 1),
         "savings_pct": round(sav_pct, 2),
+        "missing_in_baseline": [],
+        "missing_in_proposed": [],
+        "duplicate_categories": [],
+        "comparable_categories": comparable_cats,
         "out_xlsx": str(out_p),
     }
 

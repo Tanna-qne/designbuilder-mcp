@@ -193,43 +193,67 @@ def test_4_per_floor_heights():
 
 
 def test_5_slanted_wall_two_floor():
-    print("\n=== TEST 5: Slanted-wall 2-floor building (rotated 30 deg wing) ===")
+    print("\n=== TEST 5: Slanted-wall 2-floor positive (2x 4x3m, 0.2m gap, rotated 30 deg) + overlap block (#11) ===")
     import math
     d = OUT / "t5"
     d.mkdir(parents=True, exist_ok=True)
-    dxf = d / "slanted.dxf"
-    doc = ezdxf.new("R2010")
-    doc.header["$INSUNITS"] = 4
-    msp = doc.modelspace()
-    doc.layers.add("IES_F1")
-    doc.layers.add("IES_F2")
-    doc.layers.add("TEXT")
     ang = math.radians(30)
     ca, sa = math.cos(ang), math.sin(ang)
 
     def rot(x, y):
         return (x * ca - y * sa, x * sa + y * ca)
 
+    # 5a: Positive case — two 4x3m rectangles separated by 200 mm, both rotated 30 deg
+    dxf_ok = d / "slanted_ok.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    doc.layers.add("IES_F1")
+    doc.layers.add("IES_F2")
+    doc.layers.add("TEXT")
     for fl, layer in [(1, "IES_F1"), (2, "IES_F2")]:
-        # Straight block + angled wing meeting at slanted boundary
-        msp.add_lwpolyline([(0, 0), (8000, 0), (8000, 6000), (0, 6000)], close=True, dxfattribs={"layer": layer})
-        _add_text(msp, f"{fl}F 四人宿舍", 4000, 3000, "TEXT")
-        pts_w = [rot(0, 0), rot(0, -6000), rot(6000, -6000), rot(6000, 0)]
-        # Offset slightly so it forms a slanted neighbour
-        pts_w = [(x - 6200, y + 6000) for x, y in pts_w]
-        msp.add_lwpolyline(pts_w, close=True, dxfattribs={"layer": layer})
-        cx = sum(p[0] for p in pts_w) / 4
-        cy = sum(p[1] for p in pts_w) / 4
-        _add_text(msp, f"{fl}F 学习交流室", cx, cy, "TEXT")
-    doc.saveas(dxf)
+        r1 = [rot(0, 0), rot(4000, 0), rot(4000, 3000), rot(0, 3000)]
+        r2 = [rot(4200, 0), rot(8200, 0), rot(8200, 3000), rot(4200, 3000)]
+        msp.add_lwpolyline(r1, close=True, dxfattribs={"layer": layer})
+        msp.add_lwpolyline(r2, close=True, dxfattribs={"layer": layer})
+        _add_text(msp, f"{fl}F 四人宿舍", *rot(2000, 1500), "TEXT")
+        _add_text(msp, f"{fl}F 学习交流室", *rot(6200, 1500), "TEXT")
+    doc.saveas(dxf_ok)
 
-    out = d / "res"
-    _run([str(dxf), "--out", str(out), "--height", "3.6,3.6"])
-    gem = out / "slanted.gem"
+    out_ok = d / "res_ok"
+    _run([str(dxf_ok), "--out", str(out_ok), "--height", "3.0,3.0"])
+    gem = out_ok / "slanted_ok.gem"
     gem_model = model_from_ies(str(gem))
     assert len(gem_model.rooms) == 4, f"Expected 4 rooms, got {len(gem_model.rooms)}"
-    assert all(not r.check_solid(0.01, 1, False) for r in gem_model.rooms), "Expected all slanted rooms solid!"
-    print(f"OK T5: GEM={len(gem_model.rooms)} solid rooms across 2 floors with 30 deg wing")
+    assert all(not r.check_solid(0.001, 1, False) for r in gem_model.rooms), "Expected all slanted rooms solid!"
+    # Verify non-overlapping footprint area per floor (~24.6 m2) and paired interior walls
+    rows = list(csv.DictReader((out_ok / "slanted_ok_rooms.csv").open(encoding="utf-8-sig")))
+    f1_area = sum(float(r["area_m2"]) for r in rows if r["floor"] == "F1")
+    assert abs(f1_area - 24.6) < 0.3, f"Expected ~24.6 m2 centerline area per floor, got {f1_area}"
+
+    # 5b: Negative case (#11) — overlapping input outlines must be blocked with non-zero exit and no GEM
+    dxf_bad = d / "slanted_overlap.dxf"
+    doc2 = ezdxf.new("R2010")
+    doc2.header["$INSUNITS"] = 4
+    msp2 = doc2.modelspace()
+    doc2.layers.add("IES_F1")
+    doc2.layers.add("TEXT")
+    msp2.add_lwpolyline([(0, 0), (8000, 0), (8000, 6000), (0, 6000)], close=True, dxfattribs={"layer": "IES_F1"})
+    _add_text(msp2, "1F 宿舍", 4000, 3000, "TEXT")
+    pts_ov = [(rot(x, y)[0] - 6200, rot(x, y)[1] + 6000) for x, y in [(0, 0), (0, -6000), (6000, -6000), (6000, 0)]]
+    msp2.add_lwpolyline(pts_ov, close=True, dxfattribs={"layer": "IES_F1"})
+    _add_text(msp2, "1F 交流室", sum(p[0] for p in pts_ov) / 4, sum(p[1] for p in pts_ov) / 4, "TEXT")
+    doc2.saveas(dxf_bad)
+
+    out_bad = d / "res_bad"
+    res_bad = subprocess.run(
+        [sys.executable, str(SCRIPT), str(dxf_bad), "--out", str(out_bad), "--height", "3.6"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert res_bad.returncode != 0, "Expected non-zero exit on overlapping input rooms!"
+    assert "重叠" in res_bad.stdout, f"Expected overlap diagnostic:\n{res_bad.stdout}"
+    assert not (out_bad / "slanted_overlap.gem").exists(), "Must not export broken overlapping GEM!"
+    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap block verified")
 
 
 def test_6_split_core():
@@ -372,12 +396,22 @@ def test_9_params_xlsx():
     wb = openpyxl.load_workbook(xlsx, data_only=False)
     assert wb.sheetnames == ["Rooms", "Tables_90_1_62_1", "Zone_Summary"], wb.sheetnames
     ws = wb["Rooms"]
-    assert str(ws["E2"].value).startswith("=ROUND(D2*10.7639"), f"Expected area_ft2 formula: {ws['E2'].value}"
+    assert str(ws["E2"].value) == "=D2*10.7639", f"Expected unrounded area_ft2 formula (#12): {ws['E2'].value}"
+    assert str(ws["N2"].value) == '=IF(L2="","",L2*E2)', f"Expected unrounded allowance_w formula (#12): {ws['N2'].value}"
+    assert ws["E2"].number_format == "0.0" and ws["N2"].number_format == "0"
     assert str(ws["L2"].value).startswith("=IF("), f"Expected LPD lookup formula: {ws['L2'].value}"
     assert str(ws["D4"].value).startswith("=SUM("), f"Expected TOTAL SUM formula: {ws['D4'].value}"
     # Unmatched row 3 should have warning fill
     assert ws["A3"].fill.fgColor.rgb.endswith("FCE4D6"), f"Expected warn fill on row 3, got {ws['A3'].fill.fgColor.rgb}"
-    print(f"OK T9: xlsx sheets={wb.sheetnames}, formulas & highlight verified")
+    # Boundary check (#12): 10 m2 * 10.7639 * 1.0 = 107.639 W -> installed 108 W -> NO in CSV, unrounded formula in Excel
+    b_rooms = d / "b_rooms.csv"
+    b_rooms.write_text("name,room_id,area_m2,space_type,installed_w\nOffice,A,10,X,108\nOffice2,B,10,X,107\n", encoding="utf-8-sig")
+    b_lpd = d / "b_lpd.csv"
+    b_lpd.write_text("space_type,lpd_w_per_ft2\nX,1\n", encoding="utf-8-sig")
+    room_params.generate_params(b_rooms, d / "b_params.csv", lpd_csv=b_lpd)
+    b_rows = {r["room_id"]: r for r in csv.DictReader((d / "b_params.csv").open(encoding="utf-8-sig")) if r["room_id"]}
+    assert b_rows["A"]["lighting_ok"] == "NO" and b_rows["B"]["lighting_ok"] == "YES"
+    print(f"OK T9: xlsx sheets={wb.sheetnames}, unrounded precision (#12) & highlight verified")
 
 
 def test_10_check_tools():
@@ -556,7 +590,26 @@ def test_12_iesve_apply_params_mock():
     assert stats["matched_rooms"] == 3 and stats["groups"] == 3 and stats["template_assigned_rooms"] == 3
     assert stats["facade_surfaces"] == 3 and calls["rebuilt"] == 1
     assert ("RM000001", "OBJ_GLZ_S", 180.0) in calls["const_assigns"]
-    print(f"OK T12: auto iesve_mapping.csv + mock iesve apply_params verified ({stats})")
+
+    # Regression #13: duplicate room names across floors must NOT cross-match when ID misses (order-invariant!)
+    dup_csv = d / "dup_names.csv"
+    for order in (
+        ["F1,A,会议室,Conference/meeting,Z1", "F2,B,会议室,Conference/meeting,Z2"],
+        ["F2,B,会议室,Conference/meeting,Z2", "F1,A,会议室,Conference/meeting,Z1"],
+    ):
+        dup_csv.write_text("floor,room_id,name,space_type,zone_id\n" + "\n".join(order) + "\n", encoding="utf-8-sig")
+        b_miss = FakeBody("VE-999", "会议室", [])
+        b_hit = FakeBody("A", "会议室", [])
+        proj2 = FakeProject(FakeModel([b_miss, b_hit]))
+        fake_iesve2 = types.SimpleNamespace(
+            VEBody_type=types.SimpleNamespace(room="room"),
+            VEProject=types.SimpleNamespace(get_current_project=lambda: proj2),
+            RoomGroups=FakeRoomGroups,
+            VECdbDatabase=FakeCdb,
+        )
+        s_dup = iap.apply_params(params_csv=str(dup_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve2)
+        assert s_dup["matched_rooms"] == 1 and s_dup["ambiguous_rooms"] == 1, f"Expected 1 ID hit + 1 ambiguous skip (#13): {s_dup}"
+    print(f"OK T12: auto iesve_mapping.csv + mock iesve + duplicate-name guard (#13) verified")
 
 
 def test_13_auto_3d_checklist_and_export_loads():
@@ -699,20 +752,52 @@ def test_15_project_hub_auto_match_and_diff():
         "F1,RM04,新增茶水间,18,Yes,E\n",    # added; 旧杂物角 removed
         encoding="utf-8-sig",
     )
-    r2 = project_hub.ingest_revision(ws, rev_b, custom_keywords_csv=custom_kw)
-    assert r2["matched_existing"] and r2["project"] == "上海A楼", f"Should auto-match 上海A楼: {r2}"
+    # Unconfirmed drop of a similar file returns NEEDS_CONFIRMATION with 0 carry-over (#14)
+    r2_unconf = project_hub.ingest_revision(ws, rev_b, custom_keywords_csv=custom_kw)
+    assert r2_unconf["status"] == "NEEDS_CONFIRMATION" and r2_unconf["suggested_project"] == "上海A楼"
+    assert r2_unconf["carried_over_rooms"] == 0, f"Unconfirmed drop must not carry over (#14): {r2_unconf}"
+
+    # Confirmed drop archives into 上海A楼, diffs, and safely carries over edits
+    r2 = project_hub.ingest_revision(ws, rev_b, confirm_match=True, custom_keywords_csv=custom_kw)
+    assert r2["matched_existing"] and r2["project"] == "上海A楼", f"Should match 上海A楼: {r2}"
     assert r2["carried_over_rooms"] >= 2, f"Should carry over manual edits: {r2}"
     counts = r2["diff"]["counts"]
     assert counts.get("ADDED") == 1 and counts.get("REMOVED") == 1 and counts.get("AREA_CHANGED") == 1 and counts.get("UNCHANGED") == 2, counts
     assert Path(r2["diff"]["out_xlsx"]).exists() and Path(r2["diff"]["out_txt"]).exists()
-    # Verify people=15 was carried over to v02 rooms.csv
     v2_rows = {r["name"]: r for r in csv.DictReader((Path(r2["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig"))}
     assert v2_rows["会议室"]["people"] == "15", f"Expected carried-over people=15: {v2_rows['会议室']}"
-    print(f"OK T15: auto-matched '{r2['project']}' ({r2['similarity']:.0%}), diff={counts}, carried={r2['carried_over_rooms']}")
+
+    # Regression #14: same-floor duplicate room names preserve distinct per-ID people/installed_w regardless of row order!
+    ws2 = d / "ws_dup"
+    a1 = d / "A1.csv"
+    a1.write_text(
+        "floor,room_id,name,area_m2,people,installed_w\n"
+        "F1,R1,会议室,20,4,100\n"
+        "F1,R2,会议室,80,16,400\n",
+        encoding="utf-8-sig",
+    )
+    project_hub.ingest_revision(ws2, a1, project_name="ProjA", custom_keywords_csv=custom_kw)
+    a2_rev = d / "A2_rev.csv"
+    a2_rev.write_text(
+        "floor,room_id,name,area_m2\n"
+        "F1,R2,会议室,80\n"
+        "F1,R1,会议室,20\n",
+        encoding="utf-8-sig",
+    )
+    r_dup = project_hub.ingest_revision(ws2, a2_rev, project_name="ProjA", custom_keywords_csv=custom_kw)
+    dup_v2 = {r["room_id"]: r for r in csv.DictReader((Path(r_dup["version_dir"]) / "rooms.csv").open(encoding="utf-8-sig"))}
+    assert float(dup_v2["R1"]["people"]) == 4.0 and float(dup_v2["R1"]["installed_w"]) == 100.0, f"R1 corrupted (#14): {dup_v2}"
+    assert float(dup_v2["R2"]["people"]) == 16.0 and float(dup_v2["R2"]["installed_w"]) == 400.0, f"R2 corrupted (#14): {dup_v2}"
+    # Unconfirmed different building with same generic room names gets 0 carry-over
+    other_b = d / "OtherBuilding.csv"
+    other_b.write_text("floor,room_id,name,area_m2\nF1,Q1,会议室,12\nF1,Q2,会议室,15\n", encoding="utf-8-sig")
+    r_other = project_hub.ingest_revision(ws2, other_b, custom_keywords_csv=custom_kw)
+    assert r_other["status"] == "NEEDS_CONFIRMATION" and r_other["carried_over_rooms"] == 0
+    print(f"OK T15: confirm guard + diff={counts} + same-floor duplicate ID isolation (#14) verified")
 
 
 def test_16_baseline_vs_proposed_compare():
-    print("\n=== TEST 16: iesve_export_loads.py Baseline vs Proposed comparison + BarChart ===")
+    print("\n=== TEST 16: iesve_export_loads.py Baseline vs Proposed + missing/zero guard (#15) ===")
     import openpyxl
     sys.path.insert(0, str(HERE))
     import iesve_export_loads as iel
@@ -726,13 +811,34 @@ def test_16_baseline_vs_proposed_compare():
 
     out_xlsx = d / "compare.xlsx"
     res = iel.compare_results(b_csv, p_csv, out_xlsx, total_area_m2=2000.0)
-    # 200000 -> 155000 = 45000 kWh saved = 22.5%
-    assert abs(res["savings_kwh"] - 45000.0) < 0.1 and abs(res["savings_pct"] - 22.5) < 0.1, res
+    assert res["status"] == "OK" and abs(res["savings_kwh"] - 45000.0) < 0.1 and abs(res["savings_pct"] - 22.5) < 0.1, res
     wb = openpyxl.load_workbook(out_xlsx, data_only=False)
     ws = wb["EndUse_Comparison"]
     assert str(ws["D2"].value) == "=B2-C2"
     assert len(ws._charts) == 1, "Expected embedded BarChart in EndUse_Comparison"
-    print(f"OK T16: Baseline 200k -> Proposed 155k kWh, savings={res['savings_pct']}%, BarChart verified")
+
+    # Regression #15: missing Lighting row must NOT be treated as 0 kWh (20% fake savings)!
+    ba = d / "a.csv"
+    ba.write_text("category,kwh\nCooling,80\nLighting,20\n", encoding="utf-8-sig")
+    # Case 1: missing Lighting in proposed -> INCOMPLETE, savings_pct=None
+    pb_miss = d / "b_miss.csv"
+    pb_miss.write_text("category,kwh\nCooling,80\n", encoding="utf-8-sig")
+    r_miss = iel.compare_results(ba, pb_miss, d / "rep_miss.xlsx")
+    assert r_miss["status"] == "INCOMPLETE" and r_miss["savings_pct"] is None and r_miss["missing_in_proposed"] == ["Lighting"], r_miss
+    # Case 2: explicit Lighting=0 -> OK, savings_pct=20.0
+    pb_zero = d / "b_zero.csv"
+    pb_zero.write_text("category,kwh\nCooling,80\nLighting,0\n", encoding="utf-8-sig")
+    r_zero = iel.compare_results(ba, pb_zero, d / "rep_zero.xlsx")
+    assert r_zero["status"] == "OK" and abs(r_zero["savings_pct"] - 20.0) < 0.01, r_zero
+    # Case 3: explicit Lighting=20 -> OK, savings_pct=0.0
+    pb_same = d / "b_same.csv"
+    pb_same.write_text("category,kwh\nCooling,80\nLighting,20\n", encoding="utf-8-sig")
+    r_same = iel.compare_results(ba, pb_same, d / "rep_same.xlsx")
+    assert r_same["status"] == "OK" and abs(r_same["savings_pct"]) < 0.01, r_same
+    # Case 4: missing in baseline -> INCOMPLETE
+    r_bmiss = iel.compare_results(pb_miss, ba, d / "rep_bmiss.xlsx")
+    assert r_bmiss["status"] == "INCOMPLETE" and r_bmiss["missing_in_baseline"] == ["Lighting"], r_bmiss
+    print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & missing-category guard (#15) verified")
 
 
 if __name__ == "__main__":
