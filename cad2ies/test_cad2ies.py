@@ -1460,40 +1460,49 @@ def test_19_edit_dxf_roundtrip_consistency():
 
     d = OUT / "t19"
     d.mkdir(parents=True, exist_ok=True)
-    # Two adjacent rooms separated by a 200mm interior partition wall (drawn on WALL layer for Mode B)
+    # Two adjacent rooms with non-zero CAD origin offset (1500mm, 800mm) separated by 200mm interior wall
     dxf = d / "two_adj.dxf"
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 4
     doc.layers.add("WALL")
     doc.layers.add("TEXT")
     msp = doc.modelspace()
-    _add_rect(msp, 0, 0, 5000, 4000, "WALL")
-    _add_rect(msp, 5200, 0, 5000, 4000, "WALL")
-    _add_text(msp, "办公室A", 2500, 2000, "TEXT")
-    _add_text(msp, "会议室B", 7700, 2000, "TEXT")
+    _add_rect(msp, 1500, 800, 5000, 4000, "WALL")
+    _add_rect(msp, 6700, 800, 5000, 4000, "WALL")
+    _add_text(msp, "办公室A", 4000, 2800, "TEXT")
+    _add_text(msp, "会议室B", 9200, 2800, "TEXT")
     doc.saveas(dxf)
 
     out1 = d / "run1"
     assert cad2ies.main([str(dxf), "--mode", "walls", "--height", "3.6", "--out", str(out1)]) == 0
-    rows1 = list(csv.DictReader((out1 / "two_adj_rooms.csv").open(encoding="utf-8-sig")))
+    csv1 = out1 / "two_adj_rooms.csv"
+    rows1 = list(csv.DictReader(csv1.open(encoding="utf-8-sig")))
     assert len(rows1) == 2
     assert all(float(r["shared_wall_m2"]) > 10.0 and r["adjacent_room_ids"].strip() for r in rows1), f"Run1 expected paired wall: {rows1}"
 
-    # Unmodified round-trip of _edit_rooms.dxf must match area, ext wall, shared wall, height, and adjacencies!
+    # Unmodified round-trip of _edit_rooms.dxf must match area, ext wall, shared wall, height, adjacencies,
+    # AND preserve exact cx_m/cy_m origin offset + RM IDs so project_hub.diff_revisions sees 100% UNCHANGED (#23/#24)!
+    import project_hub
     edit_dxf = out1 / "two_adj_edit_rooms.dxf"
     out2 = d / "run2"
     assert cad2ies.main([str(edit_dxf), "--out", str(out2)]) == 0
-    rows2 = list(csv.DictReader((out2 / "two_adj_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+    csv2 = out2 / "two_adj_edit_rooms_rooms.csv"
+    rows2 = list(csv.DictReader(csv2.open(encoding="utf-8-sig")))
     assert len(rows2) == 2
     for r1, r2 in zip(rows1, rows2):
+        assert r1["room_id"] == r2["room_id"], f"Room ID drifted on round-trip (#24): {r1} vs {r2}"
         assert r1["name"] == r2["name"]
+        assert abs(float(r1["cx_m"]) - float(r2["cx_m"])) < 0.005, f"cx_m drifted (#24): {r1} vs {r2}"
+        assert abs(float(r1["cy_m"]) - float(r2["cy_m"])) < 0.005, f"cy_m drifted (#24): {r1} vs {r2}"
         assert abs(float(r1["area_m2"]) - float(r2["area_m2"])) < 0.02, (r1, r2)
         assert abs(float(r1["height_m"]) - float(r2["height_m"])) < 0.01, (r1, r2)
         assert abs(float(r1["exterior_wall_m2"]) - float(r2["exterior_wall_m2"])) < 0.05, (r1, r2)
         assert abs(float(r1["shared_wall_m2"]) - float(r2["shared_wall_m2"])) < 0.05, (r1, r2)
         assert r1["adjacent_room_ids"] == r2["adjacent_room_ids"], (r1, r2)
+    diff_rt = project_hub.diff_revisions(csv1, csv2)
+    assert diff_rt["counts"] == {"UNCHANGED": 2}, f"Round-trip diff must be 100% UNCHANGED (#24): {diff_rt}"
 
-    # Rename-only test: changing a room label must produce ZERO geometry drift!
+    # Rename-only test: changing a room label must produce ZERO geometry/ID drift on all rooms!
     edoc = ezdxf.readfile(edit_dxf)
     for e in edoc.modelspace():
         if e.dxftype() == "TEXT" and e.dxf.text == "会议室B":
@@ -1504,10 +1513,25 @@ def test_19_edit_dxf_roundtrip_consistency():
     assert cad2ies.main([str(rename_dxf), "--out", str(out3)]) == 0
     rows3 = list(csv.DictReader((out3 / "two_adj_renamed_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
     assert [r["name"] for r in rows3] == ["办公室A", "大会议室B"]
+    assert [r["room_id"] for r in rows3] == [r["room_id"] for r in rows1], f"Rename changed RM IDs (#24): {rows3}"
     for r1, r3 in zip(rows1, rows3):
         assert abs(float(r1["area_m2"]) - float(r3["area_m2"])) < 0.02, (r1, r3)
         assert abs(float(r1["exterior_wall_m2"]) - float(r3["exterior_wall_m2"])) < 0.05, (r1, r3)
         assert abs(float(r1["shared_wall_m2"]) - float(r3["shared_wall_m2"])) < 0.05, (r1, r3)
+
+    # Copy-paste duplicate XDATA ID guard (#24): copying a frame in CAD must not collide room_ids!
+    edoc_cp = ezdxf.readfile(edit_dxf)
+    first_frame = next(e for e in edoc_cp.modelspace() if e.dxf.layer == "IES_ROOMS" and e.dxftype() == "LWPOLYLINE")
+    pts_shifted = [(x, y + 6.0) for x, y in first_frame.get_points("xy")]
+    dup_frame = edoc_cp.modelspace().add_lwpolyline(pts_shifted, close=True, dxfattribs={"layer": "IES_ROOMS"})
+    dup_frame.set_xdata("CAD2IES", list(first_frame.get_xdata("CAD2IES")))
+    edoc_cp.modelspace().add_text("复制间", height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"}).set_placement((2.5, 8.0))
+    cp_dxf = d / "two_adj_copied_edit_rooms.dxf"
+    edoc_cp.saveas(cp_dxf)
+    out_cp = d / "run_cp"
+    assert cad2ies.main([str(cp_dxf), "--out", str(out_cp)]) == 0
+    rows_cp = list(csv.DictReader((out_cp / "two_adj_copied_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+    assert len(rows_cp) == 3 and len({r["room_id"] for r in rows_cp}) == 3, f"Copied XDATA ID caused collision (#24): {rows_cp}"
 
     # Human-added boundary test: a newly drawn room with an intentional 180mm gap must NOT be auto-shifted!
     edoc2 = ezdxf.readfile(edit_dxf)
@@ -1522,7 +1546,7 @@ def test_19_edit_dxf_roundtrip_consistency():
     assert abs(float(rows4["手画仓库"]["area_m2"]) - 12.0) < 0.05, f"Human-drawn frame was unexpectedly snapped (#23): {rows4['手画仓库']}"
     # Meanwhile the two untouched auto rooms STILL keep their paired interior partition wall!
     assert float(rows4["办公室A"]["shared_wall_m2"]) > 10.0 and float(rows4["会议室B"]["shared_wall_m2"]) > 10.0, rows4
-    print("OK T19: #23 _edit_rooms.dxf round-trip parity + rename-only zero drift + manual-frame preservation verified")
+    print("OK T19: #23/#24 _edit_rooms.dxf round-trip parity, origin/ID preservation, copy-guard & manual-frame preservation verified")
 
 
 if __name__ == "__main__":

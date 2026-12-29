@@ -809,6 +809,7 @@ def _extract_mode_a(
     voids = []
     draft_names = {}
     auto_sigs: dict[Polygon, str] = {}
+    auto_ids: dict[Polygon, str] = {}
     for e in entities:
         layer = e.dxf.layer
         if layer.upper() == "IES_VOID":
@@ -831,17 +832,21 @@ def _extract_mode_a(
                             draft_names[poly] = value
                         elif code == 1000 and value.startswith("AUTO:"):
                             auto_sigs[poly] = value[5:]
+                        elif code == 1000 and value.startswith("ID:"):
+                            auto_ids[poly] = value[3:]
 
     if not floor_groups:
         return []
 
+    id_seen_counts = Counter(v for v in auto_ids.values() if v)
     labels_map = _split_labels_by_floor(entities, label_keys, sorted(floor_groups))
     results: List[RoomPoly] = []
     for fidx in sorted(floor_groups):
         floor_labels = labels_map.get(fidx, [])
         raw_polys = list(floor_groups[fidx])
-        # Track original auto signature per polygon before void subtraction
+        # Track original auto signature & carried room_id per polygon before void subtraction
         poly_sig_map = {p: auto_sigs.get(p, "") for p in raw_polys}
+        poly_id_map = {p: auto_ids.get(p, "") for p in raw_polys}
         # A closed DXF polyline cannot itself encode an inner ring.
         for hole in voids:
             parents = [i for i,p in enumerate(raw_polys)
@@ -854,6 +859,7 @@ def _extract_mode_a(
                 if old_p in draft_names:
                     draft_names[new_p] = draft_names[old_p]
                 poly_sig_map[new_p] = poly_sig_map.get(old_p, "")
+                poly_id_map[new_p] = poly_id_map.get(old_p, "")
         # sort deterministically: top-to-bottom, left-to-right
         raw_polys = sorted(raw_polys, key=lambda p: (-p.centroid.y, p.centroid.x))
         polys_m = [_scale_poly(p, scale) for p in raw_polys]
@@ -866,6 +872,8 @@ def _extract_mode_a(
             name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback)
             saved_sig = poly_sig_map.get(pd, "")
             is_unmodified_auto = bool(saved_sig and isinstance(pm, Polygon) and _poly_sig(pm) == saved_sig)
+            saved_id = poly_id_map.get(pd, "")
+            carried_id = saved_id if (is_unmodified_auto and saved_id and id_seen_counts[saved_id] == 1) else ""
             results.append(
                 RoomPoly(
                     floor=f"F{fidx}",
@@ -875,6 +883,7 @@ def _extract_mode_a(
                     labels=hits,
                     polygon_m=pm,
                     raw_area_m2=ra,
+                    room_id=carried_id,
                     auto_frame=is_unmodified_auto,
                 )
             )
@@ -1058,8 +1067,9 @@ def _write_editable(
     symbols=(),
     review_items: Sequence[dict] = (),
     snap_wall_mm: float = 0.0,
+    origin_m: Tuple[float, float] = (0.0, 0.0),
 ) -> Path:
-    """Add independently editable room frames in metres, preserving original wall gaps and round-trip snap metadata."""
+    """Add independently editable room frames in metres, preserving original wall gaps, origin offset, and round-trip IDs."""
     path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
     # An explicit --out may point back at an earlier hand-edited draft.
     if path.exists():
@@ -1068,6 +1078,7 @@ def _write_editable(
     msp = doc.modelspace()
     doc.ezdxf_metadata()["CAD2IES_HEIGHT_M"] = str(height_m)
     doc.ezdxf_metadata()["CAD2IES_SNAP_WALL_MM"] = f"{snap_wall_mm:g}"
+    doc.ezdxf_metadata()["CAD2IES_ORIGIN_M"] = f"{origin_m[0]:.6f},{origin_m[1]:.6f}"
     doc.layers.get("01_WALLS").color = 8
     doc.layers.get("02_OPENINGS").color = 4
     doc.layers.get("03_ROOM_NAMES").color = 2
@@ -1085,9 +1096,11 @@ def _write_editable(
         poly = room.polygon_m
         frame = msp.add_lwpolyline(list(poly.exterior.coords)[:-1], close=True,
                                    dxfattribs={"layer": "IES_ROOMS"})
-        # Tag unmodified auto frames with their geometry hash so round-trip reuses the same
-        # centerline joining rule without distorting human-edited boundaries (#23).
+        # Tag unmodified auto frames with their geometry hash and room_id so round-trip reuses
+        # the same centerline joining rule and room IDs without distorting manual edits (#23/#24).
         xdata = [(1000, f"AUTO:{_poly_sig(poly)}")]
+        if room.room_id:
+            xdata.append((1000, f"ID:{room.room_id}"))
         # Keep unnamed rooms stable after reordering. Text added by the user wins.
         if not room.labels:
             xdata.append((1000, room.name))
@@ -1176,12 +1189,18 @@ def _extract_mode_b(walls, bridges, labels, scale, floor_idx, height_m, close_mm
     grown = _snap_rooms_to_centerlines(metric,wall_max_mm/1000+.051)
 
     snap_m = 0.005
-    results: List[RoomPoly] = []
-    buf_draw = 0.15 / scale
-    for i, (h, g) in enumerate(zip(holes, grown), start=1):
-        name, hits = _pick_room_name(h, labels, buf_draw, f"Room_{i}")
+    snapped_pairs: List[Tuple[Polygon, Polygon]] = []
+    for h, g in zip(holes, grown):
         pm = set_precision(g, snap_m)
         pm = _to_largest_poly(pm) or pm
+        snapped_pairs.append((h, pm))
+    # Sort AFTER 5 mm quantization so Mode B order matches Mode A edit-DXF re-import order (#24).
+    snapped_pairs.sort(key=lambda pair: (-pair[1].centroid.y, pair[1].centroid.x))
+
+    results: List[RoomPoly] = []
+    buf_draw = 0.15 / scale
+    for i, (h, pm) in enumerate(snapped_pairs, start=1):
+        name, hits = _pick_room_name(h, labels, buf_draw, f"Room_{i}")
         results.append(
             RoomPoly(
                 floor=f"F{floor_idx}",
@@ -1237,6 +1256,25 @@ def _build_honeybee_model(
     from honeybee.typing import clean_string
     from ladybug_geometry.geometry3d import Face3D, Point3D, Polyface3D
 
+    # Preserve carried unique room_ids (e.g. from unmodified _edit_rooms.dxf frames, #24)
+    # and allocate fresh non-colliding RM000001..N IDs for all other rooms.
+    carried_counts = Counter(rp.room_id for rp in rooms if rp.room_id)
+    reserved_ids = {rid for rid, cnt in carried_counts.items() if cnt == 1}
+    used_ids: set[str] = set()
+    next_seq = 1
+
+    def _alloc_rid(preferred: str) -> str:
+        nonlocal next_seq
+        if preferred and preferred in reserved_ids and preferred not in used_ids:
+            used_ids.add(preferred)
+            return preferred
+        while True:
+            cand = f"RM{next_seq:06d}"
+            next_seq += 1
+            if cand not in reserved_ids and cand not in used_ids:
+                used_ids.add(cand)
+                return cand
+
     hb_rooms = []
     for idx, rp in enumerate(rooms, start=1):
         if not isinstance(rp.polygon_m, Polygon) or rp.polygon_m.is_empty:
@@ -1267,7 +1305,7 @@ def _build_honeybee_model(
         try:
             base = Face3D(ext_pts, holes=hole_pts or None)
             pf = Polyface3D.from_offset_face(base, rp.height_m)
-            rid = f"RM{idx:06d}"
+            rid = _alloc_rid(rp.room_id)
             room = Room.from_polyface3d(rid, pf)
         except Exception as ex:
             rp.warnings.append(f"3D 挤出失败: {ex}")
@@ -1999,6 +2037,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             continue
         saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
         saved_snap_raw = doc.ezdxf_metadata().get("CAD2IES_SNAP_WALL_MM", "")
+        saved_origin_raw = doc.ezdxf_metadata().get("CAD2IES_ORIGIN_M", "")
+        saved_origin_m = (0.0, 0.0)
+        if saved_origin_raw and "," in saved_origin_raw:
+            try:
+                ox_s, oy_s = saved_origin_raw.split(",", 1)
+                saved_origin_m = (float(ox_s), float(oy_s))
+            except ValueError:
+                saved_origin_m = (0.0, 0.0)
         editing = bool(saved_height) or ("_edit_rooms" in dxf_path.stem.lower() and "IES_ROOMS" in doc.layers)
         if heights is None:
             try:
@@ -2096,8 +2142,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[提示] 自动围合失败，已保留底图。{ex}")
         for room in floor_rooms:
             room.polygon_m = translate(room.polygon_m, -shared_origin[0], -shared_origin[1])
-            room.origin_x_m = float(shared_origin[0])
-            room.origin_y_m = float(shared_origin[1])
+            if editing:
+                # Keep model coords local while carrying original CAD origin offset for revision centroid matching (#24)
+                room.origin_x_m = float(saved_origin_m[0])
+                room.origin_y_m = float(saved_origin_m[1])
+            else:
+                room.origin_x_m = float(shared_origin[0])
+                room.origin_y_m = float(shared_origin[1])
 
         used_modes.append(f"{dxf_path.name}:{'模式A(闭合房间线)' if mode == 'rooms' else '模式B(墙线自动扣房)'}")
         # footprint report for quick unit sanity check
@@ -2146,6 +2197,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if mode == "walls":
             try:
+                # Pre-assign deterministic sequential RM IDs so _edit_rooms.dxf carries the exact
+                # same IDs that _build_honeybee_model will write in this run (#24).
+                for k, rp in enumerate(all_rooms[start:], start=start + 1):
+                    if not rp.room_id:
+                        rp.room_id = f"RM{k:06d}"
                 draft_review = _audit_room_labels(
                     all_rooms[start:], cur_labels_by_fl, skip_outdoor_re=a.outdoor or "",
                 )
@@ -2153,6 +2209,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 draft = _write_editable(
                     underlay_path, all_rooms[start:], cur_height, local_symbols,
                     review_items=draft_review, snap_wall_mm=model_snap_mm,
+                    origin_m=(float(shared_origin[0]), float(shared_origin[1])),
                 )
                 rev_msg = f"，红圈待复核 {len(draft_review)} 处（IES_REVIEW 层可开关）" if draft_review else ""
                 print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框{rev_msg}")
