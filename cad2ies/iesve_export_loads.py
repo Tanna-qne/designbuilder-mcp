@@ -138,13 +138,15 @@ def _write_loads_xlsx(out_xlsx: Path, rows: List[Dict[str, object]], summary: Di
     ws2["A1"].fill = ws2["B1"].fill = hdr_fill
     for k, v in [
         ("Total Rooms", summary["rooms"]),
-        ("Valid Rooms (Read OK)", summary.get("valid_rooms", summary["rooms"])),
+        ("Valid Cooling Rooms", summary.get("valid_cool_rooms", summary.get("valid_rooms", summary["rooms"]))),
+        ("Valid Heating Rooms", summary.get("valid_heat_rooms", summary.get("valid_rooms", summary["rooms"]))),
         ("Read-Failed Rooms", len(summary.get("read_failed_rooms", []))),
-        ("Valid Area (m2)", summary["total_area_m2"]),
-        ("Sum of Room Peak Cooling (kW, non-coincident)", summary["total_cooling_kw"]),
-        ("Avg Cooling Density (W/m2)", summary["avg_cooling_w_m2"]),
-        ("Sum of Room Peak Heating (kW, non-coincident)", summary["total_heating_kw"]),
-        ("Avg Heating Density (W/m2)", summary["avg_heating_w_m2"]),
+        ("Valid Cooling Area (m2)", summary.get("valid_cool_area_m2", summary["total_area_m2"])),
+        ("Valid Heating Area (m2)", summary.get("valid_heat_area_m2", summary["total_area_m2"])),
+        ("Sum of Room Peak Cooling (kW, non-coincident)", summary["total_cooling_kw"] if summary["total_cooling_kw"] is not None else "NO DATA"),
+        ("Avg Cooling Density (W/m2)", summary["avg_cooling_w_m2"] if summary["avg_cooling_w_m2"] is not None else "NO DATA"),
+        ("Sum of Room Peak Heating (kW, non-coincident)", summary["total_heating_kw"] if summary["total_heating_kw"] is not None else "NO DATA"),
+        ("Avg Heating Density (W/m2)", summary["avg_heating_w_m2"] if summary["avg_heating_w_m2"] is not None else "NO DATA"),
         ("Flagged Abnormal Rooms", len(summary["flagged"])),
     ]:
         ws2.append([k, v])
@@ -181,7 +183,7 @@ def export_loads(
     read_failed: List[str] = []
     tot_area = tot_cool = tot_heat = 0.0
     valid_cool_area = valid_heat_area = 0.0
-    valid_rooms = 0
+    valid_rooms = valid_cool_rooms = valid_heat_rooms = 0
 
     with iesve_mod.ResultsReader.open(str(res_path)) as reader:
         for body in rooms:
@@ -216,6 +218,7 @@ def export_loads(
                 if cool_kw is not None:
                     tot_cool += cool_kw
                     valid_cool_area += area
+                    valid_cool_rooms += 1
                     cool_wm2 = cool_kw * 1000.0 / area
                     if cond and cool_wm2 <= 0.1:
                         flags.append("ZERO_COOLING")
@@ -224,6 +227,7 @@ def export_loads(
                 if heat_kw is not None:
                     tot_heat += heat_kw
                     valid_heat_area += area
+                    valid_heat_rooms += 1
                     heat_wm2 = heat_kw * 1000.0 / area
                     if heat_wm2 > heat_max:
                         flags.append(f"HIGH_HEATING>{heat_max:g}")
@@ -253,20 +257,26 @@ def export_loads(
     summary = {
         "rooms": len(checked),
         "valid_rooms": valid_rooms,
+        "valid_cool_rooms": valid_cool_rooms,
+        "valid_heat_rooms": valid_heat_rooms,
+        "valid_cool_area_m2": round(valid_cool_area, 1),
+        "valid_heat_area_m2": round(valid_heat_area, 1),
         "read_failed_rooms": read_failed,
         "total_area_m2": round(tot_area, 1),
-        "total_cooling_kw": round(tot_cool, 2),
-        "total_heating_kw": round(tot_heat, 2),
-        "avg_cooling_w_m2": round(tot_cool * 1000.0 / valid_cool_area, 1) if valid_cool_area > 0 else "",
-        "avg_heating_w_m2": round(tot_heat * 1000.0 / valid_heat_area, 1) if valid_heat_area > 0 else "",
+        "total_cooling_kw": round(tot_cool, 2) if valid_cool_rooms > 0 else None,
+        "total_heating_kw": round(tot_heat, 2) if valid_heat_rooms > 0 else None,
+        "avg_cooling_w_m2": round(tot_cool * 1000.0 / valid_cool_area, 1) if valid_cool_area > 0 else None,
+        "avg_heating_w_m2": round(tot_heat * 1000.0 / valid_heat_area, 1) if valid_heat_area > 0 else None,
         "flagged": flagged,
         "out_csv": str(csv_path),
     }
     xlsx_path = _write_loads_xlsx(dest / f"{res_path.stem}_loads_check.xlsx", checked, summary)
     summary["out_xlsx"] = str(xlsx_path) if xlsx_path else ""
 
-    print(f"[IES VE 负荷导出体检] 共 {summary['rooms']} 间（有效读取 {valid_rooms} 间，读取失败 {len(read_failed)} 间）| 有效面积 {summary['total_area_m2']} m²")
-    print(f"  房间峰值之和（非同时峰值）冷 {summary['total_cooling_kw']} kW（平均 {summary['avg_cooling_w_m2']} W/m²）| 热 {summary['total_heating_kw']} kW（平均 {summary['avg_heating_w_m2']} W/m²）")
+    c_disp = f"{summary['total_cooling_kw']} kW（平均 {summary['avg_cooling_w_m2']} W/m²）" if summary["total_cooling_kw"] is not None else "无有效数据"
+    h_disp = f"{summary['total_heating_kw']} kW（平均 {summary['avg_heating_w_m2']} W/m²）" if summary["total_heating_kw"] is not None else "无有效数据"
+    print(f"[IES VE 负荷导出体检] 共 {summary['rooms']} 间（冷有效 {valid_cool_rooms} 间 / 热有效 {valid_heat_rooms} 间，读取失败 {len(read_failed)} 间）| 有效面积 {summary['total_area_m2']} m²")
+    print(f"  房间峰值之和（非同时峰值）冷 {c_disp} | 热 {h_disp}")
     if read_failed:
         print(f"  [读取失败房间] {', '.join(read_failed[:15])}")
     print(f"  异常房间: {len(flagged)} 间 | CSV: {csv_path}")

@@ -201,6 +201,7 @@ def apply_params(
     template_map: Optional[Dict[str, str]] = None,
     wall_constructions: Optional[Dict[str, str]] = None,
     glazing_constructions: Optional[Dict[str, str]] = None,
+    apply_facade_to_all_rooms: bool = False,
     iesve_mod=None,
 ) -> Dict[str, object]:
     if iesve_mod is None:
@@ -261,12 +262,12 @@ def apply_params(
     # VE room with the same name can borrow an already-bound record.
     # Pass 2 falls back to name ONLY when unique on BOTH CSV and VE sides and unconsumed.
     body_info = [
-        (str(getattr(body, "id", "") or ""), str(getattr(body, "name", "") or ""))
+        (body, str(getattr(body, "id", "") or ""), str(getattr(body, "name", "") or ""))
         for body in rooms
     ]
     ve_id_counts: Dict[str, int] = defaultdict(int)
     ve_name_counts: Dict[str, int] = defaultdict(int)
-    for bid, bname in body_info:
+    for _body, bid, bname in body_info:
         if bid:
             ve_id_counts[bid] += 1
         if bname:
@@ -275,11 +276,13 @@ def apply_params(
     used_csv_rows: set[int] = set()
     conflicted_csv_rows: set[int] = set()
     has_auto_id_mismatch = False
-    deferred: List[Tuple[str, str]] = []
+    matched_bodies: List[object] = []
+    deferred: List[Tuple[object, str, str]] = []
 
-    def _bind(bid: str, row: Dict[str, str]) -> None:
+    def _bind(body_obj: object, bid: str, row: Dict[str, str]) -> None:
         nonlocal matched
         used_csv_rows.add(id(row))
+        matched_bodies.append(body_obj)
         matched += 1
         st = (row.get("space_type") or "").strip()
         zid = (row.get("zone_id") or "").strip()
@@ -289,7 +292,7 @@ def apply_params(
         if tpl_name:
             by_template[tpl_name].append(bid)
 
-    for bid, bname in body_info:
+    for body_obj, bid, bname in body_info:
         if bid in dup_ids:
             ambiguous.append(f"{bid} ({bname}): duplicate room_id in CSV")
             continue
@@ -314,11 +317,11 @@ def apply_params(
                     f"CSV may be from another revision; re-export params from current model"
                 )
                 continue
-            _bind(bid, row)
+            _bind(body_obj, bid, row)
         else:
-            deferred.append((bid, bname))
+            deferred.append((body_obj, bid, bname))
 
-    for bid, bname in deferred:
+    for body_obj, bid, bname in deferred:
         if bname in dup_names:
             cands = [f"{c.get('floor','')}:{c.get('room_id','')}:{c.get('zone_id','')}" for c in dup_names[bname]]
             ambiguous.append(f"{bid} ({bname}): ambiguous name in CSV ({', '.join(cands)})")
@@ -344,7 +347,7 @@ def apply_params(
                 f"{bid} ({bname}): duplicate room name in VE model ({ve_name_counts[bname]} rooms)"
             )
             continue
-        _bind(bid, row)
+        _bind(body_obj, bid, row)
 
     print(f"Matched rooms: {matched}/{len(rooms)} (unmatched: {len(unmatched)}, ambiguous/conflict: {len(ambiguous)})")
     for msg in ambiguous[:15]:
@@ -377,32 +380,44 @@ def apply_params(
                 model.assign_thermal_template_to_rooms(tpl_obj, rids)
             tpl_assigned_rooms += len(rids)
 
-    # 6. Facade Constructions by orientation (optional)
+    # 6. Facade Constructions by orientation (optional, restricted to matched rooms & whitelisted wall/glazing types)
     surf_assigned = 0
     if wmap or gmap:
         print("\n[3/3 Facade Constructions by orientation]")
-        for body in rooms:
-            for surf in (body.get_surfaces() or []):
-                props = surf.get_properties() if hasattr(surf, "get_properties") else {}
-                stype = str(props.get("type", getattr(surf, "type", ""))).lower()
-                is_ext = "ext" in stype or bool(props.get("is_external", False))
-                if not is_ext:
-                    continue
-                ori_deg = props.get("orientation", getattr(surf, "orientation", None))
-                if ori_deg is None:
-                    continue
-                card = _cardinal_from_deg(float(ori_deg))
-                is_glz = any(k in stype for k in ("glaz", "win", "open"))
-                target_name = _lookup_dir(gmap if is_glz else wmap, card)
-                if not target_name:
-                    continue
-                cobj = cdb_map.get(target_name, target_name)
-                if not dry_run:
-                    body.assign_construction(cobj, surf)
-                surf_assigned += 1
-        print(f"  Exterior surfaces matched: {surf_assigned}")
-        if not dry_run and surf_assigned > 0 and hasattr(model, "rebuild_adjacencies"):
-            model.rebuild_adjacencies()
+        if has_auto_id_mismatch and not apply_facade_to_all_rooms:
+            print("  [SKIP] Cross-revision CSV conflict detected; skipping facade construction writes.")
+        else:
+            facade_rooms = rooms if apply_facade_to_all_rooms else matched_bodies
+            non_wall_tokens = ("roof", "floor", "ground", "ceiling", "slab", "door", "partition", "internal", "int_")
+            for body in facade_rooms:
+                for surf in (body.get_surfaces() or []):
+                    props = surf.get_properties() if hasattr(surf, "get_properties") else {}
+                    stype = str(props.get("type", getattr(surf, "type", ""))).strip().lower()
+                    is_ext = ("ext" in stype or bool(props.get("is_external", False))) and not any(
+                        tok in stype for tok in ("internal", "int_", "partition")
+                    )
+                    if not is_ext:
+                        continue
+                    is_glz = any(k in stype for k in ("glaz", "win")) and not any(
+                        tok in stype for tok in ("roof", "floor", "ground", "ceiling", "slab", "door")
+                    )
+                    is_wall = ("wall" in stype) and not any(tok in stype for tok in non_wall_tokens) and not is_glz
+                    if not is_glz and not is_wall:
+                        continue
+                    ori_deg = props.get("orientation", getattr(surf, "orientation", None))
+                    if ori_deg is None:
+                        continue
+                    card = _cardinal_from_deg(float(ori_deg))
+                    target_name = _lookup_dir(gmap if is_glz else wmap, card)
+                    if not target_name:
+                        continue
+                    cobj = cdb_map.get(target_name, target_name)
+                    if not dry_run:
+                        body.assign_construction(cobj, surf)
+                    surf_assigned += 1
+            print(f"  Exterior wall/glazing surfaces matched: {surf_assigned}")
+            if not dry_run and surf_assigned > 0 and hasattr(model, "rebuild_adjacencies"):
+                model.rebuild_adjacencies()
 
     print(f"\nFinished (DRY_RUN={dry_run}).")
     return {

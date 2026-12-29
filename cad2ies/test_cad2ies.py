@@ -273,7 +273,21 @@ def test_5_slanted_wall_two_floor():
     manifest = _json.loads((reuse_out / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "FAILED_OVERLAP" and manifest.get("archived_previous_dir")
     assert (reuse_out / manifest["archived_previous_dir"] / "reuse.gem").exists(), "Old GEM should stay archived for inspection"
-    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap block & stale isolation (#11) verified")
+
+    # 5d: Reused explicit --out folder (#11 follow-up): 0-room DXF must publish UNDERLAY_ONLY and archive stale GEM
+    reuse_out2 = d / "res_reuse_empty"
+    shutil.copyfile(dxf_ok, reuse_dxf)
+    _run([str(reuse_dxf), "--out", str(reuse_out2), "--height", "3.0,3.0"])
+    assert (reuse_out2 / "reuse.gem").exists()
+    doc_empty = ezdxf.new("R2010")
+    doc_empty.header["$INSUNITS"] = 4
+    doc_empty.modelspace().add_line((0, 0), (6000, 0), dxfattribs={"layer": "WALL"})
+    doc_empty.saveas(reuse_dxf)
+    _run([str(reuse_dxf), "--out", str(reuse_out2), "--height", "3.0,3.0"])
+    assert not (reuse_out2 / "reuse.gem").exists(), "Stale GEM must be archived when 0 rooms extracted (#11)!"
+    manifest2 = _json.loads((reuse_out2 / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest2["status"] == "UNDERLAY_ONLY" and not manifest2["published_files"] and manifest2.get("archived_previous_dir")
+    print(f"OK T5: positive 30 deg wing ({f1_area:.1f} m2/floor, 4 solid) + overlap/underlay-only stale isolation (#11) verified")
 
 
 def test_6_split_core():
@@ -678,10 +692,11 @@ def test_12_iesve_apply_params_mock():
         encoding="utf-8-sig",
     )
     calls["group_assigns"].clear()
+    calls["const_assigns"].clear()
     proj5 = FakeProject(FakeModel([
-        FakeBody("RM000001", "仓库", []),
-        FakeBody("RM000002", "会议室", []),
-        FakeBody("RM000003", "办公室", []),
+        FakeBody("RM000001", "仓库", [FakeSurf("external wall", 180.0), FakeSurf("external roof", 180.0)]),
+        FakeBody("RM000002", "会议室", [FakeSurf("external wall", 180.0), FakeSurf("external roof", 180.0)]),
+        FakeBody("RM000003", "办公室", [FakeSurf("external wall", 180.0), FakeSurf("external roof", 180.0)]),
     ]))
     fake_iesve5 = types.SimpleNamespace(
         VEBody_type=types.SimpleNamespace(room="room"),
@@ -689,11 +704,17 @@ def test_12_iesve_apply_params_mock():
         RoomGroups=FakeRoomGroups,
         VECdbDatabase=FakeCdb,
     )
-    s_old = iap.apply_params(params_csv=str(old_csv), dry_run=False, template_map={}, iesve_mod=fake_iesve5)
+    s_old = iap.apply_params(
+        params_csv=str(old_csv), dry_run=False, template_map={},
+        wall_constructions={"*": "WALL_ALL"}, iesve_mod=fake_iesve5,
+    )
     assert s_old["matched_rooms"] == 0 and s_old["ambiguous_rooms"] == 3 and not calls["group_assigns"], (
         f"Cross-revision shifted RM IDs must not write any groups (#13): {s_old}, assigns={calls['group_assigns']}"
     )
-    # Same-revision duplicate names with matching RM IDs still match cleanly!
+    assert s_old["facade_surfaces"] == 0 and not calls["const_assigns"], (
+        f"Cross-revision conflict must not write facade constructions (#13): {s_old}, consts={calls['const_assigns']}"
+    )
+    # Same-revision duplicate names with matching RM IDs bind walls cleanly and NEVER assign wall to external roof!
     same_rev_csv = d / "same_rev.csv"
     same_rev_csv.write_text(
         "floor,room_id,name,space_type,zone_id\n"
@@ -701,15 +722,25 @@ def test_12_iesve_apply_params_mock():
         "F1,RM000002,会议室,Conference/meeting,Z2\n",
         encoding="utf-8-sig",
     )
-    proj6 = FakeProject(FakeModel([FakeBody("RM000001", "会议室", []), FakeBody("RM000002", "会议室", [])]))
+    calls["const_assigns"].clear()
+    proj6 = FakeProject(FakeModel([
+        FakeBody("RM000001", "会议室", [FakeSurf("external wall", 180.0), FakeSurf("external roof", 180.0), FakeSurf("ground floor", 180.0)]),
+        FakeBody("RM000002", "会议室", [FakeSurf("external wall", 0.0), FakeSurf("internal wall", 0.0)]),
+    ]))
     fake_iesve6 = types.SimpleNamespace(
         VEBody_type=types.SimpleNamespace(room="room"),
         VEProject=types.SimpleNamespace(get_current_project=lambda: proj6),
         RoomGroups=FakeRoomGroups,
         VECdbDatabase=FakeCdb,
     )
-    s_same = iap.apply_params(params_csv=str(same_rev_csv), dry_run=True, template_map={}, iesve_mod=fake_iesve6)
+    s_same = iap.apply_params(
+        params_csv=str(same_rev_csv), dry_run=False, template_map={},
+        wall_constructions={"*": "WALL_ALL"}, iesve_mod=fake_iesve6,
+    )
     assert s_same["matched_rooms"] == 2 and s_same["ambiguous_rooms"] == 0, f"Same-rev matching IDs must bind (#13): {s_same}"
+    assert s_same["facade_surfaces"] == 2 and len(calls["const_assigns"]) == 2, (
+        f"Expected wall applied only to 2 external walls (skipping roof/floor/internal wall) (#13): {s_same}, {calls['const_assigns']}"
+    )
     print(f"OK T12: auto iesve_mapping.csv + mock iesve + duplicate/cross-rev guards (#13) verified")
 
 
@@ -803,6 +834,24 @@ def test_13_auto_3d_checklist_and_export_loads():
     rows18 = {r["room_id"]: r for r in csv.DictReader(Path(res18["out_csv"]).open(encoding="utf-8-sig"))}
     assert rows18["A"]["cooling_kw"] == "" and "READ_FAILED" in rows18["A"]["flags"] and "ZERO_COOLING" not in rows18["A"]["flags"], rows18["A"]
     assert float(rows18["B"]["cooling_kw"]) == 0.0 and "ZERO_COOLING" in rows18["B"]["flags"] and "READ_FAILED" not in rows18["B"]["flags"], rows18["B"]
+
+    # Regression #18 follow-up: when ALL rooms fail read, totals must be None (not 0.0); when all explicit 0, totals must be 0.0!
+    proj_all_fail = types.SimpleNamespace(models=[types.SimpleNamespace(get_bodies=lambda selectedOnly=False: [FakeBody("A", "Office A", 100.0)])])
+    ve_all_fail = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj_all_fail),
+        ResultsReader=types.SimpleNamespace(open=lambda p: FailZeroReader()),
+    )
+    res_af = iel.export_loads(str(d / "loads18_allfail.aps"), out_dir=str(d), iesve_mod=ve_all_fail)
+    assert res_af["valid_cool_rooms"] == 0 and res_af["total_cooling_kw"] is None and res_af["total_heating_kw"] is None, res_af
+    proj_all_zero = types.SimpleNamespace(models=[types.SimpleNamespace(get_bodies=lambda selectedOnly=False: [FakeBody("B", "Office B", 100.0)])])
+    ve_all_zero = types.SimpleNamespace(
+        VEBody_type=types.SimpleNamespace(room="room"),
+        VEProject=types.SimpleNamespace(get_current_project=lambda: proj_all_zero),
+        ResultsReader=types.SimpleNamespace(open=lambda p: FailZeroReader()),
+    )
+    res_az = iel.export_loads(str(d / "loads18_allzero.aps"), out_dir=str(d), iesve_mod=ve_all_zero)
+    assert res_az["valid_cool_rooms"] == 1 and res_az["total_cooling_kw"] == 0.0 and res_az["total_heating_kw"] == 0.0, res_az
     print(f"OK T13: 3D HTML + checklist + mock iesve_export_loads & #18 read-fail/unit guards verified")
 
 
