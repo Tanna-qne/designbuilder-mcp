@@ -1409,7 +1409,120 @@ def test_18_review_labels():
     assert mf_f["review_labels_count"] == 0, f"Expected 0 review items after covering 走道 (and ignoring IES_REVIEW) (#21): {mf_f}"
     fixed_rooms = list(csv.DictReader((out_fixed / "miss_corridor_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
     assert {r["name"] for r in fixed_rooms} == {"办公室", "走道"}, f"IES_REVIEW text must not leak into room names (#21): {fixed_rooms}"
-    print(f"OK T18: #21 UNCOVERED/MULTI_BOX/MULTI_LABEL + hole/edge tol + IES_REVIEW toggle/re-import verified")
+
+    # 18c: Multi-floor single DXF (#21 follow-up): layered IES_F1/IES_F2 text, prefixed common-layer text,
+    # and same-floor duplicate label alarm!
+    dxf_mf = d / "two_layered.dxf"
+    doc_mf = ezdxf.new("R2010")
+    doc_mf.header["$INSUNITS"] = 6
+    m_mf = doc_mf.modelspace()
+    for layer, name in [("IES_F1", "会议室"), ("IES_F2", "办公室")]:
+        doc_mf.layers.add(layer)
+        m_mf.add_lwpolyline([(0, 0), (6, 0), (6, 5), (0, 5)], close=True, dxfattribs={"layer": layer})
+        m_mf.add_text(name, height=0.3, dxfattribs={"layer": layer}).set_placement((3, 2))
+    doc_mf.saveas(dxf_mf)
+    out_mf = d / "res_mf"
+    assert cad2ies.main([str(dxf_mf), "--out", str(out_mf), "--height", "3.6,3.6"]) == 0
+    mf_res = json.loads((out_mf / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_res["review_labels_count"] == 0, f"Layered IES_F1/IES_F2 labels must not cross-floor alarm (#21): {mf_res}"
+
+    # Common-layer text with floor prefix ("1F 会议室", "2F 办公室") -> 0 alarms; adding extra F1 label -> 1 MULTI_LABEL
+    dxf_pf = d / "two_prefixed.dxf"
+    doc_pf = ezdxf.new("R2010")
+    doc_pf.header["$INSUNITS"] = 6
+    m_pf = doc_pf.modelspace()
+    doc_pf.layers.add("TEXT")
+    for layer, label in [("IES_F1", "1F 会议室"), ("IES_F2", "2F 办公室")]:
+        doc_pf.layers.add(layer)
+        m_pf.add_lwpolyline([(0, 0), (6, 0), (6, 5), (0, 5)], close=True, dxfattribs={"layer": layer})
+        m_pf.add_text(label, height=0.3, dxfattribs={"layer": "TEXT"}).set_placement((3, 2))
+    doc_pf.saveas(dxf_pf)
+    out_pf = d / "res_pf"
+    assert cad2ies.main([str(dxf_pf), "--out", str(out_pf), "--height", "3.6,3.6"]) == 0
+    assert json.loads((out_pf / "run_manifest.json").read_text(encoding="utf-8"))["review_labels_count"] == 0
+
+    m_pf.add_text("1F 茶水间", height=0.3, dxfattribs={"layer": "TEXT"}).set_placement((2, 3))
+    doc_pf.saveas(dxf_pf)
+    out_pf2 = d / "res_pf2"
+    assert cad2ies.main([str(dxf_pf), "--out", str(out_pf2), "--height", "3.6,3.6"]) == 0
+    mf_pf2 = json.loads((out_pf2 / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf_pf2["review_labels_count"] == 1
+    pf2_rows = list(csv.DictReader((out_pf2 / mf_pf2["review_labels_csv"]).open(encoding="utf-8-sig")))
+    assert pf2_rows[0]["floor"] == "F1" and pf2_rows[0]["status"] == "MULTI_LABEL", pf2_rows
+
+    print(f"OK T18: #21 UNCOVERED/MULTI_BOX/MULTI_LABEL + layered/prefixed multi-floor + IES_REVIEW verified")
+
+
+def test_19_edit_dxf_roundtrip_consistency():
+    print("\n=== TEST 19: #23 _edit_rooms.dxf round-trip adjacency/area consistency & rename-only zero drift ===")
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+
+    d = OUT / "t19"
+    d.mkdir(parents=True, exist_ok=True)
+    # Two adjacent rooms separated by a 200mm interior partition wall (drawn on WALL layer for Mode B)
+    dxf = d / "two_adj.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("WALL")
+    doc.layers.add("TEXT")
+    msp = doc.modelspace()
+    _add_rect(msp, 0, 0, 5000, 4000, "WALL")
+    _add_rect(msp, 5200, 0, 5000, 4000, "WALL")
+    _add_text(msp, "办公室A", 2500, 2000, "TEXT")
+    _add_text(msp, "会议室B", 7700, 2000, "TEXT")
+    doc.saveas(dxf)
+
+    out1 = d / "run1"
+    assert cad2ies.main([str(dxf), "--mode", "walls", "--height", "3.6", "--out", str(out1)]) == 0
+    rows1 = list(csv.DictReader((out1 / "two_adj_rooms.csv").open(encoding="utf-8-sig")))
+    assert len(rows1) == 2
+    assert all(float(r["shared_wall_m2"]) > 10.0 and r["adjacent_room_ids"].strip() for r in rows1), f"Run1 expected paired wall: {rows1}"
+
+    # Unmodified round-trip of _edit_rooms.dxf must match area, ext wall, shared wall, height, and adjacencies!
+    edit_dxf = out1 / "two_adj_edit_rooms.dxf"
+    out2 = d / "run2"
+    assert cad2ies.main([str(edit_dxf), "--out", str(out2)]) == 0
+    rows2 = list(csv.DictReader((out2 / "two_adj_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+    assert len(rows2) == 2
+    for r1, r2 in zip(rows1, rows2):
+        assert r1["name"] == r2["name"]
+        assert abs(float(r1["area_m2"]) - float(r2["area_m2"])) < 0.02, (r1, r2)
+        assert abs(float(r1["height_m"]) - float(r2["height_m"])) < 0.01, (r1, r2)
+        assert abs(float(r1["exterior_wall_m2"]) - float(r2["exterior_wall_m2"])) < 0.05, (r1, r2)
+        assert abs(float(r1["shared_wall_m2"]) - float(r2["shared_wall_m2"])) < 0.05, (r1, r2)
+        assert r1["adjacent_room_ids"] == r2["adjacent_room_ids"], (r1, r2)
+
+    # Rename-only test: changing a room label must produce ZERO geometry drift!
+    edoc = ezdxf.readfile(edit_dxf)
+    for e in edoc.modelspace():
+        if e.dxftype() == "TEXT" and e.dxf.text == "会议室B":
+            e.dxf.text = "大会议室B"
+    rename_dxf = d / "two_adj_renamed_edit_rooms.dxf"
+    edoc.saveas(rename_dxf)
+    out3 = d / "run3"
+    assert cad2ies.main([str(rename_dxf), "--out", str(out3)]) == 0
+    rows3 = list(csv.DictReader((out3 / "two_adj_renamed_edit_rooms_rooms.csv").open(encoding="utf-8-sig")))
+    assert [r["name"] for r in rows3] == ["办公室A", "大会议室B"]
+    for r1, r3 in zip(rows1, rows3):
+        assert abs(float(r1["area_m2"]) - float(r3["area_m2"])) < 0.02, (r1, r3)
+        assert abs(float(r1["exterior_wall_m2"]) - float(r3["exterior_wall_m2"])) < 0.05, (r1, r3)
+        assert abs(float(r1["shared_wall_m2"]) - float(r3["shared_wall_m2"])) < 0.05, (r1, r3)
+
+    # Human-added boundary test: a newly drawn room with an intentional 180mm gap must NOT be auto-shifted!
+    edoc2 = ezdxf.readfile(edit_dxf)
+    edoc2.modelspace().add_lwpolyline([(10.38, 0.0), (13.38, 0.0), (13.38, 4.0), (10.38, 4.0)], close=True, dxfattribs={"layer": "IES_ROOMS"})
+    edoc2.modelspace().add_text("手画仓库", height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"}).set_placement((11.8, 2.0))
+    manual_dxf = d / "two_adj_manual_edit_rooms.dxf"
+    edoc2.saveas(manual_dxf)
+    out4 = d / "run4"
+    assert cad2ies.main([str(manual_dxf), "--out", str(out4)]) == 0
+    rows4 = {r["name"]: r for r in csv.DictReader((out4 / "two_adj_manual_edit_rooms_rooms.csv").open(encoding="utf-8-sig"))}
+    # Human-drawn 3m x 4m = 12.0 m2 room must stay 12.0 m2 (NOT expanded to 12.36 m2 by secondary snap!)
+    assert abs(float(rows4["手画仓库"]["area_m2"]) - 12.0) < 0.05, f"Human-drawn frame was unexpectedly snapped (#23): {rows4['手画仓库']}"
+    # Meanwhile the two untouched auto rooms STILL keep their paired interior partition wall!
+    assert float(rows4["办公室A"]["shared_wall_m2"]) > 10.0 and float(rows4["会议室B"]["shared_wall_m2"]) > 10.0, rows4
+    print("OK T19: #23 _edit_rooms.dxf round-trip parity + rename-only zero drift + manual-frame preservation verified")
 
 
 if __name__ == "__main__":
@@ -1434,4 +1547,5 @@ if __name__ == "__main__":
     test_16_baseline_vs_proposed_compare()
     test_17_desensitized_error_log()
     test_18_review_labels()
+    test_19_edit_dxf_roundtrip_consistency()
     print("\nALL TESTS PASSED")

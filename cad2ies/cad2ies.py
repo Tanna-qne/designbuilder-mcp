@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -83,6 +84,7 @@ class RoomPoly:
     room_id: str = ""
     origin_x_m: float = 0.0
     origin_y_m: float = 0.0
+    auto_frame: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
@@ -637,10 +639,31 @@ def _match_storey(polys, names, previous, tolerance):
     return [changes.get(i,p) for i,p in enumerate(polys)]
 
 
-def _join_partitions(polys, limit):
-    """Grow opposing faces to a shared centre, including oblique/partial segments."""
+def _ring_sig(coords) -> tuple:
+    pts = [(round(float(x), 4), round(float(y), 4)) for x, y in list(coords)[:-1]]
+    if not pts:
+        return ()
+    min_i = min(range(len(pts)), key=lambda i: pts[i])
+    return tuple(pts[min_i:] + pts[:min_i])
+
+
+def _poly_sig(poly: Polygon) -> str:
+    """Canonical 0.1 mm rounded geometry hash to detect unmodified auto frames across DXF round-trips."""
+    p = orient(poly)
+    ext = _ring_sig(p.exterior.coords)
+    ints = tuple(sorted(_ring_sig(r.coords) for r in p.interiors))
+    return hashlib.sha1(repr((ext, ints)).encode("utf-8")).hexdigest()[:16]
+
+
+def _join_partitions(polys, limit, fixed_indices=()):
+    """Grow opposing faces to a shared centre, including oblique/partial segments.
+
+    Rooms in `fixed_indices` (human-edited or human-drawn frames) are kept intact while
+    still acting as collision obstacles so unmodified auto frames never intrude into them.
+    """
     if limit <= 0 or len(polys) < 2:
         return polys
+    fixed = set(fixed_indices)
     tree = STRtree(polys)
     result = list(polys)
 
@@ -657,8 +680,10 @@ def _join_partitions(polys, limit):
     sides = [list(edges(p)) for p in polys]
     candidates = []
     for i, poly in enumerate(polys):
+        if i in fixed:
+            continue
         for j in sorted(tree.query(poly, predicate="dwithin", distance=limit)):
-            if j <= i:
+            if j <= i or j in fixed:
                 continue
             for a, u, length in sides[i]:
                 for b, v, size in sides[j]:
@@ -714,6 +739,8 @@ def _join_partitions(polys, limit):
     result = [set_precision(set_precision(p,.000001),0) for p in result]
     points = MultiPoint([v for p in result for v in list(p.exterior.coords)[:-1]])
     for i, p in enumerate(result):
+        if i in fixed:
+            continue
         cut = snap(p, points, .000002)
         if cut.is_valid and cut.minimum_clearance > .005 and cut.symmetric_difference(p).area < .00002:
             result[i] = cut
@@ -742,6 +769,31 @@ def _pick_room_name(poly_draw: Polygon, labels: Sequence[Tuple[str, Point]], buf
     return (" / ".join(uniq) if uniq else fallback), uniq
 
 
+def _split_labels_by_floor(
+    entities: Sequence,
+    label_keys: Sequence[str],
+    floor_indices: Sequence[int],
+) -> dict[int, List[Tuple[str, Point]]]:
+    """Assign DXF room labels to floors using IES_F<n> layer first, then text floor prefix (shared by Mode A and #21 audit)."""
+    text_by_floor: dict[Optional[int], List] = defaultdict(list)
+    for e in entities:
+        if e.dxftype() in ("TEXT", "MTEXT"):
+            layer = e.dxf.layer
+            level = _parse_floor_layer(layer) if layer.upper().startswith("IES") else None
+            text_by_floor[level].append(e)
+    common = _collect_labels(text_by_floor[None], label_keys)
+    out: dict[int, List[Tuple[str, Point]]] = {}
+    for fi in floor_indices:
+        combined = common + _collect_labels(text_by_floor[fi], label_keys)
+        fl_labels: List[Tuple[str, Point]] = []
+        for word, pt in combined:
+            match = re.match(r"^(?:F(\d+)|(\d+)F|(\d+)层)(?:\s|[-_])", word, re.I)
+            if not match or int(next(g for g in match.groups() if g)) == fi:
+                fl_labels.append((word, pt))
+        out[fi] = fl_labels
+    return out
+
+
 def _extract_mode_a(
     entities: List,
     room_keys: Sequence[str],
@@ -756,6 +808,7 @@ def _extract_mode_a(
     floor_groups: dict[int, List[Polygon]] = {}
     voids = []
     draft_names = {}
+    auto_sigs: dict[Polygon, str] = {}
     for e in entities:
         layer = e.dxf.layer
         if layer.upper() == "IES_VOID":
@@ -776,33 +829,31 @@ def _extract_mode_a(
                     for code, value in e.get_xdata("CAD2IES"):
                         if code == 1000 and re.fullmatch(r"Room_\d+", value):
                             draft_names[poly] = value
+                        elif code == 1000 and value.startswith("AUTO:"):
+                            auto_sigs[poly] = value[5:]
 
     if not floor_groups:
         return []
 
-    text_by_floor = defaultdict(list)
-    for e in entities:
-        if e.dxftype() in ("TEXT","MTEXT"):
-            layer = e.dxf.layer
-            level = _parse_floor_layer(layer) if layer.upper().startswith("IES") else None
-            text_by_floor[level].append(e)
-    common = _collect_labels(text_by_floor[None],label_keys)
+    labels_map = _split_labels_by_floor(entities, label_keys, sorted(floor_groups))
     results: List[RoomPoly] = []
     for fidx in sorted(floor_groups):
-        labels = common + _collect_labels(text_by_floor[fidx],label_keys)
-        raw_polys = floor_groups[fidx]
+        floor_labels = labels_map.get(fidx, [])
+        raw_polys = list(floor_groups[fidx])
+        # Track original auto signature per polygon before void subtraction
+        poly_sig_map = {p: auto_sigs.get(p, "") for p in raw_polys}
         # A closed DXF polyline cannot itself encode an inner ring.
         for hole in voids:
             parents = [i for i,p in enumerate(raw_polys)
                        if p.area > hole.area and p.contains(hole) and p.boundary.disjoint(hole)]
             if parents:
                 i = min(parents, key=lambda j: raw_polys[j].area)
-                raw_polys[i] = raw_polys[i].difference(hole)
-        floor_labels = []
-        for word, pt in labels:
-            match = re.match(r'^(?:F(\d+)|(\d+)F|(\d+)层)(?:\s|[-_])',word,re.I)
-            if not match or int(next(g for g in match.groups() if g)) == fidx:
-                floor_labels.append((word,pt))
+                old_p = raw_polys[i]
+                new_p = old_p.difference(hole)
+                raw_polys[i] = new_p
+                if old_p in draft_names:
+                    draft_names[new_p] = draft_names[old_p]
+                poly_sig_map[new_p] = poly_sig_map.get(old_p, "")
         # sort deterministically: top-to-bottom, left-to-right
         raw_polys = sorted(raw_polys, key=lambda p: (-p.centroid.y, p.centroid.x))
         polys_m = [_scale_poly(p, scale) for p in raw_polys]
@@ -813,6 +864,8 @@ def _extract_mode_a(
         for i, (pd, pm, ra) in enumerate(zip(raw_polys, snapped_m, raw_areas), start=1):
             fallback = draft_names.get(pd, f"Room_{i}")
             name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback)
+            saved_sig = poly_sig_map.get(pd, "")
+            is_unmodified_auto = bool(saved_sig and isinstance(pm, Polygon) and _poly_sig(pm) == saved_sig)
             results.append(
                 RoomPoly(
                     floor=f"F{fidx}",
@@ -822,6 +875,7 @@ def _extract_mode_a(
                     labels=hits,
                     polygon_m=pm,
                     raw_area_m2=ra,
+                    auto_frame=is_unmodified_auto,
                 )
             )
     return results
@@ -1003,8 +1057,9 @@ def _write_editable(
     height_m: float,
     symbols=(),
     review_items: Sequence[dict] = (),
+    snap_wall_mm: float = 0.0,
 ) -> Path:
-    """Add independently editable, already-snapped contours to a copy in metres."""
+    """Add independently editable room frames in metres, preserving original wall gaps and round-trip snap metadata."""
     path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
     # An explicit --out may point back at an earlier hand-edited draft.
     if path.exists():
@@ -1012,6 +1067,7 @@ def _write_editable(
     doc = ezdxf.readfile(underlay)
     msp = doc.modelspace()
     doc.ezdxf_metadata()["CAD2IES_HEIGHT_M"] = str(height_m)
+    doc.ezdxf_metadata()["CAD2IES_SNAP_WALL_MM"] = f"{snap_wall_mm:g}"
     doc.layers.get("01_WALLS").color = 8
     doc.layers.get("02_OPENINGS").color = 4
     doc.layers.get("03_ROOM_NAMES").color = 2
@@ -1029,9 +1085,13 @@ def _write_editable(
         poly = room.polygon_m
         frame = msp.add_lwpolyline(list(poly.exterior.coords)[:-1], close=True,
                                    dxfattribs={"layer": "IES_ROOMS"})
+        # Tag unmodified auto frames with their geometry hash so round-trip reuses the same
+        # centerline joining rule without distorting human-edited boundaries (#23).
+        xdata = [(1000, f"AUTO:{_poly_sig(poly)}")]
         # Keep unnamed rooms stable after reordering. Text added by the user wins.
         if not room.labels:
-            frame.set_xdata("CAD2IES", [(1000, room.name)])
+            xdata.append((1000, room.name))
+        frame.set_xdata("CAD2IES", xdata)
         for ring in poly.interiors:
             if "IES_VOID" not in doc.layers:
                 doc.layers.add("IES_VOID", color=6)
@@ -1919,6 +1979,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     clean_files: List[Path] = []
     failed_inputs: List[dict] = []
     labels_by_floor: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
+    saved_snap_by_floor: dict[int, float] = {}
     used_modes: List[str] = []
     notes: List[str] = []
     stack = []
@@ -1937,6 +1998,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             failed_inputs.append({"input": dxf_path.name, "reason": "read_error", "error_type": type(ex).__name__})
             continue
         saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
+        saved_snap_raw = doc.ezdxf_metadata().get("CAD2IES_SNAP_WALL_MM", "")
         editing = bool(saved_height) or ("_edit_rooms" in dxf_path.stem.lower() and "IES_ROOMS" in doc.layers)
         if heights is None:
             try:
@@ -2059,24 +2121,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 rp.conditioned = False
             all_rooms.append(rp)
 
-        # Record valid room labels in the exact same meter coordinate system as room.polygon_m
-        labels_m = [
-            (word, Point(pt.x * scale - shared_origin[0], pt.y * scale - shared_origin[1]))
-            for word, pt in labels
-        ]
+        # Record valid room labels in the exact same meter coordinate system as room.polygon_m,
+        # sharing the exact same IES_F<n> layer + text-prefix floor assignment as _extract_mode_a (#21).
         dxf_floors = sorted({r.floor_idx for r in all_rooms[start:]}) or [fidx]
-        cur_labels_by_fl: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
-        for word, pt_m in labels_m:
-            if len(dxf_floors) == 1:
-                cur_labels_by_fl[dxf_floors[0]].append((word, pt_m))
-            else:
-                m_fl = re.match(r"^(?:F(\d+)|(\d+)F|(\d+)层)(?:\s|[-_])", word, re.I)
-                tagged = int(next(g for g in m_fl.groups() if g)) if m_fl else None
-                if tagged is not None and tagged in dxf_floors:
-                    cur_labels_by_fl[tagged].append((word, pt_m))
-                else:
+        if editing and saved_snap_raw:
+            try:
+                saved_snap_val = float(saved_snap_raw)
+                if saved_snap_val > 0:
                     for dfi in dxf_floors:
-                        cur_labels_by_fl[dfi].append((word, pt_m))
+                        saved_snap_by_floor[dfi] = saved_snap_val
+            except ValueError:
+                pass
+        kept_pts = {(word, round(pt.x, 6), round(pt.y, 6)) for word, pt in labels}
+        raw_split = _split_labels_by_floor(entities, label_keys, dxf_floors)
+        cur_labels_by_fl: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
+        for dfi, fl_lbls in raw_split.items():
+            for word, pt in fl_lbls:
+                if (word, round(pt.x, 6), round(pt.y, 6)) not in kept_pts:
+                    continue
+                pt_m = Point(pt.x * scale - shared_origin[0], pt.y * scale - shared_origin[1])
+                cur_labels_by_fl[dfi].append((word, pt_m))
         for dfi, lbls in cur_labels_by_fl.items():
             labels_by_floor[dfi].extend(lbls)
 
@@ -2085,9 +2149,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 draft_review = _audit_room_labels(
                     all_rooms[start:], cur_labels_by_fl, skip_outdoor_re=a.outdoor or "",
                 )
+                model_snap_mm = a.snap_wall_mm if a.snap_wall_mm is not None else 250.0
                 draft = _write_editable(
                     underlay_path, all_rooms[start:], cur_height, local_symbols,
-                    review_items=draft_review,
+                    review_items=draft_review, snap_wall_mm=model_snap_mm,
                 )
                 rev_msg = f"，红圈待复核 {len(draft_review)} 处（IES_REVIEW 层可开关）" if draft_review else ""
                 print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框{rev_msg}")
@@ -2193,29 +2258,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rp.z_m = _floor_z(heights or [3.0], pos)
 
     # Keep editable outlines as drawn. Centre lines belong to the model only.
-    # Opposite points on a 5 mm extraction grid can drift apart by 5*sqrt(2) mm.
+    # For round-tripped _edit_rooms.dxf (#23): unmodified auto frames reuse the saved
+    # centerline snap gap so interior partitions stay paired, while human-edited/added
+    # frames stay fixed and are never double-snapped.
     gap = (a.snap_wall_mm if a.snap_wall_mm is not None else (258 if stack else 250)) / 1000
     reference = joined = None
-    if gap > 0 and (stack or not editing or a.snap_wall_mm is not None):
-        for fi in floor_indices:
-            group = [r for r in all_rooms if r.floor_idx == fi]
-            names = [r.name for r in group]
-            tol = min(.13, gap) if stack else 0
-            try:
-                # The 5 mm extraction grid must not round new diagonal intersections.
-                # A saved/reopened DXF already has floating precision.
-                frames = _match_storey([set_precision(r.polygon_m, 0) for r in group],
-                                        names, reference, tol)
-                shapes = _join_partitions(frames, gap)
-                shapes = _match_storey(shapes, names, joined, tol)
-                if sum(p.area for p in shapes) - unary_union(shapes).area > 1e-6:
-                    raise ValueError("共墙修正产生重叠，跳过本层修正。")
-                reference, joined = (frames,names), (shapes,names)
-                for room, shape in zip(group, shapes):
-                    room.polygon_m = shape
-            except (ValueError, GEOSException) as exc:
-                reference = joined = None
-                print(f"[提示] {_level_name(fi)} 保留原框。{exc}")
+    for fi in floor_indices:
+        group = [r for r in all_rooms if r.floor_idx == fi]
+        if a.snap_wall_mm is not None:
+            fl_gap = a.snap_wall_mm / 1000.0
+            fixed_idx: set[int] = set()
+        elif stack:
+            fl_gap = 0.258
+            fixed_idx = set()
+        elif not editing:
+            fl_gap = gap
+            fixed_idx = set()
+        else:
+            fl_gap = saved_snap_by_floor.get(fi, 0.0) / 1000.0
+            fixed_idx = {i for i, r in enumerate(group) if not r.auto_frame}
+        if fl_gap <= 0:
+            reference = joined = None
+            continue
+        names = [r.name for r in group]
+        tol = min(.13, fl_gap) if stack else 0
+        try:
+            # The 5 mm extraction grid must not round new diagonal intersections.
+            # A saved/reopened DXF already has floating precision.
+            frames = _match_storey([set_precision(r.polygon_m, 0) for r in group],
+                                    names, reference, tol)
+            shapes = _join_partitions(frames, fl_gap, fixed_indices=fixed_idx)
+            shapes = _match_storey(shapes, names, joined, tol)
+            if sum(p.area for p in shapes) - unary_union(shapes).area > 1e-6:
+                raise ValueError("共墙修正产生重叠，跳过本层修正。")
+            reference, joined = (frames,names), (shapes,names)
+            for room, shape in zip(group, shapes):
+                room.polygon_m = shape
+        except (ValueError, GEOSException) as exc:
+            reference = joined = None
+            print(f"[提示] {_level_name(fi)} 保留原框。{exc}")
 
     if a.split_core:
         before_n = len(all_rooms)
