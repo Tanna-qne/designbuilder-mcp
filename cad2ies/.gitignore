@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 tables/custom_keywords.csv
 tools/
+error_reports/

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import os
 import re
 import shutil
 import subprocess
@@ -1172,9 +1173,59 @@ def test_16_baseline_vs_proposed_compare():
     print(f"OK T16: Baseline 200k -> Proposed 155k (22.5%), BarChart & CSV/APS/edge guards (#15) verified")
 
 
+def test_17_desensitized_error_log():
+    print("\n=== TEST 17: error_log.py auto-desensitized crash & daily summary ===")
+    sys.path.insert(0, str(HERE))
+    import error_log
+
+    d = OUT / "t17"
+    rdir = d / "reports"
+    d.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: successful run must NOT create any error report
+    rc_ok = error_log.run_with_logging("cad2ies", lambda: 0, argv=["secret.dxf"], report_dir=rdir)
+    assert rc_ok == 0 and not (rdir / "LATEST_ERROR.txt").exists(), "Success must not emit error report!"
+
+    # Case 2: crash with sensitive client path, filename, and project name must be fully redacted!
+    secret_args = [
+        r"C:\Users\alice\Clients\秘密甲方大厦\1F_机密平面.dxf",
+        "--height", "3.6",
+        "--wwr", "S:0.4",
+        "--project", "迪索某保密项目A",
+        "--out", r"C:\Users\alice\Clients\秘密甲方大厦\输出",
+    ]
+    def _boom():
+        raise FileNotFoundError(r"No such file: 'C:\Users\alice\Clients\秘密甲方大厦\1F_机密平面.dxf' (bare: 绝密图纸.dwg)")
+
+    rc_err = error_log.run_with_logging("cad2ies", _boom, argv=secret_args, report_dir=rdir)
+    assert rc_err == 1
+    latest = rdir / "LATEST_ERROR.txt"
+    assert latest.exists()
+    txt = latest.read_text(encoding="utf-8")
+    for forbidden in ("alice", "秘密甲方大厦", "1F_机密平面", "迪索某保密项目A", "绝密图纸"):
+        assert forbidden not in txt, f"Sensitive client text leaked into error report: {forbidden!r}\n{txt}"
+    assert "--height 3.6" in txt and "--wwr S:0.4" in txt, f"Safe flags should be kept:\n{txt}"
+    assert "<INPUT_1.dxf>" in txt and "FileNotFoundError" in txt and "Python=" in txt, txt
+    assert len(txt.splitlines()) <= 30, f"Report should fit cleanly in one phone screen:\n{txt}"
+
+    # Case 3: non-zero exit (e.g. overlap exit code 2) also logs without mutating exit code
+    rc_nz = error_log.run_with_logging("cad2ies", lambda: 2, argv=[r"D:\Work\客户B.dxf"], report_dir=rdir)
+    assert rc_nz == 2
+    txt2 = latest.read_text(encoding="utf-8")
+    assert "ExitCode: 2" in txt2 and "客户B" not in txt2
+
+    # Case 4: daily summary bundles both reports into one compact file
+    sum_path, cnt = error_log.bundle_daily_summary(report_dir=rdir)
+    assert cnt == 2 and sum_path.exists()
+    sum_txt = sum_path.read_text(encoding="utf-8")
+    assert "秘密甲方大厦" not in sum_txt and "客户B" not in sum_txt
+    print(f"OK T17: desensitized error reports ({len(txt.splitlines())} lines) + daily summary ({cnt} items) verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
+    os.environ["CAD2IES_ERROR_DIR"] = str(OUT / "_error_reports")
     test_1_mode_a_chinese_office()
     test_2_mode_a_two_floor()
     test_3_mode_b_real_dxf()
@@ -1191,4 +1242,5 @@ if __name__ == "__main__":
     test_14_company_keyword_learning()
     test_15_project_hub_auto_match_and_diff()
     test_16_baseline_vs_proposed_compare()
+    test_17_desensitized_error_log()
     print("\nALL TESTS PASSED")

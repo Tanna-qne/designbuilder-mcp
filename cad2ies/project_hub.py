@@ -711,4 +711,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        import error_log
+        raise SystemExit(error_log.run_with_logging("project_hub", main))
+    except ImportError:
+        raise SystemExit(main())

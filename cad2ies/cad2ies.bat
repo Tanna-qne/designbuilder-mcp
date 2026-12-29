@@ -10,7 +10,11 @@ if not exist "%PY%" (
 )
 "%PY%" "%~dp0cad2ies.py" --desktop %*
 if errorlevel 1 (
+    echo.
     echo CAD conversion incomplete.
+    if exist "%~dp0error_reports\LATEST_ERROR.txt" (
+        echo Safe desensitized report saved to: "%~dp0error_reports\LATEST_ERROR.txt"
+    )
     pause
     exit /b 1
 )

@@ -418,4 +418,8 @@ def apply_params(
 
 
 if __name__ == "__main__":
-    apply_params()
+    try:
+        import error_log
+        raise SystemExit(error_log.run_with_logging("iesve_apply_params", apply_params))
+    except ImportError:
+        apply_params()
