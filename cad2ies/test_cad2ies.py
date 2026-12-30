@@ -1782,17 +1782,19 @@ def test_22_workbench_multi_candidate_and_boundary_review():
     assert not st["boundary_review_items"][0]["batch_eligible"]
     assert st["exported_total_area_m2"] is not None and st["exported_total_area_m2"] > st["edit_total_area_m2"]
 
-    # 3. Re-open saved rev_001 -> boundary_verified=False MUST persist; then mark verified -> persists on rev_002!
+    # 3. Re-open saved rev_001 -> boundary_verified=False MUST persist; then mark verified -> human verified persists
+    #    while objective_risks (divergence / zero-adjacency) STAY attached so half-corridor is NOT auto-batch-eligible (#28)!
     rev1_dxf = Path(conf["export"]["edit_dxf"])
     sess_reopen = rw.WorkbenchSession(rev1_dxf)
     st_re = sess_reopen.get_state()
     assert len(st_re["boundary_review_items"]) == 1 and st_re["boundary_review_items"][0]["label"] == "走道"
     corr_idx = st_re["boundary_review_items"][0]["room_index"]
     vres = sess_reopen.set_boundary_verified(corr_idx, True, run_export=False)
-    assert vres["status"] == "OK" and vres["boundary_verified"] and vres["batch_eligible"]
+    assert vres["status"] == "OK" and vres["boundary_verified"] and not vres["batch_eligible"] and vres["objective_risks"], vres
     rev2_dxf = Path(vres["export"]["edit_dxf"])
     sess_reopen2 = rw.WorkbenchSession(rev2_dxf)
-    assert len(sess_reopen2.get_state()["boundary_review_items"]) == 0, "Verified state must persist across reopen (#28)"
+    bvi2 = sess_reopen2.get_state()["boundary_review_items"]
+    assert len(bvi2) == 1 and bvi2[0]["status"] == "VERIFIED_WITH_RISKS" and bvi2[0]["boundary_verified"] and not bvi2[0]["batch_eligible"], bvi2
 
     # 4. If corridor contour is altered externally, BV:<sig> mismatches -> automatically resets to unverified!
     edoc = ezdxf.readfile(rev2_dxf)
@@ -1936,6 +1938,54 @@ def test_23_multifloor_cross_floor_batch_sync():
         exp_csv = next(Path(mwb.sessions[fl].last_export["export_dir"]).glob("*_rooms.csv"))
         diff = project_hub.diff_revisions(init_csv_map[fl], exp_csv)
         assert diff["counts"] == {"UNCHANGED": 27}, f"{fl} undo did not restore parity: {diff}"
+
+    # 6b. #29 regression: interleaved single-floor edit after batch sync MUST reject undo_batch (never undo user's edit!)
+    b_res2 = mwb.apply_cross_floor_sync("4F", idx_4f_corr, ["5F", "6F"], run_export=True)
+    assert b_res2["status"] == "OK" and len(mwb.sessions["5F"].rooms) == 28 and len(mwb.sessions["6F"].rooms) == 28
+    bath_idx = next(i for i, r in enumerate(mwb.sessions["5F"].rooms) if "卫生间" in r.name)
+    assert mwb.sessions["5F"].delete_room(bath_idx, run_export=True)["status"] == "OK"
+    assert len(mwb.sessions["5F"].rooms) == 27
+    v5_before, v6_before, bh_before = mwb.sessions["5F"].version, mwb.sessions["6F"].version, len(mwb.batch_history)
+    bad_u1 = mwb.undo_batch(run_export=True)
+    assert bad_u1["status"] == "BATCH_UNDO_CONFLICT" and any(c["floor"] == "5F" for c in bad_u1["conflict_floors"]), bad_u1
+    assert len(mwb.sessions["5F"].rooms) == 27 and len(mwb.sessions["6F"].rooms) == 28
+    assert mwb.sessions["5F"].version == v5_before and mwb.sessions["6F"].version == v6_before and len(mwb.batch_history) == bh_before
+
+    # 6c. #29 regression: individual floor undo -> still rejected; AND re-edit to SAME history depth -> STILL rejected by op_id!
+    assert mwb.sessions["5F"].undo(run_export=False)["status"] == "OK"  # undoes bathroom delete -> back to batch op
+    assert mwb.sessions["5F"].undo(run_export=False)["status"] == "OK"  # individually undoes batch op on 5F!
+    bad_u2 = mwb.undo_batch(run_export=False)
+    assert bad_u2["status"] == "BATCH_UNDO_CONFLICT" and any(c["floor"] == "5F" for c in bad_u2["conflict_floors"]), bad_u2
+    # Now do a different single-floor op on 5F so history depth matches post-batch depth, but op_id differs!
+    assert mwb.sessions["5F"].delete_room(0, run_export=False)["status"] == "OK"
+    bad_u3 = mwb.undo_batch(run_export=False)
+    assert bad_u3["status"] == "BATCH_UNDO_CONFLICT" and any(c["floor"] == "5F" for c in bad_u3["conflict_floors"]), bad_u3
+
+    # 6d. #29 regression: second floor export failure during undo_batch MUST roll back first floor & keep batch_history!
+    assert mwb.sessions["5F"].undo(run_export=False)["status"] == "OK"
+    assert mwb.sessions["6F"].undo(run_export=False)["status"] == "OK"
+    mwb.batch_history.clear()
+    b_res3 = mwb.apply_cross_floor_sync("4F", idx_4f_corr, ["5F", "6F"], run_export=True)
+    assert b_res3["status"] == "OK"
+    calls = {"n": 0}
+    orig_main = cad2ies.main
+    def _fail_second(argv=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return 2
+        return orig_main(argv)
+    try:
+        cad2ies.main = _fail_second
+        fail_bu = mwb.undo_batch(run_export=True)
+        assert fail_bu["status"] == "BATCH_UNDO_FAILED" and fail_bu["failed_floor"] == "6F", fail_bu
+        assert len(mwb.sessions["5F"].rooms) == 28 and len(mwb.sessions["6F"].rooms) == 28
+        assert len(mwb.batch_history) == 1
+    finally:
+        cad2ies.main = orig_main
+    # Clean final undo_batch now succeeds cleanly!
+    assert mwb.undo_batch(run_export=True)["status"] == "OK"
+    assert len(mwb.sessions["5F"].rooms) == 27 and len(mwb.sessions["6F"].rooms) == 27 and len(mwb.batch_history) == 0
+
     # All original source DXFs must remain byte-identical!
     for fl, ed in zip(("2F", "3F", "4F", "5F", "6F"), edit_dxfs):
         assert ed.read_bytes() == src_bytes_map[fl], f"Source DXF mutated on {fl}!"
@@ -1983,7 +2033,81 @@ def test_23_multifloor_cross_floor_batch_sync():
         srv.shutdown()
         srv.server_close()
 
-    print("OK T23: #22 M2 cross-floor sync (2-3F vs 4-6F 0 mis-sync, special rooms skipped, batch undo, shifted alignment) verified")
+    print("OK T23: #22 M2 cross-floor sync (2-3F vs 4-6F 0 mis-sync, special rooms skipped, #29 safe batch undo, shifted alignment) verified")
+
+
+def test_24_half_corridor_guard_and_no_candidate_diagnostics():
+    print("\n=== TEST 24: #28 half-corridor objective-risk guard & #22 20-point NO_CANDIDATE diagnostics ===")
+    import zipfile
+    from shapely.geometry import Polygon
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import review_workbench as rw
+
+    zip_path = HERE / "examples" / "shanghai-dajing" / "dajing-2f-6f.zip"
+    d = OUT / "t24"
+    d.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(d / "raw")
+
+    edit_dxfs = []
+    for fl in ("2F", "3F", "4F", "5F", "6F"):
+        raw = next(p for p in (d / "raw").rglob(f"*{fl}*.dxf") if "clean" in p.name.lower() or "底图" in str(p))
+        out_f = d / f"init_{fl}"
+        assert cad2ies.main([str(raw), "--mode", "walls", "--height", "3.6", "--out", str(out_f)]) == 0
+        edit_dxfs.append(next(out_f.glob("*_edit_rooms.dxf")))
+
+    mwb = rw.MultiFloorWorkbench(edit_dxfs, out_dir=d / "wb")
+
+    # 1. #28 comment regression: confirming 3F 79.52 m2 half-corridor and clicking "已核对" WITHOUT fixing geometry
+    #    MUST NOT auto-recommend 2F/4F/5F/6F (default_checked=False on all targets, source_has_risks=True)!
+    s3 = mwb.sessions["3F"]
+    prop = s3.propose_room(15.20, 20.96)
+    c1000 = next(c for c in prop["candidates"] if c["close_mm_used"] == 1000)
+    conf = s3.confirm_candidate(
+        c1000["polygon"], holes=c1000["holes"], name="走道",
+        run_export=True, boundary_verified=False, review_reasons=c1000["warnings"],
+    )
+    assert conf["status"] == "OK" and not conf["boundary_verified"]
+    idx = len(s3.rooms) - 1
+    assert mwb.preview_cross_floor_sync("3F", idx)["status"] == "NOT_BATCH_ELIGIBLE"
+    # Now user marks "已核对" without fixing the truncated contour -> preview opens with warnings, 0 auto-recommended!
+    assert s3.set_boundary_verified(idx, True, run_export=False)["status"] == "OK"
+    prev_half = mwb.preview_cross_floor_sync("3F", idx)
+    assert prev_half["status"] == "OK" and prev_half["source_has_risks"] is True, prev_half
+    assert prev_half["eligible_floors"] == [], f"Half-corridor with objective risks must not auto-recommend floors (#28): {prev_half}"
+    assert all(not t["default_checked"] for t in prev_half["targets"]), prev_half["targets"]
+    assert s3.undo(run_export=False)["status"] == "OK" and s3.undo(run_export=False)["status"] == "OK"
+
+    # 2. #22 comment regression: verify exact NO_CANDIDATE diagnostics across ALL 20 markers on 2F-6F!
+    counts = {"ON_WALL_OR_LINE": 0, "SWALLOWED_BY_CLOSING": 0, "FILTERED_TOO_SMALL": 0}
+    for fl in ("2F", "3F", "4F", "5F", "6F"):
+        sess = mwb.sessions[fl]
+        for it in sess.review_items:
+            lbl = it["label"]
+            if lbl in ("弱电", "西楼梯间"):
+                r = sess.propose_room(it["x_m"], it["y_m"])
+                assert r["status"] == "NO_CANDIDATE" and r["reason_code"] == "ON_WALL_OR_LINE" and not r["can_try_bridge"], (fl, lbl, r)
+                counts["ON_WALL_OR_LINE"] += 1
+            elif lbl == "东楼梯间":
+                r = sess.propose_room(it["x_m"], it["y_m"])
+                assert r["status"] == "NO_CANDIDATE" and r["reason_code"] == "SWALLOWED_BY_CLOSING" and not r["can_try_bridge"], (fl, lbl, r)
+                counts["SWALLOWED_BY_CLOSING"] += 1
+            elif lbl == "无障碍兼担架梯":
+                r = sess.propose_room(it["x_m"], it["y_m"])
+                assert r["status"] == "NO_CANDIDATE" and r["reason_code"] == "FILTERED_TOO_SMALL" and not r["can_try_bridge"] and r["small_area_m2"] < 0.8, (fl, lbl, r)
+                counts["FILTERED_TOO_SMALL"] += 1
+    assert counts == {"ON_WALL_OR_LINE": 10, "SWALLOWED_BY_CLOSING": 5, "FILTERED_TOO_SMALL": 5}, counts
+
+    # 3. 3F 弱电 disjoint nearby pockets: preview-only, never auto-snaps/mutates rooms or removes original marker!
+    r_weak_a = s3.propose_room(20.922, 22.508)
+    r_weak_b = s3.propose_room(20.844, 22.636)
+    assert r_weak_a["status"] == "OK" and r_weak_b["status"] == "OK"
+    pa, pb = Polygon(r_weak_a["polygon"]), Polygon(r_weak_b["polygon"])
+    assert pa.intersection(pb).area < 1e-4, "3F 弱电 nearby pockets should remain distinct previews"
+    assert len(s3.rooms) == 27 and any(it["label"] == "弱电" for it in s3.review_items)
+
+    print(f"OK T24: #28 half-corridor objective-risk guard + #22 20-point NO_CANDIDATE diagnostics ({counts}) verified")
 
 
 if __name__ == "__main__":
@@ -2013,4 +2137,5 @@ if __name__ == "__main__":
     test_21_workbench_non_overwriting_sessions()
     test_22_workbench_multi_candidate_and_boundary_review()
     test_23_multifloor_cross_floor_batch_sync()
+    test_24_half_corridor_guard_and_no_candidate_diagnostics()
     print("\nALL TESTS PASSED")

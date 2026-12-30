@@ -63,6 +63,7 @@ class WorkbenchRoom:
     boundary_verified: bool = True
     verified_sig: str = ""
     review_reasons: List[str] = field(default_factory=list)
+    objective_risks: List[str] = field(default_factory=list)
     exported_area_m2: Optional[float] = None
     exported_adjacent_count: Optional[int] = None
     exported_shared_wall_m2: Optional[float] = None
@@ -79,7 +80,13 @@ class WorkbenchRoom:
 
     @property
     def is_batch_eligible(self) -> bool:
-        return bool(self.is_boundary_verified and not self.review_reasons)
+        """Eligible for automatic cross-floor recommendation only when verified AND free of objective risks (#28)."""
+        return bool(self.is_boundary_verified and not self.review_reasons and not self.objective_risks)
+
+
+def _is_objective_risk(text: str) -> bool:
+    s = str(text or "")
+    return any(k in s for k in ("差异", "分叉", "多房名", "多个不同房名", "无共墙", "无相邻", "重叠"))
 
 
 def _coords_2d(ring) -> List[List[float]]:
@@ -269,6 +276,7 @@ class WorkbenchSession:
                 b_ver = bool(pr.get("boundary_verified", False)) and str(pr.get("verified_sig") or "") == cur_sig
                 v_sig = cur_sig if b_ver else ""
                 reasons = list(pr.get("review_reasons") or [])
+                obj_risks = list(pr.get("objective_risks") or [])
                 exp_area = pr.get("exported_area_m2")
                 exp_adj = pr.get("exported_adjacent_count")
                 exp_sw = pr.get("exported_shared_wall_m2")
@@ -278,11 +286,13 @@ class WorkbenchSession:
                     b_ver, v_sig, reasons = True, cur_sig, []
                 else:
                     b_ver, v_sig, reasons = False, "", ["轮廓已变更，需重新核对边界"]
+                obj_risks = []
                 exp_area = exp_adj = exp_sw = None
             elif bvt == "BU":
                 status = "auto" if sig else "added"
                 b_ver, v_sig = False, ""
                 reasons = ["轮廓已变更，需重新核对边界"] if (bvs and bvs != cur_sig) else ["边界待人工核对"]
+                obj_risks = []
                 exp_area = exp_adj = exp_sw = None
             else:
                 # Fresh _edit_rooms.dxf: unmodified auto frames keep verified=True; externally edited frames need review
@@ -292,6 +302,7 @@ class WorkbenchSession:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["自动框轮廓已变动，需核对边界"]
                 else:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["手工框边界待核对"]
+                obj_risks = []
                 exp_area = exp_adj = exp_sw = None
 
             self.rooms.append(
@@ -307,6 +318,7 @@ class WorkbenchSession:
                     boundary_verified=b_ver,
                     verified_sig=v_sig,
                     review_reasons=reasons,
+                    objective_risks=obj_risks,
                     exported_area_m2=exp_area,
                     exported_adjacent_count=exp_adj,
                     exported_shared_wall_m2=exp_sw,
@@ -316,6 +328,9 @@ class WorkbenchSession:
         self.extra_bridges: List[LineString] = []
         self.ignored_seals: List[Polygon] = []
         self.history: List[Dict[str, Any]] = []
+        self._op_seq = 0
+        self.latest_op_id = ""
+        self.latest_batch_id = ""
         self.version = 0
         self.last_revision_tag = ""
         self.last_saved_dxf: Optional[Path] = None
@@ -429,10 +444,10 @@ class WorkbenchSession:
     def _compute_boundary_review_items(self) -> List[dict]:
         out: List[dict] = []
         for idx, r in enumerate(self.rooms):
-            if r.is_boundary_verified and not r.review_reasons:
+            if r.is_boundary_verified and not r.review_reasons and not r.objective_risks:
                 continue
             rp = r.polygon.representative_point()
-            reasons = list(r.review_reasons)
+            reasons = list(dict.fromkeys(list(r.review_reasons) + list(r.objective_risks)))
             if not r.is_boundary_verified and not reasons:
                 reasons = ["边界尚未人工核对（禁止自动跨层同步）"]
             out.append({
@@ -441,7 +456,7 @@ class WorkbenchSession:
                 "floor": self.floor_label,
                 "model_floor": self.model_floor,
                 "label": r.name,
-                "status": "BOUNDARY_UNVERIFIED",
+                "status": "BOUNDARY_UNVERIFIED" if not r.is_boundary_verified else "VERIFIED_WITH_RISKS",
                 "x_m": round(float(rp.x), 3),
                 "y_m": round(float(rp.y), 3),
                 "area_m2": round(r.polygon.area, 2),
@@ -449,12 +464,21 @@ class WorkbenchSession:
                 "exported_adjacent_count": r.exported_adjacent_count,
                 "boundary_verified": r.is_boundary_verified,
                 "batch_eligible": r.is_batch_eligible,
+                "objective_risks": list(r.objective_risks),
                 "reasons": reasons,
             })
         return out
 
-    def _snapshot(self) -> Dict[str, Any]:
+    def _next_op_id(self) -> str:
+        self._op_seq += 1
+        return f"{self.floor_label}_op_{self._op_seq:06d}"
+
+    def _snapshot(self, op_id: str = "", batch_id: str = "") -> Dict[str, Any]:
         return {
+            "op_id": op_id,
+            "batch_id": batch_id,
+            "prev_op_id": self.latest_op_id,
+            "prev_batch_id": self.latest_batch_id,
             "rooms": copy.deepcopy(self.rooms),
             "labels": [(t, Point(p.x, p.y)) for t, p in self.labels],
             "extra_bridges": [LineString(list(b.coords)) for b in self.extra_bridges],
@@ -533,6 +557,7 @@ class WorkbenchSession:
         existing_u,
         voids_u,
         env_area: float,
+        diag: Optional[Dict[str, Any]] = None,
     ) -> Optional[Tuple[Polygon, List[List[List[float]]], Any]]:
         r_m = r_mm / 1000.0
         if r_mm in self._closed_cache:
@@ -544,6 +569,11 @@ class WorkbenchSession:
                 ign_u = unary_union(self.ignored_seals)
                 closed = closed.difference(ign_u).union(mass)
             self._closed_cache[r_mm] = closed
+
+        if closed.covers(pt):
+            if diag is not None:
+                diag["swallowed"].append((r_mm, closed))
+            return None
 
         geoms = list(closed.geoms) if isinstance(closed, MultiPolygon) else [closed]
         hit: Optional[Polygon] = None
@@ -562,6 +592,8 @@ class WorkbenchSession:
             if hit is not None:
                 break
         if hit is None or hit.area >= env_area * 0.75:
+            if diag is not None:
+                diag["outside"].append(r_mm)
             return None
 
         clean = hit
@@ -571,12 +603,22 @@ class WorkbenchSession:
             clean = clean.difference(voids_u)
         cands = list(clean.geoms) if hasattr(clean, "geoms") else [clean]
         best = next((c for c in cands if isinstance(c, Polygon) and c.covers(pt)), None)
-        if best is None or best.area < 0.8:
+        if best is None:
+            if diag is not None:
+                diag["outside"].append(r_mm)
+            return None
+        if best.area < 0.8:
+            if diag is not None and best.area > 0.02:
+                diag["too_small"].append((r_mm, float(best.area), best))
             return None
 
         best = set_precision(best.simplify(0.008, preserve_topology=True), 0.005)
         best = cad2ies._to_largest_poly(best)
-        if best is None or not best.is_valid or best.area < 0.8 or not best.covers(pt):
+        if best is None or not best.is_valid or not best.covers(pt):
+            return None
+        if best.area < 0.8:
+            if diag is not None and best.area > 0.02:
+                diag["too_small"].append((r_mm, float(best.area), best))
             return None
 
         seal_geom = closed.difference(mass)
@@ -598,7 +640,7 @@ class WorkbenchSession:
 
         In auto mode (close_mm is None), evaluates all standard radii (including 600 mm),
         deduplicates by IoU, highlights shared core / unique parts / separating seals when
-        candidates diverge, and exposes risk warnings cleanly.
+        candidates diverge, and diagnoses exact NO_CANDIDATE causes (#22).
         """
         pt = Point(float(x_m), float(y_m))
         existing_polys = [r.polygon for r in self.rooms if isinstance(r.polygon, Polygon) and not r.polygon.is_empty]
@@ -609,20 +651,41 @@ class WorkbenchSession:
             hit_room = next((r.name for r in self.rooms if r.polygon.covers(pt)), "")
             return {
                 "status": "INSIDE_EXISTING",
+                "reason_code": "INSIDE_EXISTING",
                 "message": f"点击位置已在已有房间「{hit_room}」内部，请点在红圈附近的空白区域。",
             }
 
         mass = self._get_barrier_mass(self.extra_bridges)
         if mass.is_empty:
-            return {"status": "NO_CANDIDATE", "message": "底图缺少可用墙线，无法自动生成候选框。"}
+            return {
+                "status": "NO_CANDIDATE",
+                "reason_code": "NO_WALLS",
+                "can_try_bridge": False,
+                "diagnostic_highlight": [],
+                "message": "底图缺少可用墙线，无法自动生成候选框。",
+            }
+
+        # Diagnose clicks landing directly on CAD wall / opening / stair lines (#22)
+        if not self._base_wall_mass.is_empty and self._base_wall_mass.covers(pt):
+            local_clip = self._base_wall_mass.intersection(pt.buffer(0.8))
+            hl = _poly_list_rings(local_clip)
+            return {
+                "status": "NO_CANDIDATE",
+                "reason_code": "ON_WALL_OR_LINE",
+                "can_try_bridge": False,
+                "diagnostic_highlight": hl,
+                "click": [round(float(x_m), 4), round(float(y_m), 4)],
+                "message": "点击位置落在底图墙线/门窗线/踏步线上（非室内空白），无需补封口边；请向室内空白处稍微偏移一点再点。",
+            }
 
         radii_mm: Sequence[int] = [int(close_mm)] if (close_mm is not None and int(close_mm) > 0) else AUTO_RADII_MM
         bx0, by0, bx1, by1 = mass.bounds
         env_area = max((bx1 - bx0) * (by1 - by0), 1.0)
 
+        diag: Dict[str, Any] = {"swallowed": [], "too_small": [], "outside": []}
         raw_hits: List[Tuple[int, Polygon, List[List[List[float]]], Any]] = []
         for r_mm in radii_mm:
-            extracted = self._extract_candidate_at_radius(pt, r_mm, mass, existing_u, voids_u, env_area)
+            extracted = self._extract_candidate_at_radius(pt, r_mm, mass, existing_u, voids_u, env_area, diag=diag)
             if extracted is None:
                 continue
             poly, temp_seals, seal_parts = extracted
@@ -632,9 +695,45 @@ class WorkbenchSession:
             raw_hits.append((r_mm, poly, temp_seals, seal_parts))
 
         if not raw_hits:
+            if diag["too_small"]:
+                r_small, area_small, poly_small = diag["too_small"][0]
+                return {
+                    "status": "NO_CANDIDATE",
+                    "reason_code": "FILTERED_TOO_SMALL",
+                    "small_area_m2": round(area_small, 2),
+                    "min_area_m2": 0.8,
+                    "close_mm_hit": r_small,
+                    "can_try_bridge": False,
+                    "diagnostic_highlight": [_coords_2d(poly_small.exterior)],
+                    "click": [round(float(x_m), 4), round(float(y_m), 4)],
+                    "message": (
+                        f"此处围合出的小格仅 {area_small:.2f} m²（低于最小房间阈值 0.8 m²，"
+                        f"常见于电梯轿厢/管井内部线条分割），不是开口未闭合；请偏移到主空间空白处再点。"
+                    ),
+                }
+            if diag["swallowed"] and not diag["outside"]:
+                r_first, closed_first = diag["swallowed"][0]
+                seal_hit = closed_first.difference(mass).intersection(pt.buffer(1.5))
+                sw_radii = [r for r, _ in diag["swallowed"]]
+                return {
+                    "status": "NO_CANDIDATE",
+                    "reason_code": "SWALLOWED_BY_CLOSING",
+                    "swallowed_radii": sw_radii,
+                    "can_try_bridge": False,
+                    "diagnostic_highlight": _poly_list_rings(seal_hit),
+                    "click": [round(float(x_m), 4), round(float(y_m), 4)],
+                    "message": (
+                        f"此处线条过密或通道过窄，自动封口（{min(sw_radii)}–{max(sw_radii)} mm）均覆盖了点击点"
+                        f"（非门洞未闭合）。请偏离密集踏步/线条处点击，或尝试更小封口半径。"
+                    ),
+                }
             return {
                 "status": "NO_CANDIDATE",
-                "message": "此处门洞开口过宽或边界未闭合，未能自动生成可靠候选框。请点左侧「补封口边」在开口处画一条线后再点击此处。",
+                "reason_code": "UNCLOSED_OPENING",
+                "can_try_bridge": True,
+                "diagnostic_highlight": [],
+                "click": [round(float(x_m), 4), round(float(y_m), 4)],
+                "message": "此处门洞开口过宽或边界未闭合，未能自动生成可靠候选框。请点左侧「补封口边 (2点)」在开口处画一条线后再点击此处。",
             }
 
         # Compute multi-candidate comparison diff (common core, unique parts, separating seals)
@@ -924,10 +1023,10 @@ class WorkbenchSession:
                 r.exported_shared_wall_m2 = round(float(row.get("shared_wall_m2") or 0.0), 2)
                 zero_adj_note = "导出模型无相邻共墙房间（可能与邻室隔墙未配对）"
                 if r.status == "added" and r.exported_adjacent_count == 0:
-                    if zero_adj_note not in r.review_reasons:
-                        r.review_reasons.append(zero_adj_note)
-                elif zero_adj_note in r.review_reasons and (r.exported_adjacent_count or 0) > 0:
-                    r.review_reasons.remove(zero_adj_note)
+                    if zero_adj_note not in r.objective_risks:
+                        r.objective_risks.append(zero_adj_note)
+                elif zero_adj_note in r.objective_risks and (r.exported_adjacent_count or 0) > 0:
+                    r.objective_risks.remove(zero_adj_note)
 
     def _write_workbench_dxf(self, dxf_path: Path) -> None:
         doc = ezdxf.readfile(self.base_copy_dxf)
@@ -1097,6 +1196,7 @@ class WorkbenchSession:
                     "boundary_verified": r.is_boundary_verified,
                     "verified_sig": r.verified_sig,
                     "review_reasons": list(r.review_reasons),
+                    "objective_risks": list(r.objective_risks),
                     "batch_eligible": r.is_batch_eligible,
                 }
                 for r in self.rooms
@@ -1121,6 +1221,8 @@ class WorkbenchSession:
         run_export: bool = True,
         boundary_verified: bool = False,
         review_reasons: Sequence[str] = (),
+        objective_risks: Sequence[str] = (),
+        batch_id: str = "",
     ) -> Dict[str, Any]:
         """Confirm a candidate room: validate no overlap, push Undo snapshot, save exclusive rev_NNN & re-export."""
         try:
@@ -1144,7 +1246,8 @@ class WorkbenchSession:
                     "message": f"与已有房间「{r.name}」重叠 {ov:.2f} m²，拒绝写入。",
                 }
 
-        snap = self._snapshot()
+        op_id = self._next_op_id()
+        snap = self._snapshot(op_id=op_id, batch_id=batch_id)
         self.history.append(snap)
         final_name = (name or "").strip() or f"Room_{len(self.rooms) + 1}"
         inside_labels = [t for t, lpt in self.labels if poly.covers(lpt) or poly.distance(lpt) <= 0.08]
@@ -1154,11 +1257,16 @@ class WorkbenchSession:
             inside_labels.append(final_name)
 
         uniq_labels = list(dict.fromkeys(inside_labels))
-        reasons = list(dict.fromkeys(str(x) for x in review_reasons if str(x).strip()))
-        if len(uniq_labels) > 1 and not any("多" in x and "房名" in x for x in reasons):
-            reasons.append(f"一框覆盖多房名（{' / '.join(uniq_labels)}）")
-        if not boundary_verified and not reasons:
-            reasons.append("已覆盖房名，但边界尚未勾选「边界已核对」")
+        raw_reasons = list(dict.fromkeys(str(x) for x in review_reasons if str(x).strip()))
+        obj_risks = list(dict.fromkeys(
+            [str(x) for x in objective_risks if str(x).strip()]
+            + [x for x in raw_reasons if _is_objective_risk(x)]
+        ))
+        soft_reasons = [x for x in raw_reasons if not _is_objective_risk(x)]
+        if len(uniq_labels) > 1 and not any("多" in x and "房名" in x for x in obj_risks):
+            obj_risks.append(f"一框覆盖多房名（{' / '.join(uniq_labels)}）")
+        if not boundary_verified and not soft_reasons and not obj_risks:
+            soft_reasons.append("已覆盖房名，但边界尚未勾选「边界已核对」")
 
         psig = cad2ies._poly_sig(poly)
         new_room = WorkbenchRoom(
@@ -1172,9 +1280,12 @@ class WorkbenchSession:
             poly_sig=psig,
             boundary_verified=bool(boundary_verified),
             verified_sig=psig if boundary_verified else "",
-            review_reasons=reasons,
+            review_reasons=soft_reasons,
+            objective_risks=obj_risks,
         )
         self.rooms.append(new_room)
+        self.latest_op_id = op_id
+        self.latest_batch_id = batch_id
         self._invalidate_cache()
         export_info = self._save_and_export(run_export=run_export)
         if export_info.get("failed"):
@@ -1185,17 +1296,22 @@ class WorkbenchSession:
             self.extra_bridges = snap["extra_bridges"]
             self.ignored_seals = snap["ignored_seals"]
             self.exported_total_area_m2 = snap["exported_total_area_m2"]
+            self.latest_op_id = snap["prev_op_id"]
+            self.latest_batch_id = snap["prev_batch_id"]
             self._invalidate_cache()
             self.review_items = self._compute_review_items()
             return {"status": "EXPORT_FAILED", "message": export_info.get("message", "导出失败"), "export": export_info}
 
         return {
             "status": "OK",
+            "op_id": op_id,
+            "batch_id": batch_id,
             "room_name": final_name,
             "area_m2": round(poly.area, 2),
             "boundary_verified": new_room.is_boundary_verified,
             "batch_eligible": new_room.is_batch_eligible,
             "review_reasons": list(new_room.review_reasons),
+            "objective_risks": list(new_room.objective_risks),
             "export": export_info,
         }
 
@@ -1205,26 +1321,26 @@ class WorkbenchSession:
         verified: bool = True,
         run_export: bool = False,
     ) -> Dict[str, Any]:
-        """Explicitly mark/unmark a room as boundary-verified (persists to rev_NNN & workbench_state.json, #28)."""
+        """Explicitly mark/unmark human boundary confirmation while preserving objective_risks (#28)."""
         if not (0 <= index < len(self.rooms)):
             return {"status": "OUT_OF_RANGE", "message": "房间索引无效。"}
-        snap = self._snapshot()
+        op_id = self._next_op_id()
+        snap = self._snapshot(op_id=op_id)
         self.history.append(snap)
         r = self.rooms[index]
         r.poly_sig = cad2ies._poly_sig(r.polygon)
         if verified:
             r.boundary_verified = True
             r.verified_sig = r.poly_sig
-            # Clear soft "unverified" prompts, keeping only genuine multi-label conflict if still present
-            r.review_reasons = [
-                x for x in r.review_reasons
-                if "一框覆盖多房名" in x
-            ]
+            # Clear ONLY soft "unverified" prompts; NEVER wipe objective_risks (divergence, zero adjacency, multi-label)!
+            r.review_reasons = []
         else:
             r.boundary_verified = False
             r.verified_sig = ""
             if "边界待人工核对" not in r.review_reasons:
                 r.review_reasons.append("边界待人工核对")
+        self.latest_op_id = op_id
+        self.latest_batch_id = ""
         export_info = self._save_and_export(run_export=run_export)
         if export_info.get("failed"):
             self.history.pop()
@@ -1233,22 +1349,29 @@ class WorkbenchSession:
             self.extra_bridges = snap["extra_bridges"]
             self.ignored_seals = snap["ignored_seals"]
             self.exported_total_area_m2 = snap["exported_total_area_m2"]
+            self.latest_op_id = snap["prev_op_id"]
+            self.latest_batch_id = snap["prev_batch_id"]
             self._invalidate_cache()
             return {"status": "EXPORT_FAILED", "message": export_info.get("message", "保存失败"), "export": export_info}
         return {
             "status": "OK",
+            "op_id": op_id,
             "room_name": r.name,
             "boundary_verified": r.is_boundary_verified,
             "batch_eligible": r.is_batch_eligible,
+            "objective_risks": list(r.objective_risks),
             "export": export_info,
         }
 
     def delete_room(self, index: int, run_export: bool = True) -> Dict[str, Any]:
         if not (0 <= index < len(self.rooms)):
             return {"status": "OUT_OF_RANGE", "message": "房间索引无效。"}
-        snap = self._snapshot()
+        op_id = self._next_op_id()
+        snap = self._snapshot(op_id=op_id)
         self.history.append(snap)
         removed = self.rooms.pop(index)
+        self.latest_op_id = op_id
+        self.latest_batch_id = ""
         self._invalidate_cache()
         export_info = self._save_and_export(run_export=run_export)
         if export_info.get("failed"):
@@ -1258,21 +1381,25 @@ class WorkbenchSession:
             self.extra_bridges = snap["extra_bridges"]
             self.ignored_seals = snap["ignored_seals"]
             self.exported_total_area_m2 = snap["exported_total_area_m2"]
+            self.latest_op_id = snap["prev_op_id"]
+            self.latest_batch_id = snap["prev_batch_id"]
             self._invalidate_cache()
             self.review_items = self._compute_review_items()
             return {"status": "EXPORT_FAILED", "message": export_info.get("message", "导出失败"), "export": export_info}
-        return {"status": "OK", "removed": removed.name, "export": export_info}
+        return {"status": "OK", "op_id": op_id, "removed": removed.name, "export": export_info}
 
     def undo(self, run_export: bool = True) -> Dict[str, Any]:
         if not self.history:
             return {"status": "EMPTY", "message": "没有可撤销的操作。"}
-        cur = self._snapshot()
+        cur = self._snapshot(op_id=self.latest_op_id, batch_id=self.latest_batch_id)
         snap = self.history.pop()
         self.rooms = snap["rooms"]
         self.labels = snap["labels"]
         self.extra_bridges = snap["extra_bridges"]
         self.ignored_seals = snap["ignored_seals"]
         self.exported_total_area_m2 = snap["exported_total_area_m2"]
+        self.latest_op_id = snap.get("prev_op_id", "")
+        self.latest_batch_id = snap.get("prev_batch_id", "")
         self._invalidate_cache()
         export_info = self._save_and_export(run_export=run_export)
         if export_info.get("failed"):
@@ -1282,9 +1409,17 @@ class WorkbenchSession:
             self.extra_bridges = cur["extra_bridges"]
             self.ignored_seals = cur["ignored_seals"]
             self.exported_total_area_m2 = cur["exported_total_area_m2"]
+            self.latest_op_id = cur["op_id"]
+            self.latest_batch_id = cur["batch_id"]
             self._invalidate_cache()
             return {"status": "EXPORT_FAILED", "message": export_info.get("message", "撤销重导失败"), "export": export_info}
-        return {"status": "OK", "restored_rooms": len(self.rooms), "export": export_info}
+        return {
+            "status": "OK",
+            "undone_op_id": snap.get("op_id", ""),
+            "undone_batch_id": snap.get("batch_id", ""),
+            "restored_rooms": len(self.rooms),
+            "export": export_info,
+        }
 
     def get_state(self) -> Dict[str, Any]:
         all_pts: List[Tuple[float, float]] = []
@@ -1333,6 +1468,7 @@ class WorkbenchSession:
                     "boundary_verified": r.is_boundary_verified,
                     "batch_eligible": r.is_batch_eligible,
                     "review_reasons": list(r.review_reasons),
+                    "objective_risks": list(r.objective_risks),
                     "cx": round(r.polygon.representative_point().x, 3),
                     "cy": round(r.polygon.representative_point().y, 3),
                     "coords": _coords_2d(r.polygon.exterior),
@@ -1408,6 +1544,7 @@ class MultiFloorWorkbench:
         }
         self._shift_cache: Dict[Tuple[str, str], Optional[Tuple[float, float]]] = {}
         self.batch_history: List[Dict[str, Any]] = []
+        self._batch_seq = 0
 
     @property
     def current(self) -> WorkbenchSession:
@@ -1483,11 +1620,13 @@ class MultiFloorWorkbench:
             return {"status": "OUT_OF_RANGE", "message": "房间索引无效。"}
 
         src_room = src_sess.rooms[room_index]
-        if not src_room.is_boundary_verified or not src_room.is_batch_eligible:
+        if not src_room.is_boundary_verified:
             return {
                 "status": "NOT_BATCH_ELIGIBLE",
-                "message": f"「{src_room.name}」尚未勾选「边界已核对」或存在未解决冲突，禁止跨层批量同步。",
+                "message": f"「{src_room.name}」尚未勾选「边界已核对」，禁止跨层批量同步。",
             }
+        source_warnings = list(src_room.objective_risks)
+        source_has_risks = len(source_warnings) > 0
 
         poly = src_room.polygon
         reg_src = poly.buffer(0.5)
@@ -1595,6 +1734,12 @@ class MultiFloorWorkbench:
             elif src_labels and not tgt_labels:
                 skip_reasons.append(f"目标层对应位置缺少房名「{' / '.join(src_labels)}」（可能为单层专用空间）")
 
+            if source_has_risks:
+                skip_reasons.insert(
+                    0,
+                    "来源轮廓仍存在未修正的客观风险（" + "；".join(source_warnings) + "），默认不勾选，请逐层核对叠图后再手动选择",
+                )
+
             eligible = len(skip_reasons) == 0
             overlay = self._build_overlay(tgt_sess, tp, [o["room"] for o in overlap_rooms])
             targets.append({
@@ -1622,6 +1767,8 @@ class MultiFloorWorkbench:
             "room_index": room_index,
             "room_name": src_room.name,
             "area_m2": round(poly.area, 2),
+            "source_has_risks": source_has_risks,
+            "source_warnings": source_warnings,
             "eligible_floors": [t["floor"] for t in targets if t["eligible"]],
             "skipped_floors": [t["floor"] for t in targets if not t["eligible"]],
             "targets": targets,
@@ -1658,8 +1805,11 @@ class MultiFloorWorkbench:
                     "message": f"目标楼层 {fl} 无法对齐，拒绝跨层写入。",
                 }
 
+        self._batch_seq += 1
+        batch_id = f"batch_{self._batch_seq:03d}"
         applied: List[Dict[str, Any]] = []
         applied_floors: List[str] = []
+        floor_ops: Dict[str, str] = {}
         for fl in selected_set:
             tinfo = tgt_map[fl]
             tsess = self.sessions[fl]
@@ -1670,6 +1820,8 @@ class MultiFloorWorkbench:
                 run_export=run_export,
                 boundary_verified=True,
                 review_reasons=(),
+                objective_risks=prev.get("source_warnings", ()),
+                batch_id=batch_id,
             )
             if res.get("status") != "OK":
                 # Roll back already-applied floors in this batch so batch stays atomic!
@@ -1681,18 +1833,21 @@ class MultiFloorWorkbench:
                     "message": f"楼层 {fl} 写入失败（{res.get('message') or res.get('status')}），已自动回滚本批所有楼层。",
                 }
             applied_floors.append(fl)
+            floor_ops[fl] = str(res["op_id"])
             applied.append({
                 "floor": fl,
+                "op_id": res["op_id"],
                 "room_name": res["room_name"],
                 "area_m2": res["area_m2"],
                 "export": res["export"],
             })
 
         batch_rec = {
-            "batch_id": f"batch_{len(self.batch_history) + 1:03d}",
+            "batch_id": batch_id,
             "source_floor": src_floor,
             "room_name": prev["room_name"],
             "affected_floors": list(applied_floors),
+            "floor_ops": floor_ops,
             "applied": applied,
         }
         self.batch_history.append(batch_rec)
@@ -1702,23 +1857,114 @@ class MultiFloorWorkbench:
             "source_floor": src_floor,
             "room_name": prev["room_name"],
             "applied_floors": applied_floors,
+            "floor_ops": floor_ops,
             "applied": applied,
         }
 
     def undo_batch(self, run_export: bool = True) -> Dict[str, Any]:
-        """Undo the entire most recent cross-floor batch sync in one operation (#22 M2)."""
+        """Undo the most recent cross-floor batch ONLY if EVERY affected floor's top op still matches (#29).
+
+        - Pre-flight verifies unique op_id & batch_id on every target floor before mutating anything.
+        - Rejects with BATCH_UNDO_CONFLICT (leaving all floors, exports & batch_history untouched) if any
+          floor had subsequent single-floor edits or was individually undone.
+        - Rolls back already-undone floors if any floor fails re-export during batch undo, and pops
+          batch_history ONLY after every floor succeeds.
+        """
         if not self.batch_history:
             return {"status": "EMPTY", "message": "没有可撤销的跨层批量操作。"}
-        rec = self.batch_history.pop()
-        restored: List[Dict[str, Any]] = []
+        rec = self.batch_history[-1]
+        batch_id = rec["batch_id"]
+        floor_ops: Dict[str, str] = rec.get("floor_ops", {})
+
+        # 1. Pre-flight check on ALL affected floors BEFORE mutating any state or popping batch_history!
+        conflict_floors: List[Dict[str, str]] = []
         for fl in rec["affected_floors"]:
-            u = self.sessions[fl].undo(run_export=run_export)
+            tsess = self.sessions[fl]
+            expected_op = floor_ops.get(fl, "")
+            top = tsess.history[-1] if tsess.history else None
+            if (
+                top is None
+                or top.get("op_id") != expected_op
+                or top.get("batch_id") != batch_id
+                or tsess.latest_op_id != expected_op
+            ):
+                if top is None or not any(h.get("op_id") == expected_op for h in tsess.history):
+                    reason = "该层已被单独撤销或栈中不再包含本批次操作"
+                else:
+                    reason = "该层在本批次之后已有新的单层编辑"
+                conflict_floors.append({"floor": fl, "reason": reason})
+
+        if conflict_floors:
+            desc = "、".join(f"{c['floor']}（{c['reason']}）" for c in conflict_floors)
+            return {
+                "status": "BATCH_UNDO_CONFLICT",
+                "batch_id": batch_id,
+                "conflict_floors": conflict_floors,
+                "message": f"拒绝整批撤销 {batch_id}以防误撤：{desc}。请先处理冲突楼层或逐层撤销。",
+            }
+
+        # 2. Capture recovery snapshots for all affected floors before executing any undo
+        recovery: Dict[str, Dict[str, Any]] = {}
+        for fl in rec["affected_floors"]:
+            tsess = self.sessions[fl]
+            recovery[fl] = {
+                "state": tsess._snapshot(op_id=tsess.latest_op_id, batch_id=tsess.latest_batch_id),
+                "top_snap": copy.deepcopy(tsess.history[-1]),
+                "last_saved_dxf": tsess.last_saved_dxf,
+                "last_export": copy.deepcopy(tsess.last_export),
+                "last_revision_tag": tsess.last_revision_tag,
+                "version": tsess.version,
+            }
+
+        # 3. Execute undo floor by floor; roll back already-undone floors if ANY floor fails!
+        restored: List[Dict[str, Any]] = []
+        done_floors: List[Tuple[str, Optional[Path]]] = []
+        for fl in rec["affected_floors"]:
+            tsess = self.sessions[fl]
+            u = tsess.undo(run_export=run_export)
+            if u.get("status") != "OK":
+                # Roll back every floor already undone in this batch call!
+                for rfl, aborted_rev_dir in reversed(done_floors):
+                    rsess = self.sessions[rfl]
+                    rinfo = recovery[rfl]
+                    st = rinfo["state"]
+                    rsess.rooms = st["rooms"]
+                    rsess.labels = st["labels"]
+                    rsess.extra_bridges = st["extra_bridges"]
+                    rsess.ignored_seals = st["ignored_seals"]
+                    rsess.exported_total_area_m2 = st["exported_total_area_m2"]
+                    rsess.latest_op_id = st["op_id"]
+                    rsess.latest_batch_id = st["batch_id"]
+                    rsess.history.append(rinfo["top_snap"])
+                    rsess.last_saved_dxf = rinfo["last_saved_dxf"]
+                    rsess.last_export = rinfo["last_export"]
+                    rsess.last_revision_tag = rinfo["last_revision_tag"]
+                    rsess.version = rinfo["version"]
+                    if aborted_rev_dir and aborted_rev_dir.exists():
+                        try:
+                            aborted_rev_dir.rename(rsess.out_dir / f"_aborted_batch_undo_{aborted_rev_dir.name}_{time.time_ns()}")
+                        except OSError:
+                            pass
+                    rsess.existing_revisions = rsess._scan_existing_revisions()
+                    rsess._invalidate_cache()
+                    rsess.review_items = rsess._compute_review_items()
+                return {
+                    "status": "BATCH_UNDO_FAILED",
+                    "batch_id": batch_id,
+                    "failed_floor": fl,
+                    "message": f"楼层 {fl} 撤销重导失败（{u.get('message') or u.get('status')}），已恢复其余楼层与批次记录。",
+                }
+            rev_dir_str = (u.get("export") or {}).get("revision_dir")
+            done_floors.append((fl, Path(rev_dir_str) if rev_dir_str else None))
             restored.append({"floor": fl, **u})
+
+        # 4. Pop batch_history ONLY after EVERY floor succeeded!
+        self.batch_history.pop()
         return {
             "status": "OK",
-            "batch_id": rec["batch_id"],
+            "batch_id": batch_id,
             "room_name": rec["room_name"],
-            "restored_floors": rec["affected_floors"],
+            "restored_floors": [fl for fl, _ in done_floors],
             "details": restored,
         }
 
@@ -1895,6 +2141,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 let STATE = null;
 let TOOL = 'pick'; // 'pick' | 'bridge' | 'append' | 'rmseal'
 let PROPOSAL = null; // full response with candidates[]
+let DIAG_HIGHLIGHT = []; // diagnostic highlight rings on NO_CANDIDATE (#22)
 let ACTIVE_IDX = 0;
 let BRIDGE_P1 = null;
 let VB = {x: 0, y: 0, w: 40, h: 30};
@@ -2053,8 +2300,9 @@ function render() {
     const badgeCls = !r.boundary_verified ? 'amber' : (r.status === 'added' ? 'cyan' : 'green');
     const badgeTxt = !r.boundary_verified ? '待核对' : (r.status === 'added' ? '已核对' : '已有');
     const expStr = r.exported_area_m2 != null ? ` / 导${r.exported_area_m2}` : '';
-    const syncBtn = (s.multi_floor && r.batch_eligible)
-      ? `<button style="padding:1px 5px;font-size:10px;background:#1d4ed8;border-color:#60a5fa;" onclick="event.stopPropagation();openBatchPreview(${r.index})">跨层</button> `
+    const hasRisk = r.objective_risks && r.objective_risks.length > 0;
+    const syncBtn = (s.multi_floor && r.boundary_verified)
+      ? `<button style="padding:1px 5px;font-size:10px;background:${hasRisk?'#7c4a12':'#1d4ed8'};border-color:${hasRisk?'#f59e0b':'#60a5fa'};" onclick="event.stopPropagation();openBatchPreview(${r.index})">${hasRisk?'跨层⚠':'跨层'}</button> `
       : '';
     return `<div class="list-item" onclick="zoomTo(${r.cx},${r.cy},12)">` +
       `<span>${r.name} <span style="color:#9fb0c8;">${r.area_m2}${expStr}m²</span></span>` +
@@ -2099,6 +2347,9 @@ function render() {
     for (const seal of (cand.temp_seals || [])) {
       out.push(`<path d="${polyPath(seal)}" fill="rgba(251,146,60,0.48)" stroke="#fb923c" stroke-width="0.09" stroke-dasharray="0.2 0.1"/>`);
     }
+  }
+  for (const dh of (DIAG_HIGHLIGHT || [])) {
+    out.push(`<path d="${polyPath(dh)}" fill="rgba(244,63,94,0.38)" stroke="#fb7185" stroke-width="0.14" stroke-dasharray="0.2 0.1"/>`);
   }
   for (const lb of s.labels) {
     out.push(`<text x="${lb.x}" y="${-lb.y}" fill="#fde047" font-size="0.42" text-anchor="middle" pointer-events="none">${lb.text}</text>`);
@@ -2171,6 +2422,7 @@ async function confirmCandidate() {
     name,
     boundary_verified,
     review_reasons: boundary_verified ? [] : (cand.warnings || []),
+    objective_risks: cand.warnings || [],
   });
   if (res.status !== 'OK') {
     setHud('保存失败：' + (res.message || res.status));
@@ -2266,9 +2518,12 @@ async function openBatchPreview(roomIndex) {
     return;
   }
   BATCH_PREV = res;
+  const riskBanner = res.source_has_risks
+    ? `<div style="grid-column:1/-1;background:#3f260a;border:1px solid #d97706;border-radius:6px;padding:8px 10px;color:#fde68a;font-size:12px;">⚠ 来源轮廓仍含未修正客观风险：${res.source_warnings.join('；')}。已自动取消所有楼层默认勾选，请逐层核对叠图后再决定。</div>`
+    : '';
   document.getElementById('batch-title').textContent =
     `跨层批量预览：来源 ${res.source_floor} 「${res.room_name}」(${res.area_m2} m²) · 推荐同步 ${res.eligible_floors.length} 层，默认跳过 ${res.skipped_floors.length} 层`;
-  document.getElementById('batch-grid').innerHTML = res.targets.map(t => {
+  document.getElementById('batch-grid').innerHTML = riskBanner + res.targets.map(t => {
     const dis = t.can_force_check ? '' : 'disabled';
     const chk = t.default_checked ? 'checked' : '';
     const statusTxt = t.eligible
@@ -2406,6 +2661,7 @@ svg.addEventListener('click', async e => {
   const res = await api('/api/propose', {x: wx, y: wy, close_mm: closeVal});
   if (res.status === 'OK') {
     PROPOSAL = res;
+    DIAG_HIGHLIGHT = [];
     ACTIVE_IDX = res.active_index || 0;
     showCandidateUI();
     const multiMsg = res.candidate_count > 1
@@ -2414,6 +2670,7 @@ svg.addEventListener('click', async e => {
     setHud(multiMsg);
   } else {
     PROPOSAL = null;
+    DIAG_HIGHLIGHT = res.diagnostic_highlight || [];
     ACTIVE_IDX = 0;
     showCandidateUI();
     setHud(res.message || '未能生成候选框');
@@ -2498,6 +2755,7 @@ def create_server(session: WorkbenchSession | MultiFloorWorkbench, port: int = 0
                     name=body.get("name", ""),
                     boundary_verified=bool(body.get("boundary_verified", False)),
                     review_reasons=body.get("review_reasons", ()),
+                    objective_risks=body.get("objective_risks", ()),
                 )
             elif path == "/api/verify_boundary":
                 res = cur.set_boundary_verified(
