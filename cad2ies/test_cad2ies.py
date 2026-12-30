@@ -1986,6 +1986,40 @@ def test_23_multifloor_cross_floor_batch_sync():
     assert mwb.undo_batch(run_export=True)["status"] == "OK"
     assert len(mwb.sessions["5F"].rooms) == 27 and len(mwb.sessions["6F"].rooms) == 27 and len(mwb.batch_history) == 0
 
+    # 6e. #30 regression: mid-flight PermissionError on 2nd target floor (6F) during BOTH batch apply & batch undo!
+    orig_alloc6 = mwb.sessions["6F"]._allocate_revision_dir
+    def _deny_alloc():
+        raise PermissionError("simulated read-only 6F dir")
+    try:
+        mwb.sessions["6F"]._allocate_revision_dir = _deny_alloc
+        f_apply = mwb.apply_cross_floor_sync("4F", idx_4f_corr, ["5F", "6F"], run_export=True)
+        assert f_apply["status"] == "BATCH_FAILED" and f_apply["failed_floor"] == "6F", f_apply
+        assert len(mwb.sessions["5F"].rooms) == 27 and len(mwb.sessions["6F"].rooms) == 27 and len(mwb.batch_history) == 0
+        # 5F latest published CSV must STILL have 27 rooms (rolled back cleanly)!
+        csv5_after_fail = next(Path(mwb.sessions["5F"].last_export["export_dir"]).glob("*_rooms.csv"))
+        assert len(list(csv.DictReader(csv5_after_fail.open(encoding="utf-8-sig")))) == 27
+    finally:
+        mwb.sessions["6F"]._allocate_revision_dir = orig_alloc6
+
+    # Restoring write permission -> exact same batch sync immediately succeeds!
+    r_retry = mwb.apply_cross_floor_sync("4F", idx_4f_corr, ["5F", "6F"], run_export=True)
+    assert r_retry["status"] == "OK" and len(mwb.sessions["5F"].rooms) == 28 and len(mwb.sessions["6F"].rooms) == 28 and len(mwb.batch_history) == 1
+
+    # Now PermissionError on 6F during undo_batch -> BOTH 5F & 6F stay at 28 rooms & batch_history == 1!
+    try:
+        mwb.sessions["6F"]._allocate_revision_dir = _deny_alloc
+        f_undo = mwb.undo_batch(run_export=True)
+        assert f_undo["status"] == "BATCH_UNDO_FAILED" and f_undo["failed_floor"] == "6F", f_undo
+        assert len(mwb.sessions["5F"].rooms) == 28 and len(mwb.sessions["6F"].rooms) == 28 and len(mwb.batch_history) == 1
+        csv5_still_28 = next(Path(mwb.sessions["5F"].last_export["export_dir"]).glob("*_rooms.csv"))
+        assert len(list(csv.DictReader(csv5_still_28.open(encoding="utf-8-sig")))) == 28
+    finally:
+        mwb.sessions["6F"]._allocate_revision_dir = orig_alloc6
+
+    # Restoring write permission -> exact same undo_batch immediately succeeds!
+    u_retry = mwb.undo_batch(run_export=True)
+    assert u_retry["status"] == "OK" and len(mwb.sessions["5F"].rooms) == 27 and len(mwb.sessions["6F"].rooms) == 27 and len(mwb.batch_history) == 0
+
     # All original source DXFs must remain byte-identical!
     for fl, ed in zip(("2F", "3F", "4F", "5F", "6F"), edit_dxfs):
         assert ed.read_bytes() == src_bytes_map[fl], f"Source DXF mutated on {fl}!"
@@ -2072,12 +2106,73 @@ def test_24_half_corridor_guard_and_no_candidate_diagnostics():
     idx = len(s3.rooms) - 1
     assert mwb.preview_cross_floor_sync("3F", idx)["status"] == "NOT_BATCH_ELIGIBLE"
     # Now user marks "已核对" without fixing the truncated contour -> preview opens with warnings, 0 auto-recommended!
-    assert s3.set_boundary_verified(idx, True, run_export=False)["status"] == "OK"
+    vres_half = s3.set_boundary_verified(idx, True, run_export=False)
+    assert vres_half["status"] == "OK"
     prev_half = mwb.preview_cross_floor_sync("3F", idx)
     assert prev_half["status"] == "OK" and prev_half["source_has_risks"] is True, prev_half
     assert prev_half["eligible_floors"] == [], f"Half-corridor with objective risks must not auto-recommend floors (#28): {prev_half}"
     assert all(not t["default_checked"] for t in prev_half["targets"]), prev_half["targets"]
+
+    # 1b. #31 regression: standalone copied DXF (NO workbench_state.json), corrupt JSON, AND full dir reopen!
+    rev_half_dxf = Path(vres_half["export"]["edit_dxf"])
+    other_dxfs = [p for p in edit_dxfs if not p.name.upper().startswith("3F")]
+
+    # Case A: Reopen from complete revision directory -> still 0 default-checked floors
+    mwb_full = rw.MultiFloorWorkbench(other_dxfs + [rev_half_dxf], out_dir=d / "wb_reopen_full")
+    idx_full = next(i for i, r in enumerate(mwb_full.sessions["3F"].rooms) if r.name == "走道")
+    p_full = mwb_full.preview_cross_floor_sync("3F", idx_full)
+    assert p_full["status"] == "OK" and p_full["source_has_risks"] and p_full["eligible_floors"] == [], p_full
+
+    # Case B: Copy ONLY the DXF to an empty folder (no workbench_state.json!) -> MUST STILL keep risks & 0 default-checked!
+    solo_dir = d / "solo_copy"
+    solo_dir.mkdir(parents=True, exist_ok=True)
+    solo_dxf = solo_dir / rev_half_dxf.name
+    shutil.copy2(rev_half_dxf, solo_dxf)
+    mwb_solo = rw.MultiFloorWorkbench(other_dxfs + [solo_dxf], out_dir=d / "wb_reopen_solo")
+    assert mwb_solo.sessions["3F"].sidecar_state_status == "MISSING"
+    idx_solo = next(i for i, r in enumerate(mwb_solo.sessions["3F"].rooms) if r.name == "走道")
+    p_solo = mwb_solo.preview_cross_floor_sync("3F", idx_solo)
+    assert p_solo["status"] == "OK" and p_solo["source_has_risks"] and p_solo["eligible_floors"] == [], p_solo
+    assert all(not t["default_checked"] for t in p_solo["targets"]), p_solo["targets"]
+
+    # Case C: Corrupt workbench_state.json -> MUST detect CORRUPT & keep 0 default-checked!
+    corrupt_dir = d / "corrupt_copy"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_dxf = corrupt_dir / rev_half_dxf.name
+    shutil.copy2(rev_half_dxf, corrupt_dxf)
+    (corrupt_dir / "workbench_state.json").write_text("{broken json", encoding="utf-8")
+    mwb_corrupt = rw.MultiFloorWorkbench(other_dxfs + [corrupt_dxf], out_dir=d / "wb_reopen_corrupt")
+    assert mwb_corrupt.sessions["3F"].sidecar_state_status == "CORRUPT"
+    idx_cor = next(i for i, r in enumerate(mwb_corrupt.sessions["3F"].rooms) if r.name == "走道")
+    p_cor = mwb_corrupt.preview_cross_floor_sync("3F", idx_cor)
+    assert p_cor["status"] == "OK" and p_cor["source_has_risks"] and p_cor["eligible_floors"] == [], p_cor
+
+    # Case D: Valid low-risk complete 3F corridor packaged via export_handoff_bundle -> unique *.workbench_state.json
+    #         per floor, zero collision, and 3F 156.73 m2 STILL cleanly auto-recommends ONLY 2F!
     assert s3.undo(run_export=False)["status"] == "OK" and s3.undo(run_export=False)["status"] == "OK"
+    from shapely.affinity import translate
+    ref3_dxf = next(p for p in (d / "raw").rglob("*3F_edit_rooms.dxf") if "修改后" in str(p))
+    rs3 = rw.WorkbenchSession(ref3_dxf, out_dir=d / "_ref3")
+    rm_corr = next(r for r in rs3.rooms if "走道" in r.name)
+    sl, rl = {}, {}
+    for t, p in s3.labels: sl.setdefault(t, []).append(p)
+    for t, p in rs3.labels: rl.setdefault(t, []).append(p)
+    dxs = sorted(sl[t][0].x - rl[t][0].x for t in sl if len(sl[t]) == 1 and len(rl.get(t, [])) == 1)
+    dys = sorted(sl[t][0].y - rl[t][0].y for t in sl if len(sl[t]) == 1 and len(rl.get(t, [])) == 1)
+    p3_clean = translate(rm_corr.polygon, xoff=dxs[len(dxs) // 2], yoff=dys[len(dys) // 2])
+    assert s3.confirm_candidate(
+        list(p3_clean.exterior.coords)[:-1],
+        holes=[list(r.coords)[:-1] for r in p3_clean.interiors],
+        name="走道", run_export=False, boundary_verified=True,
+    )["status"] == "OK"
+    bundle = mwb.export_handoff_bundle(d / "handoff_pkg")
+    assert bundle["status"] == "OK" and len(bundle["files"]) == 5
+    mwb_pkg = rw.MultiFloorWorkbench([Path(f["dxf"]) for f in bundle["files"]], out_dir=d / "wb_from_pkg")
+    assert mwb_pkg.sessions["3F"].sidecar_state_status == "OK"
+    idx_pkg = next(i for i, r in enumerate(mwb_pkg.sessions["3F"].rooms) if r.name == "走道")
+    p_pkg = mwb_pkg.preview_cross_floor_sync("3F", idx_pkg)
+    assert p_pkg["status"] == "OK" and not p_pkg["source_has_risks"] and p_pkg["eligible_floors"] == ["2F"], p_pkg
+    assert s3.undo(run_export=False)["status"] == "OK"
 
     # 2. #22 comment regression: verify exact NO_CANDIDATE diagnostics across ALL 20 markers on 2F-6F!
     counts = {"ON_WALL_OR_LINE": 0, "SWALLOWED_BY_CLOSING": 0, "FILTERED_TOO_SMALL": 0}

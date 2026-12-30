@@ -122,6 +122,51 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _check_dir_writable(path: Path) -> Optional[str]:
+    """Probe whether a directory can actually create & remove a file/dir (#30)."""
+    probe_dir = path / f".write_probe_{time.time_ns()}"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe_dir.mkdir(parents=False, exist_ok=False)
+        probe_file = probe_dir / "ok"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink()
+        probe_dir.rmdir()
+        return None
+    except OSError as exc:
+        try:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+        except Exception:
+            pass
+        return f"{type(exc).__name__}: 目录不可写"
+
+
+def _load_valid_sidecar_state(dxf_path: Path) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Load & validate per-file or sibling workbench_state.json (#31).
+
+    Returns (state_dict_or_None, status_str) where status_str is one of:
+      "OK" | "MISSING" | "CORRUPT" | "MISMATCH"
+    """
+    candidates = [
+        dxf_path.with_suffix(".workbench_state.json"),
+        dxf_path.parent / "workbench_state.json",
+    ]
+    found_path = next((p for p in candidates if p.exists()), None)
+    if found_path is None:
+        return None, "MISSING"
+    try:
+        data = json.loads(found_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, "CORRUPT"
+    if not isinstance(data, dict) or not isinstance(data.get("rooms"), list):
+        return None, "CORRUPT"
+    recorded_dxf = str(data.get("edit_dxf") or "")
+    recorded_name = str(data.get("edit_dxf_name") or (Path(recorded_dxf).name if recorded_dxf else ""))
+    if recorded_name and recorded_name != dxf_path.name:
+        return None, "MISMATCH"
+    return data, "OK"
+
+
 class WorkbenchSession:
     """Stateful, non-destructive single-floor click-to-fill review session (testable headlessly)."""
 
@@ -137,14 +182,8 @@ class WorkbenchSession:
             raise FileNotFoundError(f"Edit DXF not found: {self.src_dxf}")
         self.src_sha256 = _file_sha256(self.src_dxf)
 
-        # Detect if user opened a previously saved revision inside rev_NNN/ (#26)
-        sibling_state_path = self.src_dxf.parent / "workbench_state.json"
-        prior_state: Optional[Dict[str, Any]] = None
-        if sibling_state_path.exists():
-            try:
-                prior_state = json.loads(sibling_state_path.read_text(encoding="utf-8"))
-            except Exception:
-                prior_state = None
+        # Detect if user opened a previously saved revision inside rev_NNN/ or handoff bundle (#26/#31)
+        prior_state, self.sidecar_state_status = _load_valid_sidecar_state(self.src_dxf)
 
         if out_dir:
             self.out_dir = Path(out_dir).resolve()
@@ -209,7 +248,7 @@ class WorkbenchSession:
         self.labels: List[Tuple[str, Point]] = []
         self.rooms: List[WorkbenchRoom] = []
 
-        raw_room_polys: List[Tuple[Polygon, str, str, str, str, str]] = []
+        raw_room_polys: List[Tuple[Polygon, str, str, str, str, str, str, List[str]]] = []
         for e in msp:
             layer = e.dxf.layer
             u_layer = layer.upper()
@@ -238,7 +277,8 @@ class WorkbenchSession:
             elif u_layer == "IES_ROOMS":
                 p = cad2ies._entity_to_closed_poly(e)
                 if p is not None and p.area >= 0.5:
-                    auto_sig = auto_id = fallback_name = bv_tag = bv_sig = ""
+                    auto_sig = auto_id = fallback_name = bv_tag = bv_sig = br_sig = ""
+                    xdata_risks: List[str] = []
                     if e.has_xdata("CAD2IES"):
                         for code, val in e.get_xdata("CAD2IES"):
                             if code != 1000:
@@ -251,23 +291,27 @@ class WorkbenchSession:
                                 bv_tag, bv_sig = "BV", val[3:]
                             elif val.startswith("BU:"):
                                 bv_tag, bv_sig = "BU", val[3:]
+                            elif val.startswith("BR:"):
+                                br_sig = val[3:]
+                            elif val.startswith("RK:"):
+                                xdata_risks.append(val[3:])
                             elif val.startswith("Room_"):
                                 fallback_name = val
-                    raw_room_polys.append((p, auto_sig, auto_id, fallback_name, bv_tag, bv_sig))
+                    raw_room_polys.append((p, auto_sig, auto_id, fallback_name, bv_tag, bv_sig, br_sig, xdata_risks))
 
         # Apply interior voids to parent room polygons
         for hole in self.voids:
             parents = [
-                i for i, (p, _, _, _, _, _) in enumerate(raw_room_polys)
+                i for i, (p, _, _, _, _, _, _, _) in enumerate(raw_room_polys)
                 if p.area > hole.area and p.contains(hole) and p.boundary.disjoint(hole)
             ]
             if parents:
                 i = min(parents, key=lambda j: raw_room_polys[j][0].area)
-                p, sig, aid, fb, bvt, bvs = raw_room_polys[i]
-                raw_room_polys[i] = (p.difference(hole), sig, aid, fb, bvt, bvs)
+                p, sig, aid, fb, bvt, bvs, brs, xrk = raw_room_polys[i]
+                raw_room_polys[i] = (p.difference(hole), sig, aid, fb, bvt, bvs, brs, xrk)
 
         raw_room_polys.sort(key=lambda t: (-t[0].centroid.y, t[0].centroid.x))
-        for idx, (poly, sig, aid, fb, bvt, bvs) in enumerate(raw_room_polys, start=1):
+        for idx, (poly, sig, aid, fb, bvt, bvs, brs, xrk) in enumerate(raw_room_polys, start=1):
             nm, hits = cad2ies._pick_room_name(poly, self.labels, 0.15, fb or f"Room_{idx}")
             cur_sig = cad2ies._poly_sig(poly)
             pr = prior_by_sig.get(cur_sig)
@@ -276,23 +320,36 @@ class WorkbenchSession:
                 b_ver = bool(pr.get("boundary_verified", False)) and str(pr.get("verified_sig") or "") == cur_sig
                 v_sig = cur_sig if b_ver else ""
                 reasons = list(pr.get("review_reasons") or [])
-                obj_risks = list(pr.get("objective_risks") or [])
+                obj_risks = list(dict.fromkeys(list(pr.get("objective_risks") or []) + list(xrk)))
                 exp_area = pr.get("exported_area_m2")
                 exp_adj = pr.get("exported_adjacent_count")
                 exp_sw = pr.get("exported_shared_wall_m2")
             elif bvt == "BV":
                 status = "auto" if sig else "added"
+                obj_risks = list(dict.fromkeys(xrk))
                 if bvs == cur_sig:
                     b_ver, v_sig, reasons = True, cur_sig, []
+                    if brs == cur_sig and not obj_risks:
+                        obj_risks.append("DXF 携带风险标记：该轮廓存在未修正的客观风险")
+                    # #31: Standalone/corrupt/mismatched state file for a manual/added frame must NOT auto-select cross-floor targets!
+                    if status != "auto" and self.sidecar_state_status != "OK":
+                        state_msg = {
+                            "MISSING": "缺少复核记录（未附带配套 workbench_state.json），默认不自动跨层推荐",
+                            "CORRUPT": "配套复核状态文件已损坏，默认不自动跨层推荐",
+                            "MISMATCH": "配套复核状态文件与当前 DXF 错配，默认不自动跨层推荐",
+                        }.get(self.sidecar_state_status, "缺少有效复核记录，默认不自动跨层推荐")
+                        if state_msg not in obj_risks:
+                            obj_risks.append(state_msg)
                 else:
                     b_ver, v_sig, reasons = False, "", ["轮廓已变更，需重新核对边界"]
-                obj_risks = []
                 exp_area = exp_adj = exp_sw = None
             elif bvt == "BU":
                 status = "auto" if sig else "added"
                 b_ver, v_sig = False, ""
                 reasons = ["轮廓已变更，需重新核对边界"] if (bvs and bvs != cur_sig) else ["边界待人工核对"]
-                obj_risks = []
+                obj_risks = list(dict.fromkeys(xrk))
+                if brs == cur_sig and not obj_risks:
+                    obj_risks.append("DXF 携带风险标记：该轮廓存在未修正的客观风险")
                 exp_area = exp_adj = exp_sw = None
             else:
                 # Fresh _edit_rooms.dxf: unmodified auto frames keep verified=True; externally edited frames need review
@@ -302,7 +359,7 @@ class WorkbenchSession:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["自动框轮廓已变动，需核对边界"]
                 else:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["手工框边界待核对"]
-                obj_risks = []
+                obj_risks = list(dict.fromkeys(xrk))
                 exp_area = exp_adj = exp_sw = None
 
             self.rooms.append(
@@ -1065,6 +1122,12 @@ class WorkbenchSession:
             if not r.labels and r.name:
                 xdata.append((1000, r.name))
             xdata.append((1000, f"{'BV' if r.is_boundary_verified else 'BU'}:{r.poly_sig}"))
+            if r.objective_risks:
+                xdata.append((1000, f"BR:{r.poly_sig}"))
+                for rk in r.objective_risks[:6]:
+                    short_rk = str(rk).replace("\n", " ").strip()[:80]
+                    if short_rk:
+                        xdata.append((1000, f"RK:{short_rk}"))
             if xdata:
                 frame.set_xdata("CAD2IES", xdata)
             for ring in poly.interiors:
@@ -1088,130 +1151,155 @@ class WorkbenchSession:
         doc.saveas(dxf_path)
 
     def _save_and_export(self, run_export: bool = True) -> Dict[str, Any]:
-        """Write a new exclusive rev_NNN copy via staging and promote only on valid export (#26)."""
-        rev_tag, rev_dir = self._allocate_revision_dir()
-        base_stem = re.sub(r"_rev_\d+$", "", self.src_dxf.stem.removesuffix("_edit_rooms"))
-        dxf_name = f"{base_stem}_{rev_tag}_edit_rooms.dxf"
+        """Write a new exclusive rev_NNN copy via staging and promote only on valid export (#26/#30)."""
+        rev_tag = ""
+        rev_dir: Optional[Path] = None
+        try:
+            rev_tag, rev_dir = self._allocate_revision_dir()
+            base_stem = re.sub(r"_rev_\d+$", "", self.src_dxf.stem.removesuffix("_edit_rooms"))
+            dxf_name = f"{base_stem}_{rev_tag}_edit_rooms.dxf"
 
-        staging_dir = rev_dir / "_staging"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        staged_dxf = staging_dir / dxf_name
-        self._write_workbench_dxf(staged_dxf)
+            staging_dir = rev_dir / "_staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            staged_dxf = staging_dir / dxf_name
+            self._write_workbench_dxf(staged_dxf)
 
-        export_info: Dict[str, Any] = {
-            "edit_dxf": "",
-            "version": rev_tag,
-            "revision_dir": str(rev_dir),
-            "exported": False,
-        }
+            export_info: Dict[str, Any] = {
+                "edit_dxf": "",
+                "version": rev_tag,
+                "revision_dir": str(rev_dir),
+                "exported": False,
+            }
 
-        if run_export:
-            staged_exp = staging_dir / "export"
-            rc = cad2ies.main([str(staged_dxf), "--mode", "rooms", "--out", str(staged_exp)])
-            mf_path = staged_exp / "run_manifest.json"
-            mf = json.loads(mf_path.read_text(encoding="utf-8")) if mf_path.exists() else {}
-            if rc != 0 or mf.get("status") != "OK":
-                # Keep previous published version intact; do NOT promote broken staging!
-                failed_dir = self.out_dir / f"_failed_{rev_tag}_{time.time_ns()}"
+            if run_export:
+                staged_exp = staging_dir / "export"
+                rc = cad2ies.main([str(staged_dxf), "--mode", "rooms", "--out", str(staged_exp)])
+                mf_path = staged_exp / "run_manifest.json"
+                mf = json.loads(mf_path.read_text(encoding="utf-8")) if mf_path.exists() else {}
+                if rc != 0 or mf.get("status") != "OK":
+                    failed_dir = self.out_dir / f"_failed_{rev_tag}_{time.time_ns()}"
+                    try:
+                        rev_dir.rename(failed_dir)
+                    except OSError:
+                        pass
+                    return {
+                        "exported": False,
+                        "failed": True,
+                        "version": rev_tag,
+                        "exit_code": rc,
+                        "status": mf.get("status", "EXPORT_FAILED"),
+                        "message": "导出校验未通过，已保留上一个成功版本不变。",
+                    }
+
+                # Promote staged DXF and export cleanly into rev_NNN/
+                final_dxf = rev_dir / dxf_name
+                final_exp = rev_dir / "export"
+                staged_dxf.replace(final_dxf)
+                staged_exp.replace(final_exp)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+                # Sync real exported model metrics & review_labels.csv
+                pre_risks = [list(r.objective_risks) for r in self.rooms]
+                self._sync_export_room_metrics(final_exp)
+                if [list(r.objective_risks) for r in self.rooms] != pre_risks:
+                    # Keep DXF XDATA risk markers 100% synced with post-export risks (#31)!
+                    self._write_workbench_dxf(final_dxf)
+                rev_csv = final_exp / mf["review_labels_csv"] if mf.get("review_labels_csv") else None
+                if rev_csv and rev_csv.exists():
+                    with rev_csv.open(encoding="utf-8-sig", newline="") as f:
+                        self.review_items = [
+                            {
+                                "floor": self.floor_label,
+                                "model_floor": row["floor"],
+                                "status": row["status"],
+                                "label": row["label"],
+                                "x_m": float(row["x_m"]),
+                                "y_m": float(row["y_m"]),
+                                "matched_rooms": row.get("matched_rooms", ""),
+                                "nearest_room": row.get("nearest_room", ""),
+                                "distance_m": row.get("distance_m", ""),
+                                "note": row.get("note", ""),
+                            }
+                            for row in csv.DictReader(f)
+                        ]
+                elif mf.get("status") == "OK" and mf.get("review_labels_count") == 0:
+                    self.review_items = []
+
+                export_info.update({
+                    "edit_dxf": str(final_dxf),
+                    "exported": True,
+                    "exit_code": rc,
+                    "export_dir": str(final_exp),
+                    "status": mf.get("status", "OK"),
+                    "published_files": mf.get("published_files", []),
+                    "review_labels_count": mf.get("review_labels_count", len(self.review_items)),
+                })
+            else:
+                final_dxf = rev_dir / dxf_name
+                staged_dxf.replace(final_dxf)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                export_info["edit_dxf"] = str(final_dxf)
+
+            # Persist workbench_state.json for reopen traceability (#26/#28/#31)
+            state_record = {
+                "revision": rev_tag,
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "source_name": self.src_dxf.name,
+                "source_sha256": self.src_sha256,
+                "floor": self.floor_label,
+                "model_floor": self.model_floor,
+                "height_m": self.height_m,
+                "edit_dxf": str(final_dxf),
+                "edit_dxf_name": final_dxf.name,
+                "edit_total_area_m2": round(sum(r.polygon.area for r in self.rooms), 2),
+                "exported_total_area_m2": self.exported_total_area_m2,
+                "rooms": [
+                    {
+                        "room_id": r.room_id,
+                        "name": r.name,
+                        "status": r.status,
+                        "poly_sig": r.poly_sig,
+                        "edit_area_m2": round(r.polygon.area, 2),
+                        "exported_area_m2": r.exported_area_m2,
+                        "exported_adjacent_count": r.exported_adjacent_count,
+                        "exported_shared_wall_m2": r.exported_shared_wall_m2,
+                        "boundary_verified": r.is_boundary_verified,
+                        "verified_sig": r.verified_sig,
+                        "review_reasons": list(r.review_reasons),
+                        "objective_risks": list(r.objective_risks),
+                        "batch_eligible": r.is_batch_eligible,
+                    }
+                    for r in self.rooms
+                ],
+            }
+            (rev_dir / "workbench_state.json").write_text(
+                json.dumps(state_record, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            self.version += 1
+            self.last_revision_tag = rev_tag
+            self.last_saved_dxf = final_dxf
+            self.last_export = export_info
+            self.existing_revisions = self._scan_existing_revisions()
+            return export_info
+        except Exception as exc:
+            if rev_dir is not None and rev_dir.exists():
                 try:
+                    failed_dir = self.out_dir / f"_failed_{rev_tag or 'io'}_{time.time_ns()}"
                     rev_dir.rename(failed_dir)
                 except OSError:
-                    pass
-                return {
-                    "exported": False,
-                    "failed": True,
-                    "version": rev_tag,
-                    "exit_code": rc,
-                    "status": mf.get("status", "EXPORT_FAILED"),
-                    "message": "导出校验未通过，已保留上一个成功版本不变。",
-                }
-
-            # Promote staged DXF and export cleanly into rev_NNN/
-            final_dxf = rev_dir / dxf_name
-            final_exp = rev_dir / "export"
-            staged_dxf.replace(final_dxf)
-            staged_exp.replace(final_exp)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-
-            # Sync real exported model metrics & review_labels.csv
-            self._sync_export_room_metrics(final_exp)
-            rev_csv = final_exp / mf["review_labels_csv"] if mf.get("review_labels_csv") else None
-            if rev_csv and rev_csv.exists():
-                with rev_csv.open(encoding="utf-8-sig", newline="") as f:
-                    self.review_items = [
-                        {
-                            "floor": self.floor_label,
-                            "model_floor": row["floor"],
-                            "status": row["status"],
-                            "label": row["label"],
-                            "x_m": float(row["x_m"]),
-                            "y_m": float(row["y_m"]),
-                            "matched_rooms": row.get("matched_rooms", ""),
-                            "nearest_room": row.get("nearest_room", ""),
-                            "distance_m": row.get("distance_m", ""),
-                            "note": row.get("note", ""),
-                        }
-                        for row in csv.DictReader(f)
-                    ]
-            elif mf.get("status") == "OK" and mf.get("review_labels_count") == 0:
-                self.review_items = []
-
-            export_info.update({
-                "edit_dxf": str(final_dxf),
-                "exported": True,
-                "exit_code": rc,
-                "export_dir": str(final_exp),
-                "status": mf.get("status", "OK"),
-                "published_files": mf.get("published_files", []),
-                "review_labels_count": mf.get("review_labels_count", len(self.review_items)),
-            })
-        else:
-            final_dxf = rev_dir / dxf_name
-            staged_dxf.replace(final_dxf)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            export_info["edit_dxf"] = str(final_dxf)
-
-        # Persist workbench_state.json for reopen traceability (#26/#28)
-        state_record = {
-            "revision": rev_tag,
-            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "source_name": self.src_dxf.name,
-            "source_sha256": self.src_sha256,
-            "floor": self.floor_label,
-            "model_floor": self.model_floor,
-            "height_m": self.height_m,
-            "edit_dxf": str(final_dxf),
-            "edit_total_area_m2": round(sum(r.polygon.area for r in self.rooms), 2),
-            "exported_total_area_m2": self.exported_total_area_m2,
-            "rooms": [
-                {
-                    "room_id": r.room_id,
-                    "name": r.name,
-                    "status": r.status,
-                    "poly_sig": r.poly_sig,
-                    "edit_area_m2": round(r.polygon.area, 2),
-                    "exported_area_m2": r.exported_area_m2,
-                    "exported_adjacent_count": r.exported_adjacent_count,
-                    "exported_shared_wall_m2": r.exported_shared_wall_m2,
-                    "boundary_verified": r.is_boundary_verified,
-                    "verified_sig": r.verified_sig,
-                    "review_reasons": list(r.review_reasons),
-                    "objective_risks": list(r.objective_risks),
-                    "batch_eligible": r.is_batch_eligible,
-                }
-                for r in self.rooms
-            ],
-        }
-        (rev_dir / "workbench_state.json").write_text(
-            json.dumps(state_record, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-
-        self.version += 1
-        self.last_revision_tag = rev_tag
-        self.last_saved_dxf = final_dxf
-        self.last_export = export_info
-        self.existing_revisions = self._scan_existing_revisions()
-        return export_info
+                    try:
+                        shutil.rmtree(rev_dir, ignore_errors=True)
+                    except Exception:
+                        pass
+            return {
+                "exported": False,
+                "failed": True,
+                "version": rev_tag,
+                "status": "IO_ERROR",
+                "error_type": type(exc).__name__,
+                "message": f"写入或发布版本目录失败（{type(exc).__name__}），已保留上一个成功版本不变。",
+            }
 
     def confirm_candidate(
         self,
@@ -1774,6 +1862,106 @@ class MultiFloorWorkbench:
             "targets": targets,
         }
 
+    @staticmethod
+    def _capture_floor_recovery(tsess: WorkbenchSession) -> Dict[str, Any]:
+        return {
+            "state": tsess._snapshot(op_id=tsess.latest_op_id, batch_id=tsess.latest_batch_id),
+            "history": copy.deepcopy(tsess.history),
+            "op_seq": tsess._op_seq,
+            "last_saved_dxf": tsess.last_saved_dxf,
+            "last_export": copy.deepcopy(tsess.last_export),
+            "last_revision_tag": tsess.last_revision_tag,
+            "version": tsess.version,
+        }
+
+    @staticmethod
+    def _restore_floor_recovery(
+        tsess: WorkbenchSession,
+        rinfo: Dict[str, Any],
+        aborted_rev_dir: Optional[Path] = None,
+        tag: str = "aborted_batch",
+    ) -> Optional[str]:
+        """Restore a floor session to exact pre-batch state and quarantine any aborted revision dir (#30)."""
+        err: Optional[str] = None
+        st = rinfo["state"]
+        tsess.rooms = st["rooms"]
+        tsess.labels = st["labels"]
+        tsess.extra_bridges = st["extra_bridges"]
+        tsess.ignored_seals = st["ignored_seals"]
+        tsess.exported_total_area_m2 = st["exported_total_area_m2"]
+        tsess.latest_op_id = st["op_id"]
+        tsess.latest_batch_id = st["batch_id"]
+        tsess.history = rinfo["history"]
+        tsess._op_seq = rinfo["op_seq"]
+        tsess.last_saved_dxf = rinfo["last_saved_dxf"]
+        tsess.last_export = rinfo["last_export"]
+        tsess.last_revision_tag = rinfo["last_revision_tag"]
+        tsess.version = rinfo["version"]
+        if aborted_rev_dir and aborted_rev_dir.exists():
+            try:
+                aborted_rev_dir.rename(tsess.out_dir / f"_{tag}_{aborted_rev_dir.name}_{time.time_ns()}")
+            except OSError as exc:
+                err = f"{type(exc).__name__}: 无法清理中止目录 {aborted_rev_dir.name}"
+        try:
+            tsess.existing_revisions = tsess._scan_existing_revisions()
+        except OSError:
+            pass
+        tsess._invalidate_cache()
+        tsess.review_items = tsess._compute_review_items()
+        return err
+
+    def export_handoff_bundle(self, dest_dir: Path | str) -> Dict[str, Any]:
+        """Copy each floor's latest DXF + uniquely named *.workbench_state.json for collision-free handoff (#31)."""
+        dest = Path(dest_dir).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        bundled: List[Dict[str, str]] = []
+        for fl in self.floor_order:
+            s = self.sessions[fl]
+            src_dxf = s.last_saved_dxf if (s.last_saved_dxf and s.last_saved_dxf.exists()) else s.src_dxf
+            dst_dxf = dest / src_dxf.name
+            shutil.copy2(src_dxf, dst_dxf)
+            src_state = src_dxf.parent / "workbench_state.json"
+            if not src_state.exists():
+                src_state = src_dxf.with_suffix(".workbench_state.json")
+            dst_state = dst_dxf.with_suffix(".workbench_state.json")
+            if src_state.exists():
+                shutil.copy2(src_state, dst_state)
+            else:
+                rec = {
+                    "revision": s.last_revision_tag or "source",
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "source_name": s.src_dxf.name,
+                    "source_sha256": s.src_sha256,
+                    "floor": s.floor_label,
+                    "model_floor": s.model_floor,
+                    "height_m": s.height_m,
+                    "edit_dxf": str(dst_dxf),
+                    "edit_dxf_name": dst_dxf.name,
+                    "edit_total_area_m2": round(sum(r.polygon.area for r in s.rooms), 2),
+                    "exported_total_area_m2": s.exported_total_area_m2,
+                    "rooms": [
+                        {
+                            "room_id": r.room_id,
+                            "name": r.name,
+                            "status": r.status,
+                            "poly_sig": r.poly_sig,
+                            "edit_area_m2": round(r.polygon.area, 2),
+                            "exported_area_m2": r.exported_area_m2,
+                            "exported_adjacent_count": r.exported_adjacent_count,
+                            "exported_shared_wall_m2": r.exported_shared_wall_m2,
+                            "boundary_verified": r.is_boundary_verified,
+                            "verified_sig": r.verified_sig,
+                            "review_reasons": list(r.review_reasons),
+                            "objective_risks": list(r.objective_risks),
+                            "batch_eligible": r.is_batch_eligible,
+                        }
+                        for r in s.rooms
+                    ],
+                }
+                dst_state.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            bundled.append({"floor": fl, "dxf": str(dst_dxf), "state": str(dst_state)})
+        return {"status": "OK", "dest_dir": str(dest), "files": bundled}
+
     def apply_cross_floor_sync(
         self,
         src_floor: str,
@@ -1781,7 +1969,7 @@ class MultiFloorWorkbench:
         selected_floors: Sequence[str],
         run_export: bool = True,
     ) -> Dict[str, Any]:
-        """Apply a verified room contour to user-selected floors atomically (with all-or-nothing rollback, #22 M2)."""
+        """Apply a verified room contour to user-selected floors atomically (exception-safe all-or-nothing, #22/#30)."""
         prev = self.preview_cross_floor_sync(src_floor, room_index)
         if prev.get("status") != "OK":
             return prev
@@ -1805,34 +1993,59 @@ class MultiFloorWorkbench:
                     "message": f"目标楼层 {fl} 无法对齐，拒绝跨层写入。",
                 }
 
-        self._batch_seq += 1
-        batch_id = f"batch_{self._batch_seq:03d}"
-        applied: List[Dict[str, Any]] = []
-        applied_floors: List[str] = []
-        floor_ops: Dict[str, str] = {}
+        # Pre-flight writability probe on ALL target floors BEFORE mutating any floor (#30)
         for fl in selected_set:
-            tinfo = tgt_map[fl]
-            tsess = self.sessions[fl]
-            res = tsess.confirm_candidate(
-                tinfo["projected_polygon"],
-                holes=tinfo["projected_holes"],
-                name=prev["room_name"],
-                run_export=run_export,
-                boundary_verified=True,
-                review_reasons=(),
-                objective_risks=prev.get("source_warnings", ()),
-                batch_id=batch_id,
-            )
-            if res.get("status") != "OK":
-                # Roll back already-applied floors in this batch so batch stays atomic!
-                for prev_fl in reversed(applied_floors):
-                    self.sessions[prev_fl].undo(run_export=run_export)
+            werr = _check_dir_writable(self.sessions[fl].out_dir)
+            if werr:
                 return {
                     "status": "BATCH_FAILED",
                     "failed_floor": fl,
-                    "message": f"楼层 {fl} 写入失败（{res.get('message') or res.get('status')}），已自动回滚本批所有楼层。",
+                    "manual_check_floors": [],
+                    "message": f"楼层 {fl} 输出目录不可写（{werr}），已取消整批同步，所有楼层未做改动。",
                 }
-            applied_floors.append(fl)
+
+        recovery = {fl: self._capture_floor_recovery(self.sessions[fl]) for fl in selected_set}
+        self._batch_seq += 1
+        batch_id = f"batch_{self._batch_seq:03d}"
+        applied: List[Dict[str, Any]] = []
+        done_floors: List[Tuple[str, Optional[Path]]] = []
+        floor_ops: Dict[str, str] = {}
+
+        for fl in selected_set:
+            tinfo = tgt_map[fl]
+            tsess = self.sessions[fl]
+            try:
+                res = tsess.confirm_candidate(
+                    tinfo["projected_polygon"],
+                    holes=tinfo["projected_holes"],
+                    name=prev["room_name"],
+                    run_export=run_export,
+                    boundary_verified=True,
+                    review_reasons=(),
+                    objective_risks=prev.get("source_warnings", ()),
+                    batch_id=batch_id,
+                )
+            except Exception as exc:
+                res = {"status": "IO_ERROR", "message": f"{type(exc).__name__}: 写入失败"}
+
+            if res.get("status") != "OK":
+                manual_check: List[str] = []
+                # Roll back current failing floor AND every previously applied floor!
+                if self._restore_floor_recovery(tsess, recovery[fl], tag="aborted_batch_apply"):
+                    manual_check.append(fl)
+                for rfl, aborted_dir in reversed(done_floors):
+                    if self._restore_floor_recovery(self.sessions[rfl], recovery[rfl], aborted_dir, tag="aborted_batch_apply"):
+                        manual_check.append(rfl)
+                extra = f"（需人工核对楼层：{'、'.join(manual_check)}）" if manual_check else ""
+                return {
+                    "status": "BATCH_FAILED",
+                    "failed_floor": fl,
+                    "manual_check_floors": manual_check,
+                    "message": f"楼层 {fl} 写入失败（{res.get('message') or res.get('status')}），已回滚本批所有楼层{extra}。修复目录权限后可重试。",
+                }
+
+            rev_dir_str = (res.get("export") or {}).get("revision_dir")
+            done_floors.append((fl, Path(rev_dir_str) if rev_dir_str else None))
             floor_ops[fl] = str(res["op_id"])
             applied.append({
                 "floor": fl,
@@ -1842,6 +2055,7 @@ class MultiFloorWorkbench:
                 "export": res["export"],
             })
 
+        applied_floors = [fl for fl, _ in done_floors]
         batch_rec = {
             "batch_id": batch_id,
             "source_floor": src_floor,
@@ -1862,14 +2076,7 @@ class MultiFloorWorkbench:
         }
 
     def undo_batch(self, run_export: bool = True) -> Dict[str, Any]:
-        """Undo the most recent cross-floor batch ONLY if EVERY affected floor's top op still matches (#29).
-
-        - Pre-flight verifies unique op_id & batch_id on every target floor before mutating anything.
-        - Rejects with BATCH_UNDO_CONFLICT (leaving all floors, exports & batch_history untouched) if any
-          floor had subsequent single-floor edits or was individually undone.
-        - Rolls back already-undone floors if any floor fails re-export during batch undo, and pops
-          batch_history ONLY after every floor succeeds.
-        """
+        """Undo the most recent cross-floor batch ONLY if EVERY affected floor's top op still matches (#29/#30)."""
         if not self.batch_history:
             return {"status": "EMPTY", "message": "没有可撤销的跨层批量操作。"}
         rec = self.batch_history[-1]
@@ -1903,62 +2110,50 @@ class MultiFloorWorkbench:
                 "message": f"拒绝整批撤销 {batch_id}以防误撤：{desc}。请先处理冲突楼层或逐层撤销。",
             }
 
-        # 2. Capture recovery snapshots for all affected floors before executing any undo
-        recovery: Dict[str, Dict[str, Any]] = {}
+        # 2. Pre-flight writability probe on ALL affected floors (#30)
         for fl in rec["affected_floors"]:
-            tsess = self.sessions[fl]
-            recovery[fl] = {
-                "state": tsess._snapshot(op_id=tsess.latest_op_id, batch_id=tsess.latest_batch_id),
-                "top_snap": copy.deepcopy(tsess.history[-1]),
-                "last_saved_dxf": tsess.last_saved_dxf,
-                "last_export": copy.deepcopy(tsess.last_export),
-                "last_revision_tag": tsess.last_revision_tag,
-                "version": tsess.version,
-            }
-
-        # 3. Execute undo floor by floor; roll back already-undone floors if ANY floor fails!
-        restored: List[Dict[str, Any]] = []
-        done_floors: List[Tuple[str, Optional[Path]]] = []
-        for fl in rec["affected_floors"]:
-            tsess = self.sessions[fl]
-            u = tsess.undo(run_export=run_export)
-            if u.get("status") != "OK":
-                # Roll back every floor already undone in this batch call!
-                for rfl, aborted_rev_dir in reversed(done_floors):
-                    rsess = self.sessions[rfl]
-                    rinfo = recovery[rfl]
-                    st = rinfo["state"]
-                    rsess.rooms = st["rooms"]
-                    rsess.labels = st["labels"]
-                    rsess.extra_bridges = st["extra_bridges"]
-                    rsess.ignored_seals = st["ignored_seals"]
-                    rsess.exported_total_area_m2 = st["exported_total_area_m2"]
-                    rsess.latest_op_id = st["op_id"]
-                    rsess.latest_batch_id = st["batch_id"]
-                    rsess.history.append(rinfo["top_snap"])
-                    rsess.last_saved_dxf = rinfo["last_saved_dxf"]
-                    rsess.last_export = rinfo["last_export"]
-                    rsess.last_revision_tag = rinfo["last_revision_tag"]
-                    rsess.version = rinfo["version"]
-                    if aborted_rev_dir and aborted_rev_dir.exists():
-                        try:
-                            aborted_rev_dir.rename(rsess.out_dir / f"_aborted_batch_undo_{aborted_rev_dir.name}_{time.time_ns()}")
-                        except OSError:
-                            pass
-                    rsess.existing_revisions = rsess._scan_existing_revisions()
-                    rsess._invalidate_cache()
-                    rsess.review_items = rsess._compute_review_items()
+            werr = _check_dir_writable(self.sessions[fl].out_dir)
+            if werr:
                 return {
                     "status": "BATCH_UNDO_FAILED",
                     "batch_id": batch_id,
                     "failed_floor": fl,
-                    "message": f"楼层 {fl} 撤销重导失败（{u.get('message') or u.get('status')}），已恢复其余楼层与批次记录。",
+                    "manual_check_floors": [],
+                    "message": f"楼层 {fl} 输出目录不可写（{werr}），已取消整批撤销，所有楼层与批次记录保持不变。",
+                }
+
+        # 3. Capture full recovery snapshots for all affected floors before executing any undo
+        recovery = {fl: self._capture_floor_recovery(self.sessions[fl]) for fl in rec["affected_floors"]}
+
+        # 4. Execute undo floor by floor; roll back failing floor AND already-undone floors if ANY floor fails!
+        restored: List[Dict[str, Any]] = []
+        done_floors: List[Tuple[str, Optional[Path]]] = []
+        for fl in rec["affected_floors"]:
+            tsess = self.sessions[fl]
+            try:
+                u = tsess.undo(run_export=run_export)
+            except Exception as exc:
+                u = {"status": "IO_ERROR", "message": f"{type(exc).__name__}: 写入失败"}
+            if u.get("status") != "OK":
+                manual_check: List[str] = []
+                if self._restore_floor_recovery(tsess, recovery[fl], tag="aborted_batch_undo"):
+                    manual_check.append(fl)
+                for rfl, aborted_rev_dir in reversed(done_floors):
+                    if self._restore_floor_recovery(self.sessions[rfl], recovery[rfl], aborted_rev_dir, tag="aborted_batch_undo"):
+                        manual_check.append(rfl)
+                extra = f"（需人工核对楼层：{'、'.join(manual_check)}）" if manual_check else ""
+                return {
+                    "status": "BATCH_UNDO_FAILED",
+                    "batch_id": batch_id,
+                    "failed_floor": fl,
+                    "manual_check_floors": manual_check,
+                    "message": f"楼层 {fl} 撤销重导失败（{u.get('message') or u.get('status')}），已恢复其余楼层与批次记录{extra}。修复目录权限后可重试。",
                 }
             rev_dir_str = (u.get("export") or {}).get("revision_dir")
             done_floors.append((fl, Path(rev_dir_str) if rev_dir_str else None))
             restored.append({"floor": fl, **u})
 
-        # 4. Pop batch_history ONLY after EVERY floor succeeded!
+        # 5. Pop batch_history ONLY after EVERY floor succeeded!
         self.batch_history.pop()
         return {
             "status": "OK",
