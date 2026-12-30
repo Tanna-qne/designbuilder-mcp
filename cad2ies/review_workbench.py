@@ -48,6 +48,7 @@ from shapely.ops import nearest_points, unary_union
 import cad2ies
 
 AUTO_RADII_MM: Tuple[int, ...] = (60, 150, 300, 450, 600, 750, 1000, 1200, 1500)
+MIN_ROOM_AREA_M2: float = 1.0
 
 
 @dataclass
@@ -176,10 +177,12 @@ class WorkbenchSession:
         out_dir: Optional[Path | str] = None,
         height_m: Optional[float] = None,
         floor_label: str = "",
+        min_area_m2: float = MIN_ROOM_AREA_M2,
     ) -> None:
         self.src_dxf = Path(edit_dxf).resolve()
         if not self.src_dxf.exists():
             raise FileNotFoundError(f"Edit DXF not found: {self.src_dxf}")
+        self.min_area_m2 = max(0.05, float(min_area_m2))
         self.src_sha256 = _file_sha256(self.src_dxf)
 
         # Detect if user opened a previously saved revision inside rev_NNN/ or handoff bundle (#26/#31)
@@ -249,6 +252,7 @@ class WorkbenchSession:
         self.rooms: List[WorkbenchRoom] = []
 
         raw_room_polys: List[Tuple[Polygon, str, str, str, str, str, str, List[str]]] = []
+        filtered_small_polys: List[Polygon] = []
         for e in msp:
             layer = e.dxf.layer
             u_layer = layer.upper()
@@ -276,7 +280,11 @@ class WorkbenchSession:
                     self.voids.append(p)
             elif u_layer == "IES_ROOMS":
                 p = cad2ies._entity_to_closed_poly(e)
-                if p is not None and p.area >= 0.5:
+                if p is not None:
+                    if p.area < self.min_area_m2:
+                        if p.area >= 0.05:
+                            filtered_small_polys.append(p)
+                        continue
                     auto_sig = auto_id = fallback_name = bv_tag = bv_sig = br_sig = ""
                     xdata_risks: List[str] = []
                     if e.has_xdata("CAD2IES"):
@@ -311,10 +319,19 @@ class WorkbenchSession:
                 raw_room_polys[i] = (p.difference(hole), sig, aid, fb, bvt, bvs, brs, xrk)
 
         raw_room_polys.sort(key=lambda t: (-t[0].centroid.y, t[0].centroid.x))
+        owner_polys = [t[0] for t in raw_room_polys] + filtered_small_polys
+        owned_label_indices = {
+            li for li, (_, lpt) in enumerate(self.labels)
+            if any(op.covers(lpt) for op in owner_polys)
+        }
+
+        claimed_ids: List[str] = []
+        pending_rooms: List[Tuple[WorkbenchRoom, str]] = []
         for idx, (poly, sig, aid, fb, bvt, bvs, brs, xrk) in enumerate(raw_room_polys, start=1):
-            nm, hits = cad2ies._pick_room_name(poly, self.labels, 0.15, fb or f"Room_{idx}")
+            nm, hits = cad2ies._pick_room_name(poly, self.labels, 0.15, fb or f"Room_{idx}", owned_label_indices=owned_label_indices)
             cur_sig = cad2ies._poly_sig(poly)
             pr = prior_by_sig.get(cur_sig)
+            preferred_id = ""
             if pr is not None:
                 status = str(pr.get("status") or ("auto" if sig else "modified"))
                 b_ver = bool(pr.get("boundary_verified", False)) and str(pr.get("verified_sig") or "") == cur_sig
@@ -324,6 +341,7 @@ class WorkbenchSession:
                 exp_area = pr.get("exported_area_m2")
                 exp_adj = pr.get("exported_adjacent_count")
                 exp_sw = pr.get("exported_shared_wall_m2")
+                preferred_id = str(pr.get("room_id") or "") or (aid if (sig and cur_sig == sig) else "")
             elif bvt == "BV":
                 status = "auto" if sig else "added"
                 obj_risks = list(dict.fromkeys(xrk))
@@ -343,6 +361,7 @@ class WorkbenchSession:
                 else:
                     b_ver, v_sig, reasons = False, "", ["轮廓已变更，需重新核对边界"]
                 exp_area = exp_adj = exp_sw = None
+                preferred_id = aid if (sig and cur_sig == sig) else ""
             elif bvt == "BU":
                 status = "auto" if sig else "added"
                 b_ver, v_sig = False, ""
@@ -351,10 +370,12 @@ class WorkbenchSession:
                 if brs == cur_sig and not obj_risks:
                     obj_risks.append("DXF 携带风险标记：该轮廓存在未修正的客观风险")
                 exp_area = exp_adj = exp_sw = None
+                preferred_id = aid if (sig and cur_sig == sig) else ""
             else:
                 # Fresh _edit_rooms.dxf: unmodified auto frames keep verified=True; externally edited frames need review
                 if sig and cur_sig == sig:
                     status, b_ver, v_sig, reasons = "auto", True, cur_sig, []
+                    preferred_id = aid
                 elif sig:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["自动框轮廓已变动，需核对边界"]
                 else:
@@ -362,25 +383,49 @@ class WorkbenchSession:
                 obj_risks = list(dict.fromkeys(xrk))
                 exp_area = exp_adj = exp_sw = None
 
-            self.rooms.append(
-                WorkbenchRoom(
-                    name=nm,
-                    polygon=poly,
-                    room_id=aid or f"RM{idx:06d}",
-                    auto_sig=sig if (sig and cur_sig == sig) else "",
-                    auto_id=aid if (sig and cur_sig == sig) else "",
-                    status=status,
-                    labels=hits,
-                    poly_sig=cur_sig,
-                    boundary_verified=b_ver,
-                    verified_sig=v_sig,
-                    review_reasons=reasons,
-                    objective_risks=obj_risks,
-                    exported_area_m2=exp_area,
-                    exported_adjacent_count=exp_adj,
-                    exported_shared_wall_m2=exp_sw,
-                )
+            rm = WorkbenchRoom(
+                name=nm,
+                polygon=poly,
+                room_id="",
+                auto_sig=sig if (sig and cur_sig == sig) else "",
+                auto_id=aid if (sig and cur_sig == sig) else "",
+                status=status,
+                labels=hits,
+                poly_sig=cur_sig,
+                boundary_verified=b_ver,
+                verified_sig=v_sig,
+                review_reasons=reasons,
+                objective_risks=obj_risks,
+                exported_area_m2=exp_area,
+                exported_adjacent_count=exp_adj,
+                exported_shared_wall_m2=exp_sw,
             )
+            pending_rooms.append((rm, preferred_id))
+            if preferred_id:
+                claimed_ids.append(preferred_id)
+
+        # #32: Preserve every uniquely claimed room_id first, then assign fresh non-colliding RM IDs to any remaining rooms!
+        id_counts: Dict[str, int] = {}
+        for cid in claimed_ids:
+            id_counts[cid] = id_counts.get(cid, 0) + 1
+        used_ids: set[str] = set()
+        max_rm_num = 0
+        for cid in claimed_ids:
+            m_rm = re.fullmatch(r"RM(\d+)", cid)
+            if m_rm:
+                max_rm_num = max(max_rm_num, int(m_rm.group(1)))
+        for rm, pref in pending_rooms:
+            if pref and id_counts.get(pref, 0) == 1 and pref not in used_ids:
+                rm.room_id = pref
+                used_ids.add(pref)
+        for rm, _ in pending_rooms:
+            if not rm.room_id:
+                max_rm_num += 1
+                while f"RM{max_rm_num:06d}" in used_ids:
+                    max_rm_num += 1
+                rm.room_id = f"RM{max_rm_num:06d}"
+                used_ids.add(rm.room_id)
+            self.rooms.append(rm)
 
         self.extra_bridges: List[LineString] = []
         self.ignored_seals: List[Polygon] = []
@@ -664,7 +709,7 @@ class WorkbenchSession:
             if diag is not None:
                 diag["outside"].append(r_mm)
             return None
-        if best.area < 0.8:
+        if best.area < self.min_area_m2:
             if diag is not None and best.area > 0.02:
                 diag["too_small"].append((r_mm, float(best.area), best))
             return None
@@ -673,7 +718,7 @@ class WorkbenchSession:
         best = cad2ies._to_largest_poly(best)
         if best is None or not best.is_valid or not best.covers(pt):
             return None
-        if best.area < 0.8:
+        if best.area < self.min_area_m2:
             if diag is not None and best.area > 0.02:
                 diag["too_small"].append((r_mm, float(best.area), best))
             return None
@@ -758,13 +803,13 @@ class WorkbenchSession:
                     "status": "NO_CANDIDATE",
                     "reason_code": "FILTERED_TOO_SMALL",
                     "small_area_m2": round(area_small, 2),
-                    "min_area_m2": 0.8,
+                    "min_area_m2": self.min_area_m2,
                     "close_mm_hit": r_small,
                     "can_try_bridge": False,
                     "diagnostic_highlight": [_coords_2d(poly_small.exterior)],
                     "click": [round(float(x_m), 4), round(float(y_m), 4)],
                     "message": (
-                        f"此处围合出的小格仅 {area_small:.2f} m²（低于最小房间阈值 0.8 m²，"
+                        f"此处围合出的小格仅 {area_small:.2f} m²（低于当前最小房间阈值 {self.min_area_m2:g} m²，"
                         f"常见于电梯轿厢/管井内部线条分割），不是开口未闭合；请偏移到主空间空白处再点。"
                     ),
                 }
@@ -1026,21 +1071,20 @@ class WorkbenchSession:
             )},
         }
 
-    def _sync_export_room_metrics(self, exp_dir: Path) -> None:
-        """Read back actual exported *_rooms.csv so UI displays real model area & adjacency (#22/#28)."""
+    def _sync_export_room_metrics(self, exp_dir: Path) -> Dict[str, Any]:
+        """Globally match exported *_rooms.csv 1-to-1 with geometry sanity guards (#22/#28/#32/#33)."""
         csvs = sorted(exp_dir.glob("*_rooms.csv"))
         if not csvs:
-            return
+            return {"matched_count": 0, "csv_count": 0, "unmatched_rooms": [r.name for r in self.rooms]}
         try:
             with csvs[0].open(encoding="utf-8-sig", newline="") as f:
                 rows = list(csv.DictReader(f))
         except Exception:
-            return
+            return {"matched_count": 0, "csv_count": 0, "unmatched_rooms": [r.name for r in self.rooms]}
         if not rows:
-            return
+            return {"matched_count": 0, "csv_count": 0, "unmatched_rooms": [r.name for r in self.rooms]}
         self.exported_total_area_m2 = round(sum(float(r.get("area_m2") or 0.0) for r in rows), 2)
 
-        # Match exported rows back to self.rooms by room_id or closest centroid in origin-adjusted coords
         ox, oy = 0.0, 0.0
         parts = [p.strip() for p in self.origin_str.split(",")]
         if len(parts) == 2:
@@ -1049,41 +1093,94 @@ class WorkbenchSession:
             except ValueError:
                 ox, oy = 0.0, 0.0
 
-        used_rows: set[int] = set()
+        # Check ID uniqueness on BOTH sides before allowing ID-guided pass 1 (#32)
+        room_id_freq: Dict[str, int] = {}
         for r in self.rooms:
-            best_i = None
-            best_d = 1e9
+            if r.room_id:
+                room_id_freq[r.room_id] = room_id_freq.get(r.room_id, 0) + 1
+        row_id_freq: Dict[str, int] = {}
+        row_meta: List[Tuple[str, float, float, float]] = []
+        for row in rows:
+            rid = (row.get("room_id") or "").strip()
+            if rid:
+                row_id_freq[rid] = row_id_freq.get(rid, 0) + 1
+            try:
+                rx = float(row["cx_m"]) - ox
+                ry = float(row["cy_m"]) - oy
+                ra = float(row.get("area_m2") or 0.0)
+            except Exception:
+                rx, ry, ra = 1e9, 1e9, 0.0
+            row_meta.append((rid, rx, ry, ra))
+
+        matched_map: Dict[int, int] = {}
+        used_rows: set[int] = set()
+
+        # Pass 1: Unique ID match ONLY when geometry & area also agree (never lets a 79m2 corridor steal a 2m2 bath!)
+        row_by_unique_id = {
+            rid: idx for idx, (rid, _, _, _) in enumerate(row_meta)
+            if rid and row_id_freq.get(rid, 0) == 1
+        }
+        for r_idx, r in enumerate(self.rooms):
+            if not r.room_id or room_id_freq.get(r.room_id, 0) != 1:
+                continue
+            row_idx = row_by_unique_id.get(r.room_id)
+            if row_idx is None or row_idx in used_rows:
+                continue
+            _, rx, ry, ra = row_meta[row_idx]
             rc = r.polygon.centroid
-            for idx, row in enumerate(rows):
-                if idx in used_rows:
-                    continue
-                if r.room_id and row.get("room_id") == r.room_id:
-                    best_i = idx
-                    break
-                try:
-                    rx = float(row["cx_m"]) - ox
-                    ry = float(row["cy_m"]) - oy
-                except Exception:
+            d = math.hypot(rx - rc.x, ry - rc.y)
+            area_rel = abs(ra - r.polygon.area) / max(r.polygon.area, ra, 1.0)
+            if d <= 1.5 and area_rel <= 0.30:
+                matched_map[r_idx] = row_idx
+                used_rows.add(row_idx)
+
+        # Pass 2: Global 1-to-1 closest geometric match for all remaining rooms & rows
+        pair_scores: List[Tuple[float, float, int, int]] = []
+        for r_idx, r in enumerate(self.rooms):
+            if r_idx in matched_map:
+                continue
+            rc = r.polygon.centroid
+            for row_idx, (_, rx, ry, ra) in enumerate(row_meta):
+                if row_idx in used_rows:
                     continue
                 d = math.hypot(rx - rc.x, ry - rc.y)
-                if d < best_d:
-                    best_d = d
-                    best_i = idx
-            if best_i is not None and (r.room_id == rows[best_i].get("room_id") or best_d < 2.0):
-                used_rows.add(best_i)
-                row = rows[best_i]
-                r.room_id = row.get("room_id") or r.room_id
-                r.exported_area_m2 = round(float(row.get("area_m2") or 0.0), 2)
-                adj_raw = (row.get("adjacent_room_ids") or "").strip()
-                adj_list = [a for a in re.split(r"[;,\s]+", adj_raw) if a]
-                r.exported_adjacent_count = len(adj_list)
-                r.exported_shared_wall_m2 = round(float(row.get("shared_wall_m2") or 0.0), 2)
-                zero_adj_note = "导出模型无相邻共墙房间（可能与邻室隔墙未配对）"
-                if r.status == "added" and r.exported_adjacent_count == 0:
-                    if zero_adj_note not in r.objective_risks:
-                        r.objective_risks.append(zero_adj_note)
-                elif zero_adj_note in r.objective_risks and (r.exported_adjacent_count or 0) > 0:
-                    r.objective_risks.remove(zero_adj_note)
+                area_rel = abs(ra - r.polygon.area) / max(r.polygon.area, ra, 1.0)
+                if d <= 2.0 and area_rel <= 0.35:
+                    pair_scores.append((d, area_rel, r_idx, row_idx))
+        pair_scores.sort()
+        for _, _, r_idx, row_idx in pair_scores:
+            if r_idx in matched_map or row_idx in used_rows:
+                continue
+            matched_map[r_idx] = row_idx
+            used_rows.add(row_idx)
+
+        unmatched_rooms: List[str] = []
+        zero_adj_note = "导出模型无相邻共墙房间（可能与邻室隔墙未配对）"
+        for r_idx, r in enumerate(self.rooms):
+            if r_idx not in matched_map:
+                r.exported_area_m2 = None
+                r.exported_adjacent_count = None
+                r.exported_shared_wall_m2 = None
+                unmatched_rooms.append(r.name)
+                continue
+            row = rows[matched_map[r_idx]]
+            r.room_id = (row.get("room_id") or "").strip() or r.room_id
+            r.exported_area_m2 = round(float(row.get("area_m2") or 0.0), 2)
+            adj_raw = (row.get("adjacent_room_ids") or "").strip()
+            adj_list = [a for a in re.split(r"[;,\s]+", adj_raw) if a]
+            r.exported_adjacent_count = len(adj_list)
+            r.exported_shared_wall_m2 = round(float(row.get("shared_wall_m2") or 0.0), 2)
+            if r.status == "added" and r.exported_adjacent_count == 0:
+                if zero_adj_note not in r.objective_risks:
+                    r.objective_risks.append(zero_adj_note)
+            elif zero_adj_note in r.objective_risks and (r.exported_adjacent_count or 0) > 0:
+                r.objective_risks.remove(zero_adj_note)
+
+        return {
+            "matched_count": len(matched_map),
+            "csv_count": len(rows),
+            "unmatched_rooms": unmatched_rooms,
+        }
 
     def _write_workbench_dxf(self, dxf_path: Path) -> None:
         doc = ezdxf.readfile(self.base_copy_dxf)
@@ -1173,7 +1270,11 @@ class WorkbenchSession:
 
             if run_export:
                 staged_exp = staging_dir / "export"
-                rc = cad2ies.main([str(staged_dxf), "--mode", "rooms", "--out", str(staged_exp)])
+                rc = cad2ies.main([
+                    str(staged_dxf), "--mode", "rooms",
+                    "--min-area", f"{self.min_area_m2:g}",
+                    "--out", str(staged_exp),
+                ])
                 mf_path = staged_exp / "run_manifest.json"
                 mf = json.loads(mf_path.read_text(encoding="utf-8")) if mf_path.exists() else {}
                 if rc != 0 or mf.get("status") != "OK":
@@ -1191,6 +1292,25 @@ class WorkbenchSession:
                         "message": "导出校验未通过，已保留上一个成功版本不变。",
                     }
 
+                # Verify EVERY confirmed room appears in exported CSV BEFORE promoting (#32/#33)!
+                pre_risks = [list(r.objective_risks) for r in self.rooms]
+                sync_res = self._sync_export_room_metrics(staged_exp)
+                if sync_res["unmatched_rooms"] or sync_res["csv_count"] != len(self.rooms):
+                    failed_dir = self.out_dir / f"_failed_{rev_tag}_{time.time_ns()}"
+                    try:
+                        rev_dir.rename(failed_dir)
+                    except OSError:
+                        pass
+                    miss_str = "、".join(sync_res["unmatched_rooms"][:5]) or f"工作台 {len(self.rooms)} 间 vs CSV {sync_res['csv_count']} 间"
+                    return {
+                        "exported": False,
+                        "failed": True,
+                        "version": rev_tag,
+                        "status": "EXPORT_ROOM_MISMATCH",
+                        "unmatched_rooms": sync_res["unmatched_rooms"],
+                        "message": f"导出核验发现房间未进入模型（{miss_str}），已阻止发布并回滚，请检查最小面积阈值或轮廓几何。",
+                    }
+
                 # Promote staged DXF and export cleanly into rev_NNN/
                 final_dxf = rev_dir / dxf_name
                 final_exp = rev_dir / "export"
@@ -1198,9 +1318,6 @@ class WorkbenchSession:
                 staged_exp.replace(final_exp)
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
-                # Sync real exported model metrics & review_labels.csv
-                pre_risks = [list(r.objective_risks) for r in self.rooms]
-                self._sync_export_room_metrics(final_exp)
                 if [list(r.objective_risks) for r in self.rooms] != pre_risks:
                     # Keep DXF XDATA risk markers 100% synced with post-export risks (#31)!
                     self._write_workbench_dxf(final_dxf)
@@ -1323,8 +1440,15 @@ class WorkbenchSession:
             poly = cad2ies._to_largest_poly(poly)
         except Exception as ex:
             return {"status": "INVALID_POLYGON", "message": f"无效轮廓: {ex}"}
-        if poly is None or poly.area < 0.5:
-            return {"status": "INVALID_POLYGON", "message": "候选面积过小或几何无效。"}
+        if poly is None or poly.is_empty:
+            return {"status": "INVALID_POLYGON", "message": "候选几何无效。"}
+        if poly.area < self.min_area_m2:
+            return {
+                "status": "TOO_SMALL",
+                "area_m2": round(poly.area, 2),
+                "min_area_m2": self.min_area_m2,
+                "message": f"候选面积 {poly.area:.2f} m² 小于当前最小房间阈值 {self.min_area_m2:g} m²，已拦截（未写入房名，未改动邻室）。",
+            }
 
         for r in self.rooms:
             ov = poly.intersection(r.polygon).area
@@ -1604,10 +1728,12 @@ class MultiFloorWorkbench:
         edit_dxfs: Sequence[Path | str],
         out_dir: Optional[Path | str] = None,
         height_m: Optional[float] = None,
+        min_area_m2: float = MIN_ROOM_AREA_M2,
     ) -> None:
         paths = [Path(p).resolve() for p in edit_dxfs]
         if not paths:
             raise ValueError("At least one *_edit_rooms.dxf is required.")
+        self.min_area_m2 = max(0.05, float(min_area_m2))
         self.out_dir = Path(out_dir).resolve() if out_dir else paths[0].parent / "workbench_multifloor"
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1615,12 +1741,16 @@ class MultiFloorWorkbench:
         used_labels: Dict[str, int] = {}
         for p in paths:
             lbl = WorkbenchSession._guess_floor_label(p.stem)
+            if lbl == "F1" and not re.search(r"(\d+F|F\d+|B\d+)", p.stem, re.I):
+                parent_lbl = WorkbenchSession._guess_floor_label(p.parent.name)
+                if re.search(r"(\d+F|F\d+|B\d+)", p.parent.name, re.I):
+                    lbl = parent_lbl
             if lbl in used_labels:
                 used_labels[lbl] += 1
                 lbl = f"{lbl}_{used_labels[lbl]}"
             else:
                 used_labels[lbl] = 1
-            sess = WorkbenchSession(p, out_dir=self.out_dir / lbl, height_m=height_m, floor_label=lbl)
+            sess = WorkbenchSession(p, out_dir=self.out_dir / lbl, height_m=height_m, floor_label=lbl, min_area_m2=self.min_area_m2)
             temp_sessions.append((lbl, sess))
 
         temp_sessions.sort(key=lambda kv: _floor_sort_key(kv[0]))
@@ -1910,23 +2040,88 @@ class MultiFloorWorkbench:
         tsess.review_items = tsess._compute_review_items()
         return err
 
-    def export_handoff_bundle(self, dest_dir: Path | str) -> Dict[str, Any]:
-        """Copy each floor's latest DXF + uniquely named *.workbench_state.json for collision-free handoff (#31)."""
-        dest = Path(dest_dir).resolve()
-        dest.mkdir(parents=True, exist_ok=True)
-        bundled: List[Dict[str, str]] = []
+    def export_handoff_bundle(
+        self,
+        dest_dir: Path | str,
+        allow_new_dir: bool = True,
+    ) -> Dict[str, Any]:
+        """Export each floor's latest DXF + matching *.workbench_state.json + handoff_manifest.json (#31/#34).
+
+        - Guarantees unique per-floor DXF & state filenames BEFORE writing a single byte (no silent overwrite).
+        - Never mixes into a non-empty destination directory: allocates a fresh sibling dir (<name>_v02...)
+          when allow_new_dir=True, or rejects with DEST_NOT_EMPTY when allow_new_dir=False.
+        - Syncs edit_dxf / edit_dxf_name inside each sidecar JSON so reopening validates cleanly.
+        """
+        requested = Path(dest_dir).resolve()
+        created_new_dir = False
+        if requested.exists():
+            if not requested.is_dir():
+                return {"status": "INVALID_DEST", "message": "目标路径不是文件夹。"}
+            if any(requested.iterdir()):
+                if not allow_new_dir:
+                    return {
+                        "status": "DEST_NOT_EMPTY",
+                        "message": "目标交接目录非空，已拒绝写入以避免混入旧楼层文件；请指定空目录或允许自动新建目录。",
+                    }
+                # Atomically allocate a fresh sibling directory so existing user files are NEVER modified or mixed!
+                n = 2
+                while True:
+                    cand_dir = requested.parent / f"{requested.name}_v{n:02d}"
+                    try:
+                        cand_dir.mkdir(parents=False, exist_ok=False)
+                        dest = cand_dir
+                        created_new_dir = True
+                        break
+                    except FileExistsError:
+                        n += 1
+            else:
+                dest = requested
+        else:
+            requested.mkdir(parents=True, exist_ok=True)
+            dest = requested
+
+        # Phase 1: Assign guaranteed-unique filenames for every floor BEFORE writing anything (#34)
+        plan: List[Tuple[str, WorkbenchSession, Path, Path, Path]] = []
+        used_names: set[str] = set()
         for fl in self.floor_order:
             s = self.sessions[fl]
             src_dxf = s.last_saved_dxf if (s.last_saved_dxf and s.last_saved_dxf.exists()) else s.src_dxf
-            dst_dxf = dest / src_dxf.name
+            safe_fl = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", fl).strip("_") or "FLOOR"
+            cand_name = src_dxf.name
+            if not re.match(rf"^{re.escape(safe_fl)}(?:[_\-.]|$)", cand_name, re.I) or cand_name.lower() in used_names:
+                cand_name = f"{safe_fl}_{src_dxf.name}"
+            if cand_name.lower() in used_names:
+                stem = Path(cand_name).stem
+                suf = Path(cand_name).suffix or ".dxf"
+                k = 2
+                while f"{stem}_{k}{suf}".lower() in used_names:
+                    k += 1
+                cand_name = f"{stem}_{k}{suf}"
+            used_names.add(cand_name.lower())
+            dst_dxf = dest / cand_name
+            dst_state = dst_dxf.with_suffix(".workbench_state.json")
+            plan.append((fl, s, src_dxf, dst_dxf, dst_state))
+
+        if len({p[3].name.lower() for p in plan}) != len(self.floor_order):
+            return {"status": "NAME_COLLISION", "message": "无法为所有楼层分配唯一交接文件名，已拒绝写入。"}
+
+        # Phase 2: Write each floor's DXF, updated sidecar JSON, and handoff_manifest.json
+        bundled: List[Dict[str, str]] = []
+        manifest_floors: List[Dict[str, str]] = []
+        for fl, s, src_dxf, dst_dxf, dst_state in plan:
             shutil.copy2(src_dxf, dst_dxf)
             src_state = src_dxf.parent / "workbench_state.json"
             if not src_state.exists():
                 src_state = src_dxf.with_suffix(".workbench_state.json")
-            dst_state = dst_dxf.with_suffix(".workbench_state.json")
+            rec: Optional[Dict[str, Any]] = None
             if src_state.exists():
-                shutil.copy2(src_state, dst_state)
-            else:
+                try:
+                    loaded = json.loads(src_state.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("rooms"), list):
+                        rec = loaded
+                except Exception:
+                    rec = None
+            if rec is None:
                 rec = {
                     "revision": s.last_revision_tag or "source",
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1935,8 +2130,6 @@ class MultiFloorWorkbench:
                     "floor": s.floor_label,
                     "model_floor": s.model_floor,
                     "height_m": s.height_m,
-                    "edit_dxf": str(dst_dxf),
-                    "edit_dxf_name": dst_dxf.name,
                     "edit_total_area_m2": round(sum(r.polygon.area for r in s.rooms), 2),
                     "exported_total_area_m2": s.exported_total_area_m2,
                     "rooms": [
@@ -1958,9 +2151,41 @@ class MultiFloorWorkbench:
                         for r in s.rooms
                     ],
                 }
-                dst_state.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Always sync sidecar edit_dxf / edit_dxf_name to the unique exported filename (#34)
+            rec["floor"] = fl
+            rec["edit_dxf"] = str(dst_dxf)
+            rec["edit_dxf_name"] = dst_dxf.name
+            dst_state.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
             bundled.append({"floor": fl, "dxf": str(dst_dxf), "state": str(dst_state)})
-        return {"status": "OK", "dest_dir": str(dest), "files": bundled}
+            manifest_floors.append({
+                "floor": fl,
+                "dxf_name": dst_dxf.name,
+                "state_name": dst_state.name,
+                "revision": str(rec.get("revision") or ""),
+            })
+
+        manifest_path = dest / "handoff_manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema": "cad2ies_handoff_v1",
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "floor_count": len(manifest_floors),
+                    "floors": manifest_floors,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "status": "OK",
+            "dest_dir": str(dest),
+            "created_new_dir": created_new_dir,
+            "floor_count": len(bundled),
+            "manifest": str(manifest_path),
+            "files": bundled,
+        }
 
     def apply_cross_floor_sync(
         self,
@@ -2263,6 +2488,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="btn-row">
       <button id="btn-undo" onclick="doUndo()" disabled>撤销上一步</button>
       <button id="btn-undo-batch" class="warn-btn" onclick="doUndoBatch()" style="display:none;">撤销整批同步</button>
+      <button id="btn-handoff" onclick="exportHandoff()" style="display:none;">导出交接包</button>
       <button onclick="clearBridges()">清封口边</button>
       <button id="btn-clear-seals" onclick="clearIgnoredSeals()" style="display:none;">恢复撤掉的封口</button>
     </div>
@@ -2448,6 +2674,8 @@ function render() {
   document.getElementById('btn-clear-seals').style.display = s.ignored_seal_count > 0 ? 'inline-block' : 'none';
   const ubBtn = document.getElementById('btn-undo-batch');
   if (ubBtn) ubBtn.style.display = s.can_undo_batch ? 'inline-block' : 'none';
+  const hoBtn = document.getElementById('btn-handoff');
+  if (hoBtn) hoBtn.style.display = (s.multi_floor && s.floors && s.floors.length > 1) ? 'inline-block' : 'none';
   const fb = document.getElementById('floor-bar');
   if (fb) {
     if (s.multi_floor && s.floors && s.floors.length > 1) {
@@ -2760,6 +2988,16 @@ async function doUndoBatch() {
   setHud(res.status === 'OK' ? `已整批撤销 ${res.batch_id}：已恢复 ${res.restored_floors.join('、')}。` : (res.message || '无可撤销批次'));
 }
 
+async function exportHandoff() {
+  setHud('正在打包全部楼层编辑图与复核状态到新交接目录...');
+  const res = await api('/api/export_handoff', {});
+  if (res.status === 'OK') {
+    setHud(`已打包 ${res.floor_count} 层交接包（独立新目录，未覆盖旧版）：${res.dest_dir}`);
+  } else {
+    setHud('导出交接包失败：' + (res.message || res.status));
+  }
+}
+
 // #27: Exact CTM-based wheel zoom keeping pointer world position fixed under any aspect ratio
 svg.addEventListener('wheel', e => {
   e.preventDefault();
@@ -2929,6 +3167,9 @@ def create_server(session: WorkbenchSession | MultiFloorWorkbench, port: int = 0
                 )
             elif path == "/api/batch_undo" and is_multi:
                 res = session.undo_batch()  # type: ignore[union-attr]
+            elif path == "/api/export_handoff" and is_multi:
+                dest = body.get("dest_dir") or str(session.out_dir / "handoff_bundle")  # type: ignore[union-attr]
+                res = session.export_handoff_bundle(dest)  # type: ignore[union-attr]
             elif path == "/api/propose":
                 res = cur.propose_room(body["x"], body["y"], close_mm=body.get("close_mm"))
             elif path == "/api/append_segment":
@@ -2980,6 +3221,29 @@ def _resolve_input_dxfs(raw_inputs: Sequence[str]) -> List[Path]:
     for item in raw_inputs:
         p = Path(item).resolve()
         if p.is_dir():
+            manifest = p / "handoff_manifest.json"
+            if manifest.exists():
+                try:
+                    mf = json.loads(manifest.read_text(encoding="utf-8"))
+                    floors = mf.get("floors") if isinstance(mf, dict) else None
+                    if isinstance(floors, list) and floors:
+                        seen_fl: set[str] = set()
+                        mf_paths: List[Path] = []
+                        valid = True
+                        for entry in floors:
+                            fl = str(entry.get("floor") or "")
+                            dxf_name = str(entry.get("dxf_name") or "")
+                            dxf_p = (p / dxf_name).resolve()
+                            if not fl or fl in seen_fl or not dxf_name or not dxf_p.exists():
+                                valid = False
+                                break
+                            seen_fl.add(fl)
+                            mf_paths.append(dxf_p)
+                        if valid and mf_paths:
+                            found.extend(mf_paths)
+                            continue
+                except Exception:
+                    pass
             cand = sorted(p.glob("*_edit_rooms.dxf"))
             if not cand:
                 cand = sorted(p.glob("*.dxf"))
@@ -2993,6 +3257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="cad2ies offline 2D click-to-fill review workbench")
     ap.add_argument("edit_dxfs", nargs="+", help="一个或多个 *_edit_rooms.dxf，或包含多层编辑图的文件夹")
     ap.add_argument("--height", type=float, default=None, help="层高 (m)，默认沿用 DXF 内保存的层高")
+    ap.add_argument("--min-area", type=float, default=MIN_ROOM_AREA_M2, help="最小房间面积阈值 (m²，默认 1.0，与 cad2ies 一致)")
     ap.add_argument("--out", default="", help="工作台输出目录（默认在 DXF 旁新建 *_workbench）")
     ap.add_argument("--port", type=int, default=0, help="本地端口（默认随机可用端口）")
     ap.add_argument("--no-browser", action="store_true", help="只启动服务不自动弹浏览器")
@@ -3002,9 +3267,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not dxfs:
         raise FileNotFoundError("未找到可用的 *_edit_rooms.dxf 文件。")
     if len(dxfs) == 1:
-        wb: WorkbenchSession | MultiFloorWorkbench = WorkbenchSession(dxfs[0], out_dir=a.out or None, height_m=a.height)
+        wb: WorkbenchSession | MultiFloorWorkbench = WorkbenchSession(dxfs[0], out_dir=a.out or None, height_m=a.height, min_area_m2=a.min_area)
     else:
-        wb = MultiFloorWorkbench(dxfs, out_dir=a.out or None, height_m=a.height)
+        wb = MultiFloorWorkbench(dxfs, out_dir=a.out or None, height_m=a.height, min_area_m2=a.min_area)
     srv = create_server(wb, port=a.port)
     actual_port = srv.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"

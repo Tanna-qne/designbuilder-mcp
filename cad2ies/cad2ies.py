@@ -757,9 +757,20 @@ def _scale_poly(poly: Polygon, scale: float) -> Polygon:
     return _to_largest_poly(out) or out
 
 
-def _pick_room_name(poly_draw: Polygon, labels: Sequence[Tuple[str, Point]], buf_draw: float, fallback: str) -> Tuple[str, List[str]]:
+def _pick_room_name(
+    poly_draw: Polygon,
+    labels: Sequence[Tuple[str, Point]],
+    buf_draw: float,
+    fallback: str,
+    owned_label_indices: Optional[set[int]] = None,
+) -> Tuple[str, List[str]]:
     test_poly = poly_draw.buffer(buf_draw)
-    hits = [s for s, pt in labels if poly_draw.covers(pt)] or [s for s, pt in labels if test_poly.contains(pt)]
+    hits = [s for s, pt in labels if poly_draw.covers(pt)]
+    if not hits:
+        hits = [
+            s for idx, (s, pt) in enumerate(labels)
+            if (owned_label_indices is None or idx not in owned_label_indices) and test_poly.contains(pt)
+        ]
     # deduplicate keeping order
     seen = set()
     uniq = []
@@ -807,6 +818,7 @@ def _extract_mode_a(
 ) -> List[RoomPoly]:
     """Mode A: closed polylines on IES_ROOMS or multi-floor IES_F1 / IES_F2 ... layers."""
     floor_groups: dict[int, List[Polygon]] = {}
+    filtered_small_groups: dict[int, List[Polygon]] = {}
     voids = []
     draft_names = {}
     auto_sigs: dict[Polygon, str] = {}
@@ -821,20 +833,28 @@ def _extract_mode_a(
         fnum = _parse_floor_layer(layer)
         if fnum is not None and layer.upper().startswith('IES'):
             poly = _entity_to_closed_poly(e)
-            if poly is not None and poly.area * scale * scale >= min_area_m2:
-                floor_groups.setdefault(fnum, []).append(poly)
+            if poly is not None:
+                a_m2 = poly.area * scale * scale
+                if a_m2 >= min_area_m2:
+                    floor_groups.setdefault(fnum, []).append(poly)
+                elif a_m2 >= 0.05:
+                    filtered_small_groups.setdefault(fnum, []).append(poly)
         elif layer.upper() in {key.upper() for key in room_keys}:
             poly = _entity_to_closed_poly(e)
-            if poly is not None and poly.area * scale * scale >= min_area_m2:
-                floor_groups.setdefault(base_floor_idx, []).append(poly)
-                if e.has_xdata("CAD2IES"):
-                    for code, value in e.get_xdata("CAD2IES"):
-                        if code == 1000 and re.fullmatch(r"Room_\d+", value):
-                            draft_names[poly] = value
-                        elif code == 1000 and value.startswith("AUTO:"):
-                            auto_sigs[poly] = value[5:]
-                        elif code == 1000 and value.startswith("ID:"):
-                            auto_ids[poly] = value[3:]
+            if poly is not None:
+                a_m2 = poly.area * scale * scale
+                if a_m2 >= min_area_m2:
+                    floor_groups.setdefault(base_floor_idx, []).append(poly)
+                    if e.has_xdata("CAD2IES"):
+                        for code, value in e.get_xdata("CAD2IES"):
+                            if code == 1000 and re.fullmatch(r"Room_\d+", value):
+                                draft_names[poly] = value
+                            elif code == 1000 and value.startswith("AUTO:"):
+                                auto_sigs[poly] = value[5:]
+                            elif code == 1000 and value.startswith("ID:"):
+                                auto_ids[poly] = value[3:]
+                elif a_m2 >= 0.05:
+                    filtered_small_groups.setdefault(base_floor_idx, []).append(poly)
 
     if not floor_groups:
         return []
@@ -869,9 +889,16 @@ def _extract_mode_a(
         snapped_m = _snap_rooms_to_centerlines(polys_m, snap_wall_mm / 1000.0)
         z_m = (fidx - 1) * height_m
         buf_draw = 0.15 / scale
+        # Any label strictly inside a kept OR area-filtered room frame belongs to that frame
+        # and must NOT bleed into an adjacent room via the 0.15m buffer fallback (#33).
+        owner_polys = raw_polys + filtered_small_groups.get(fidx, [])
+        owned_label_indices = {
+            li for li, (_, lpt) in enumerate(floor_labels)
+            if any(op.covers(lpt) for op in owner_polys)
+        }
         for i, (pd, pm, ra) in enumerate(zip(raw_polys, snapped_m, raw_areas), start=1):
             fallback = draft_names.get(pd, f"Room_{i}")
-            name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback)
+            name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback, owned_label_indices=owned_label_indices)
             saved_sig = poly_sig_map.get(pd, "")
             is_unmodified_auto = bool(saved_sig and isinstance(pm, Polygon) and _poly_sig(pm) == saved_sig)
             saved_id = poly_id_map.get(pd, "")
@@ -1217,8 +1244,12 @@ def _extract_mode_b(walls, bridges, labels, scale, floor_idx, height_m, close_mm
 
     results: List[RoomPoly] = []
     buf_draw = 0.15 / scale
+    owned_b = {
+        li for li, (_, lpt) in enumerate(labels)
+        if any(h.covers(lpt) for h, _ in snapped_pairs)
+    }
     for i, (h, pm) in enumerate(snapped_pairs, start=1):
-        name, hits = _pick_room_name(h, labels, buf_draw, f"Room_{i}")
+        name, hits = _pick_room_name(h, labels, buf_draw, f"Room_{i}", owned_label_indices=owned_b)
         results.append(
             RoomPoly(
                 floor=f"F{floor_idx}",

@@ -2205,6 +2205,150 @@ def test_24_half_corridor_guard_and_no_candidate_diagnostics():
     print(f"OK T24: #28 half-corridor objective-risk guard + #22 20-point NO_CANDIDATE diagnostics ({counts}) verified")
 
 
+def test_25_id_parity_small_room_and_handoff_bundle():
+    print("\n=== TEST 25: #32 RM ID parity, #33 unified min-area & label isolation, #34 collision-free handoff ===")
+    import json
+    import zipfile
+    from shapely.affinity import translate
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import review_workbench as rw
+
+    zip_path = HERE / "examples" / "shanghai-dajing" / "dajing-2f-6f.zip"
+    d = OUT / "t25"
+    d.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(d / "raw")
+
+    edit_by_fl = {}
+    for fl in ("2F", "3F", "4F", "5F", "6F"):
+        raw = next(p for p in (d / "raw").rglob(f"*{fl}*.dxf") if "clean" in p.name.lower() or "底图" in str(p))
+        out_f = d / f"init_{fl}"
+        assert cad2ies.main([str(raw), "--mode", "walls", "--height", "3.6", "--out", str(out_f)]) == 0
+        edit_by_fl[fl] = next(out_f.glob("*_edit_rooms.dxf"))
+
+    # --- 1. #32: Reopen added corridor -> 28 strictly unique RM IDs + exact CSV/state metric parity ---
+    s3 = rw.WorkbenchSession(edit_by_fl["3F"], out_dir=d / "wb32")
+    prop = s3.propose_room(15.20, 20.96)
+    c1000 = next(c for c in prop["candidates"] if c["close_mm_used"] == 1000)
+    c_res = s3.confirm_candidate(
+        c1000["polygon"], holes=c1000["holes"], name="走道",
+        run_export=True, boundary_verified=False, review_reasons=c1000["warnings"],
+    )
+    assert c_res["status"] == "OK"
+    corr_idx = next(i for i, r in enumerate(s3.rooms) if r.name == "走道")
+    v_res = s3.set_boundary_verified(corr_idx, True, run_export=False)
+    rev2_dxf = Path(v_res["export"]["edit_dxf"])
+
+    # Reopen rev_002 with valid workbench_state.json -> MUST have 28 unique room_ids (no RM000015 collision!)
+    s3_re = rw.WorkbenchSession(rev2_dxf)
+    assert s3_re.sidecar_state_status == "OK" and len(s3_re.rooms) == 28
+    rids = [r.room_id for r in s3_re.rooms]
+    assert len(set(rids)) == 28, f"Duplicate room_ids on reopen (#32): {rids}"
+    re_corr_idx = next(i for i, r in enumerate(s3_re.rooms) if r.name == "走道")
+    assert s3_re.rooms[re_corr_idx].room_id == "RM000028", s3_re.rooms[re_corr_idx]
+
+    # Exact #32 sequence: set_boundary_verified(run_export=False) -> undo(run_export=True) -> verify 1-to-1 CSV parity!
+    assert s3_re.set_boundary_verified(re_corr_idx, True, run_export=False)["status"] == "OK"
+    u32 = s3_re.undo(run_export=True)
+    assert u32["status"] == "OK"
+    exp_csv = next(Path(u32["export"]["export_dir"]).glob("*_rooms.csv"))
+    csv_by_id = {row["room_id"]: row for row in csv.DictReader(exp_csv.open(encoding="utf-8-sig"))}
+    assert len(csv_by_id) == 28
+    for r in s3_re.rooms:
+        row = csv_by_id[r.room_id]
+        assert abs(float(row["area_m2"]) - float(r.exported_area_m2)) < 0.02, (r.name, r.room_id, row["area_m2"], r.exported_area_m2)
+        adj_n = len([x for x in re.split(r"[;,\s]+", row["adjacent_room_ids"].strip()) if x])
+        assert adj_n == r.exported_adjacent_count, (r.name, r.room_id, adj_n, r.exported_adjacent_count)
+    corr_r = next(r for r in s3_re.rooms if r.name == "走道")
+    assert corr_r.room_id == "RM000028" and abs(corr_r.exported_area_m2 - 79.52) < 0.2 and corr_r.exported_adjacent_count == 0
+    # Verify persisted JSON matches too!
+    st_json = json.loads((Path(u32["export"]["revision_dir"]) / "workbench_state.json").read_text(encoding="utf-8"))
+    j_corr = next(r for r in st_json["rooms"] if r["name"] == "走道")
+    assert j_corr["room_id"] == "RM000028" and abs(j_corr["exported_area_m2"] - 79.52) < 0.2 and j_corr["exported_adjacent_count"] == 0
+
+    # --- 2. #33: Unified min_area_m2 (1.0 m2 default rejects 0.93 m2 cleanly) & no label bleed onto RM000017 ---
+    s3_def = rw.WorkbenchSession(edit_by_fl["3F"], out_dir=d / "wb33_def")
+    rm17_before = next(r for r in s3_def.rooms if r.room_id == "RM000017")
+    assert rm17_before.name == "Room_17" and abs(rm17_before.polygon.area - 6.73) < 0.2
+
+    # Default min_area=1.0: propose_room(29.267, 18.712) returns FILTERED_TOO_SMALL (0.93 m2 < 1.0 m2)
+    p_small_def = s3_def.propose_room(29.267, 18.712)
+    assert p_small_def["status"] == "NO_CANDIDATE" and p_small_def["reason_code"] == "FILTERED_TOO_SMALL", p_small_def
+    assert abs(p_small_def["small_area_m2"] - 0.93) < 0.05 and p_small_def["min_area_m2"] == 1.0
+
+    # With explicit min_area_m2=0.8: propose succeeds (0.93 m2)
+    s3_low = rw.WorkbenchSession(edit_by_fl["3F"], out_dir=d / "wb33_low", min_area_m2=0.8)
+    p_small_ok = s3_low.propose_room(29.267, 18.712)
+    assert p_small_ok["status"] == "OK" and abs(p_small_ok["area_m2"] - 0.93) < 0.05, p_small_ok
+
+    # Try confirming that 0.93 m2 polygon in default (1.0 m2) session -> MUST reject BEFORE mutating labels/rooms!
+    lbl_cnt_before = len(s3_def.labels)
+    rej = s3_def.confirm_candidate(p_small_ok["polygon"], holes=p_small_ok["holes"], name="小间复核", run_export=True)
+    assert rej["status"] == "TOO_SMALL" and len(s3_def.rooms) == 27 and len(s3_def.labels) == lbl_cnt_before, rej
+
+    # Confirming in min_area_m2=0.8 session -> workbench, reopened DXF, AND CSV all have 28 rooms, RM000017 stays Room_17!
+    acc = s3_low.confirm_candidate(p_small_ok["polygon"], holes=p_small_ok["holes"], name="小间复核", run_export=True, boundary_verified=True)
+    assert acc["status"] == "OK" and len(s3_low.rooms) == 28, acc
+    csv33 = next(Path(acc["export"]["export_dir"]).glob("*_rooms.csv"))
+    rows33 = {row["room_id"]: row for row in csv.DictReader(csv33.open(encoding="utf-8-sig"))}
+    assert len(rows33) == 28
+    assert rows33["RM000017"]["name"] == "Room_17" and abs(float(rows33["RM000017"]["area_m2"]) - 6.73) < 0.2, rows33["RM000017"]
+    small_rows = [r for r in rows33.values() if r["name"] == "小间复核"]
+    assert len(small_rows) == 1 and abs(float(small_rows[0]["area_m2"]) - 0.93) < 0.05, small_rows
+
+    # Even if that 28-room DXF is exported via CLI with default --min-area 1.0, filtered small box's label MUST NOT bleed onto RM000017!
+    out_cli_1 = d / "cli_min1"
+    assert cad2ies.main([str(acc["export"]["edit_dxf"]), "--mode", "rooms", "--min-area", "1.0", "--out", str(out_cli_1)]) == 0
+    rows_cli1 = {row["room_id"]: row for row in csv.DictReader(next(out_cli_1.glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows_cli1) == 27 and rows_cli1["RM000017"]["name"] == "Room_17", rows_cli1["RM000017"]
+
+    # --- 3. #34: Same-basename DXFs in different dirs + repeated handoff export to same dest dir ---
+    same_root = d / "same_names"
+    (same_root / "5F").mkdir(parents=True, exist_ok=True)
+    (same_root / "6F").mkdir(parents=True, exist_ok=True)
+    p5_same = same_root / "5F" / "plan_edit_rooms.dxf"
+    p6_same = same_root / "6F" / "plan_edit_rooms.dxf"
+    shutil.copy2(edit_by_fl["5F"], p5_same)
+    shutil.copy2(edit_by_fl["6F"], p6_same)
+    mwb_same = rw.MultiFloorWorkbench([p5_same, p6_same], out_dir=d / "wb_same")
+    assert mwb_same.floor_order == ["5F", "6F"], mwb_same.floor_order
+    b_same = mwb_same.export_handoff_bundle(d / "same_pkg")
+    assert b_same["status"] == "OK" and b_same["floor_count"] == 2
+    dxf_paths = [Path(f["dxf"]) for f in b_same["files"]]
+    state_paths = [Path(f["state"]) for f in b_same["files"]]
+    assert len({p.name for p in dxf_paths}) == 2 and len({p.name for p in state_paths}) == 2
+    assert all(p.exists() for p in dxf_paths + state_paths)
+    assert dxf_paths[0].read_bytes() != dxf_paths[1].read_bytes(), "Same-basename DXFs overwrote each other (#34)!"
+    reopened_same = rw.MultiFloorWorkbench(rw._resolve_input_dxfs([b_same["dest_dir"]]), out_dir=d / "wb_same_re")
+    assert reopened_same.floor_order == ["5F", "6F"]
+    assert all(s.sidecar_state_status == "OK" for s in reopened_same.sessions.values())
+
+    # Repeated 5-floor handoff into same target path -> allocates fresh dir (never mixes old rev_002 + new rev_003!)
+    mwb5 = rw.MultiFloorWorkbench([edit_by_fl[fl] for fl in ("2F", "3F", "4F", "5F", "6F")], out_dir=d / "wb34_5f")
+    c_p = mwb5.sessions["3F"].propose_room(15.20, 20.96)
+    c1k = next(c for c in c_p["candidates"] if c["close_mm_used"] == 1000)
+    assert mwb5.sessions["3F"].confirm_candidate(c1k["polygon"], holes=c1k["holes"], name="走道", run_export=False, boundary_verified=True)["status"] == "OK"
+    pkg1 = mwb5.export_handoff_bundle(d / "pkg_5f")
+    assert pkg1["status"] == "OK" and not pkg1["created_new_dir"]
+    # Change 3F corridor from verified -> unverified (new rev) and export again to SAME path!
+    c3_idx = next(i for i, r in enumerate(mwb5.sessions["3F"].rooms) if r.name == "走道")
+    assert mwb5.sessions["3F"].set_boundary_verified(c3_idx, False, run_export=False)["status"] == "OK"
+    rej_nonempty = mwb5.export_handoff_bundle(d / "pkg_5f", allow_new_dir=False)
+    assert rej_nonempty["status"] == "DEST_NOT_EMPTY"
+    pkg2 = mwb5.export_handoff_bundle(d / "pkg_5f", allow_new_dir=True)
+    assert pkg2["status"] == "OK" and pkg2["created_new_dir"] and Path(pkg2["dest_dir"]) != Path(pkg1["dest_dir"])
+
+    # Reopen BOTH directories via directory entrypoint: BOTH must have EXACTLY 5 floors with accurate verified states!
+    re1 = rw.MultiFloorWorkbench(rw._resolve_input_dxfs([pkg1["dest_dir"]]), out_dir=d / "wb34_re1")
+    re2 = rw.MultiFloorWorkbench(rw._resolve_input_dxfs([pkg2["dest_dir"]]), out_dir=d / "wb34_re2")
+    assert re1.floor_order == ["2F", "3F", "4F", "5F", "6F"] and re2.floor_order == ["2F", "3F", "4F", "5F", "6F"]
+    assert next(r for r in re1.sessions["3F"].rooms if r.name == "走道").is_boundary_verified is True
+    assert next(r for r in re2.sessions["3F"].rooms if r.name == "走道").is_boundary_verified is False
+
+    print("OK T25: #32 RM ID/CSV parity, #33 unified min-area & label isolation, #34 unique/non-mixing handoff bundle verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -2233,4 +2377,5 @@ if __name__ == "__main__":
     test_22_workbench_multi_candidate_and_boundary_review()
     test_23_multifloor_cross_floor_batch_sync()
     test_24_half_corridor_guard_and_no_candidate_diagnostics()
+    test_25_id_parity_small_room_and_handoff_bundle()
     print("\nALL TESTS PASSED")
