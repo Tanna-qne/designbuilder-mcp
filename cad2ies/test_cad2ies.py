@@ -2346,7 +2346,106 @@ def test_25_id_parity_small_room_and_handoff_bundle():
     assert next(r for r in re1.sessions["3F"].rooms if r.name == "走道").is_boundary_verified is True
     assert next(r for r in re2.sessions["3F"].rooms if r.name == "走道").is_boundary_verified is False
 
-    print("OK T25: #32 RM ID/CSV parity, #33 unified min-area & label isolation, #34 unique/non-mixing handoff bundle verified")
+    # --- 4. #36: Strict manifest validation (missing 6F, missing 3F rev_002 + stale rev_001, corrupt manifest, plain dir) ---
+    miss6_dir = d / "miss6_pkg"
+    shutil.copytree(pkg2["dest_dir"], miss6_dir)
+    for f6 in list(miss6_dir.glob("6F*")):
+        f6.unlink()
+    try:
+        rw._resolve_input_dxfs([str(miss6_dir)])
+        raise AssertionError("Missing 6F in manifest must raise FileNotFoundError (#36)!")
+    except FileNotFoundError:
+        pass
+    inc_dxfs = rw._resolve_input_dxfs([str(miss6_dir)], allow_incomplete_manifest=True)
+    assert len(inc_dxfs) == 4
+
+    stale3_dir = d / "stale3_pkg"
+    shutil.copytree(pkg2["dest_dir"], stale3_dir)
+    for f3 in list(stale3_dir.glob("3F*")):
+        f3.unlink()
+    for old3 in Path(pkg1["dest_dir"]).glob("3F*"):
+        shutil.copy2(old3, stale3_dir / old3.name)
+    try:
+        rw._resolve_input_dxfs([str(stale3_dir)])
+        raise AssertionError("Missing rev_002 + stale rev_001 must NOT silently load old 3F (#36)!")
+    except FileNotFoundError:
+        pass
+
+    corrupt_mf_dir = d / "corrupt_mf_pkg"
+    shutil.copytree(pkg2["dest_dir"], corrupt_mf_dir)
+    (corrupt_mf_dir / "handoff_manifest.json").write_text("{corrupt", encoding="utf-8")
+    try:
+        rw._resolve_input_dxfs([str(corrupt_mf_dir)])
+        raise AssertionError("Corrupt manifest must raise ValueError (#36)!")
+    except ValueError:
+        pass
+
+    plain_dir = d / "plain_no_mf"
+    plain_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(edit_by_fl["2F"], plain_dir / edit_by_fl["2F"].name)
+    shutil.copy2(edit_by_fl["3F"], plain_dir / edit_by_fl["3F"].name)
+    assert len(rw._resolve_input_dxfs([str(plain_dir)])) == 2
+
+    # --- 5. #35: 0.8 m2 handoff -> default reopen inherits 0.8 m2 (keeps 28 rooms); explicit 1.0 isolates filtered label! ---
+    mwb35 = rw.MultiFloorWorkbench([edit_by_fl["2F"], edit_by_fl["3F"]], out_dir=d / "wb35", min_area_m2=0.8)
+    p35 = mwb35.sessions["3F"].propose_room(29.267, 18.712)
+    assert p35["status"] == "OK" and abs(p35["area_m2"] - 0.93) < 0.05
+    assert mwb35.sessions["3F"].confirm_candidate(p35["polygon"], holes=p35["holes"], name="小间复核", run_export=True, boundary_verified=True)["status"] == "OK"
+    pkg35 = mwb35.export_handoff_bundle(d / "pkg35_08")
+    assert pkg35["status"] == "OK"
+
+    # Default reopen (no min_area_m2 specified) MUST inherit 0.8 -> 28 rooms preserved through verify + undo + export!
+    re35_def = rw.MultiFloorWorkbench(rw._resolve_input_dxfs([pkg35["dest_dir"]]), out_dir=d / "wb35_re_def")
+    s35 = re35_def.sessions["3F"]
+    assert abs(s35.min_area_m2 - 0.8) < 1e-6 and len(s35.rooms) == 28
+    assert s35.set_boundary_verified(0, True, run_export=False)["status"] == "OK"
+    u35 = s35.undo(run_export=True)
+    assert u35["status"] == "OK"
+    rows35 = {r["room_id"]: r for r in csv.DictReader(next(Path(u35["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows35) == 28 and rows35["RM000017"]["name"] == "Room_17" and any(r["name"] == "小间复核" for r in rows35.values())
+
+    # Explicit min_area_m2=1.0 filters 0.93 m2 box -> after verify + undo + export, RM000017 MUST STILL be Room_17!
+    re35_1 = rw.MultiFloorWorkbench(rw._resolve_input_dxfs([pkg35["dest_dir"]]), out_dir=d / "wb35_re_1", min_area_m2=1.0)
+    s35_1 = re35_1.sessions["3F"]
+    assert len(s35_1.rooms) == 27
+    assert s35_1.set_boundary_verified(0, True, run_export=False)["status"] == "OK"
+    u35_1 = s35_1.undo(run_export=True)
+    assert u35_1["status"] == "OK"
+    rows35_1 = {r["room_id"]: r for r in csv.DictReader(next(Path(u35_1["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows35_1) == 27 and rows35_1["RM000017"]["name"] == "Room_17", rows35_1["RM000017"]
+
+    # --- 6. #37: Consecutive room additions keep 走道=RM000028 (same session, reopen+add, undo+re-add)! ---
+    s37 = rw.WorkbenchSession(edit_by_fl["3F"], out_dir=d / "wb37")
+    c_corr = next(c for c in s37.propose_room(15.20, 20.96)["candidates"] if c["close_mm_used"] == 1000)
+    r37_1 = s37.confirm_candidate(c_corr["polygon"], holes=c_corr["holes"], name="走道", run_export=True, boundary_verified=True)
+    assert r37_1["status"] == "OK"
+    corr_id_1 = next(r.room_id for r in s37.rooms if r.name == "走道")
+    assert corr_id_1 == "RM000028"
+    dxf_after_1 = Path(r37_1["export"]["edit_dxf"])
+
+    # Same session: add 弱电 (1.67 m2) -> 走道 MUST stay RM000028, 弱电 gets RM000029!
+    p_weak = s37.propose_room(20.922, 22.508)
+    assert p_weak["status"] == "OK"
+    r37_2 = s37.confirm_candidate(p_weak["polygon"], holes=p_weak["holes"], name="弱电", run_export=True, boundary_verified=True)
+    assert r37_2["status"] == "OK"
+    rows37 = {r["room_id"]: r for r in csv.DictReader(next(Path(r37_2["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows37) == 29 and rows37["RM000028"]["name"] == "走道" and rows37["RM000029"]["name"] == "弱电", (rows37.get("RM000028"), rows37.get("RM000029"))
+
+    # Undo 弱电 + re-add 弱电 -> 走道 STILL RM000028, 弱电 RM000029!
+    assert s37.undo(run_export=True)["status"] == "OK"
+    r37_3 = s37.confirm_candidate(p_weak["polygon"], holes=p_weak["holes"], name="弱电", run_export=True, boundary_verified=True)
+    assert r37_3["status"] == "OK"
+    rows37_3 = {r["room_id"]: r for r in csv.DictReader(next(Path(r37_3["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert rows37_3["RM000028"]["name"] == "走道" and rows37_3["RM000029"]["name"] == "弱电"
+
+    # Reopen after 1st room, then add 弱电 -> 走道 STILL RM000028, 弱电 RM000029!
+    s37_re = rw.WorkbenchSession(dxf_after_1)
+    r37_re = s37_re.confirm_candidate(p_weak["polygon"], holes=p_weak["holes"], name="弱电", run_export=True, boundary_verified=True)
+    assert r37_re["status"] == "OK"
+    rows37_re = {r["room_id"]: r for r in csv.DictReader(next(Path(r37_re["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert rows37_re["RM000028"]["name"] == "走道" and rows37_re["RM000029"]["name"] == "弱电"
+
+    print("OK T25: #32-#37 RM ID stability, min-area inheritance/label isolation, strict manifest & handoff verified")
 
 
 if __name__ == "__main__":

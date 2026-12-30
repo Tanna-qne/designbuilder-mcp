@@ -177,12 +177,11 @@ class WorkbenchSession:
         out_dir: Optional[Path | str] = None,
         height_m: Optional[float] = None,
         floor_label: str = "",
-        min_area_m2: float = MIN_ROOM_AREA_M2,
+        min_area_m2: Optional[float] = None,
     ) -> None:
         self.src_dxf = Path(edit_dxf).resolve()
         if not self.src_dxf.exists():
             raise FileNotFoundError(f"Edit DXF not found: {self.src_dxf}")
-        self.min_area_m2 = max(0.05, float(min_area_m2))
         self.src_sha256 = _file_sha256(self.src_dxf)
 
         # Detect if user opened a previously saved revision inside rev_NNN/ or handoff bundle (#26/#31)
@@ -224,6 +223,15 @@ class WorkbenchSession:
         doc = ezdxf.readfile(self.src_dxf)
         msp = doc.modelspace()
         meta = doc.ezdxf_metadata()
+        # Inherit min_area_m2 from prior_state or DXF metadata unless caller explicitly specified one (#35)
+        if min_area_m2 is not None:
+            self.min_area_m2 = max(0.05, float(min_area_m2))
+        elif prior_state and prior_state.get("min_area_m2") is not None:
+            self.min_area_m2 = max(0.05, float(prior_state["min_area_m2"]))
+        elif meta.get("CAD2IES_MIN_AREA_M2"):
+            self.min_area_m2 = max(0.05, float(meta["CAD2IES_MIN_AREA_M2"]))
+        else:
+            self.min_area_m2 = MIN_ROOM_AREA_M2
         self.height_m = float(height_m) if height_m is not None else float(meta.get("CAD2IES_HEIGHT_M") or 3.6)
         self.snap_wall_mm = float(meta.get("CAD2IES_SNAP_WALL_MM") or 0.0)
         self.origin_str = str(meta.get("CAD2IES_ORIGIN_M") or "0.000000,0.000000")
@@ -319,6 +327,7 @@ class WorkbenchSession:
                 raw_room_polys[i] = (p.difference(hole), sig, aid, fb, bvt, bvs, brs, xrk)
 
         raw_room_polys.sort(key=lambda t: (-t[0].centroid.y, t[0].centroid.x))
+        self._filtered_small_polys: List[Polygon] = list(filtered_small_polys)
         owner_polys = [t[0] for t in raw_room_polys] + filtered_small_polys
         owned_label_indices = {
             li for li, (_, lpt) in enumerate(self.labels)
@@ -1187,7 +1196,7 @@ class WorkbenchSession:
         msp = doc.modelspace()
         to_delete = [
             e for e in list(msp)
-            if e.dxf.layer.upper() in ("IES_ROOMS", "IES_VOID", "IES_REVIEW", "03_ROOM_NAMES")
+            if e.dxf.layer.upper() in ("IES_ROOMS", "IES_VOID", "IES_REVIEW", "IES_FILTERED_SMALL", "03_ROOM_NAMES")
         ]
         for e in to_delete:
             msp.delete_entity(e)
@@ -1196,6 +1205,7 @@ class WorkbenchSession:
         doc.ezdxf_metadata()["CAD2IES_SNAP_WALL_MM"] = f"{self.snap_wall_mm:g}"
         doc.ezdxf_metadata()["CAD2IES_ORIGIN_M"] = self.origin_str
         doc.ezdxf_metadata()["CAD2IES_FLOOR_LABEL"] = self.floor_label
+        doc.ezdxf_metadata()["CAD2IES_MIN_AREA_M2"] = f"{self.min_area_m2:g}"
         if "CAD2IES" not in doc.appids:
             doc.appids.add("CAD2IES")
         if "IES_ROOMS" not in doc.layers:
@@ -1203,7 +1213,17 @@ class WorkbenchSession:
         if "03_ROOM_NAMES" not in doc.layers:
             doc.layers.add("03_ROOM_NAMES", color=2)
 
+        # #35: Isolate labels owned by filtered small boxes (not inside any active room) so re-export
+        #      never bleeds a filtered small room's label onto a neighboring room!
         for text, pt in self.labels:
+            in_active = any(r.polygon.covers(pt) for r in self.rooms)
+            in_filtered = (not in_active) and any(fp.covers(pt) for fp in getattr(self, "_filtered_small_polys", ()))
+            if in_filtered:
+                if "IES_FILTERED_SMALL" not in doc.layers:
+                    doc.layers.add("IES_FILTERED_SMALL", color=8)
+                t = msp.add_text(text, height=0.25, dxfattribs={"layer": "IES_FILTERED_SMALL"})
+                t.set_placement((pt.x, pt.y))
+                continue
             t = msp.add_text(text, height=0.25, dxfattribs={"layer": "03_ROOM_NAMES"})
             t.set_placement((pt.x, pt.y))
 
@@ -1214,8 +1234,12 @@ class WorkbenchSession:
             xdata = []
             if r.auto_sig and r.status == "auto":
                 xdata.append((1000, f"AUTO:{r.auto_sig}"))
-            if r.auto_id and r.status == "auto":
-                xdata.append((1000, f"ID:{r.auto_id}"))
+                if r.auto_id:
+                    xdata.append((1000, f"ID:{r.auto_id}"))
+            elif r.room_id:
+                # #37: Carry persistent contour signature + RM ID for manual/added rooms without enabling wall-snapping!
+                xdata.append((1000, f"MAN:{r.poly_sig}"))
+                xdata.append((1000, f"ID:{r.room_id}"))
             if not r.labels and r.name:
                 xdata.append((1000, r.name))
             xdata.append((1000, f"{'BV' if r.is_boundary_verified else 'BU'}:{r.poly_sig}"))
@@ -1294,6 +1318,7 @@ class WorkbenchSession:
 
                 # Verify EVERY confirmed room appears in exported CSV BEFORE promoting (#32/#33)!
                 pre_risks = [list(r.objective_risks) for r in self.rooms]
+                pre_ids = [r.room_id for r in self.rooms]
                 sync_res = self._sync_export_room_metrics(staged_exp)
                 if sync_res["unmatched_rooms"] or sync_res["csv_count"] != len(self.rooms):
                     failed_dir = self.out_dir / f"_failed_{rev_tag}_{time.time_ns()}"
@@ -1318,8 +1343,8 @@ class WorkbenchSession:
                 staged_exp.replace(final_exp)
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
-                if [list(r.objective_risks) for r in self.rooms] != pre_risks:
-                    # Keep DXF XDATA risk markers 100% synced with post-export risks (#31)!
+                if [list(r.objective_risks) for r in self.rooms] != pre_risks or [r.room_id for r in self.rooms] != pre_ids:
+                    # Keep DXF XDATA risk markers AND newly assigned manual room IDs synced (#31/#37)!
                     self._write_workbench_dxf(final_dxf)
                 rev_csv = final_exp / mf["review_labels_csv"] if mf.get("review_labels_csv") else None
                 if rev_csv and rev_csv.exists():
@@ -1366,6 +1391,7 @@ class WorkbenchSession:
                 "floor": self.floor_label,
                 "model_floor": self.model_floor,
                 "height_m": self.height_m,
+                "min_area_m2": self.min_area_m2,
                 "edit_dxf": str(final_dxf),
                 "edit_dxf_name": final_dxf.name,
                 "edit_total_area_m2": round(sum(r.polygon.area for r in self.rooms), 2),
@@ -1728,12 +1754,11 @@ class MultiFloorWorkbench:
         edit_dxfs: Sequence[Path | str],
         out_dir: Optional[Path | str] = None,
         height_m: Optional[float] = None,
-        min_area_m2: float = MIN_ROOM_AREA_M2,
+        min_area_m2: Optional[float] = None,
     ) -> None:
         paths = [Path(p).resolve() for p in edit_dxfs]
         if not paths:
             raise ValueError("At least one *_edit_rooms.dxf is required.")
-        self.min_area_m2 = max(0.05, float(min_area_m2))
         self.out_dir = Path(out_dir).resolve() if out_dir else paths[0].parent / "workbench_multifloor"
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1750,8 +1775,10 @@ class MultiFloorWorkbench:
                 lbl = f"{lbl}_{used_labels[lbl]}"
             else:
                 used_labels[lbl] = 1
-            sess = WorkbenchSession(p, out_dir=self.out_dir / lbl, height_m=height_m, floor_label=lbl, min_area_m2=self.min_area_m2)
+            sess = WorkbenchSession(p, out_dir=self.out_dir / lbl, height_m=height_m, floor_label=lbl, min_area_m2=min_area_m2)
             temp_sessions.append((lbl, sess))
+
+        self.min_area_m2 = min(s.min_area_m2 for _, s in temp_sessions)
 
         temp_sessions.sort(key=lambda kv: _floor_sort_key(kv[0]))
         self.floor_order: List[str] = [k for k, _ in temp_sessions]
@@ -2151,8 +2178,9 @@ class MultiFloorWorkbench:
                         for r in s.rooms
                     ],
                 }
-            # Always sync sidecar edit_dxf / edit_dxf_name to the unique exported filename (#34)
+            # Always sync sidecar edit_dxf / edit_dxf_name / min_area_m2 to the unique exported filename (#34/#35)
             rec["floor"] = fl
+            rec["min_area_m2"] = s.min_area_m2
             rec["edit_dxf"] = str(dst_dxf)
             rec["edit_dxf_name"] = dst_dxf.name
             dst_state.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2162,6 +2190,7 @@ class MultiFloorWorkbench:
                 "dxf_name": dst_dxf.name,
                 "state_name": dst_state.name,
                 "revision": str(rec.get("revision") or ""),
+                "min_area_m2": s.min_area_m2,
             })
 
         manifest_path = dest / "handoff_manifest.json"
@@ -2171,6 +2200,7 @@ class MultiFloorWorkbench:
                     "schema": "cad2ies_handoff_v1",
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "floor_count": len(manifest_floors),
+                    "min_area_m2": self.min_area_m2,
                     "floors": manifest_floors,
                 },
                 ensure_ascii=False,
@@ -3216,7 +3246,17 @@ def create_server(session: WorkbenchSession | MultiFloorWorkbench, port: int = 0
     return socketserver.TCPServer(("127.0.0.1", port), Handler)
 
 
-def _resolve_input_dxfs(raw_inputs: Sequence[str]) -> List[Path]:
+def _resolve_input_dxfs(
+    raw_inputs: Sequence[str],
+    allow_incomplete_manifest: bool = False,
+) -> List[Path]:
+    """Resolve input DXF files or directories.
+
+    - Ordinary directory (no handoff_manifest.json): scans *_edit_rooms.dxf (or *.dxf).
+    - Handoff directory (contains handoff_manifest.json): STRICTLY validates the manifest
+      (schema, floor count, uniqueness, DXF & sidecar state existence/revision). NEVER falls
+      back to directory globbing (prevents silently loading stale/previous-revision DXFs, #36).
+    """
     found: List[Path] = []
     for item in raw_inputs:
         p = Path(item).resolve()
@@ -3225,25 +3265,49 @@ def _resolve_input_dxfs(raw_inputs: Sequence[str]) -> List[Path]:
             if manifest.exists():
                 try:
                     mf = json.loads(manifest.read_text(encoding="utf-8"))
-                    floors = mf.get("floors") if isinstance(mf, dict) else None
-                    if isinstance(floors, list) and floors:
-                        seen_fl: set[str] = set()
-                        mf_paths: List[Path] = []
-                        valid = True
-                        for entry in floors:
-                            fl = str(entry.get("floor") or "")
-                            dxf_name = str(entry.get("dxf_name") or "")
-                            dxf_p = (p / dxf_name).resolve()
-                            if not fl or fl in seen_fl or not dxf_name or not dxf_p.exists():
-                                valid = False
-                                break
-                            seen_fl.add(fl)
-                            mf_paths.append(dxf_p)
-                        if valid and mf_paths:
-                            found.extend(mf_paths)
+                except Exception as exc:
+                    raise ValueError(f"交接清单 {manifest.name} 已损坏，无法解析（拒绝按目录盲扫）: {exc}") from exc
+                if not isinstance(mf, dict) or not isinstance(mf.get("floors"), list) or not mf["floors"]:
+                    raise ValueError(f"交接清单 {manifest.name} 格式无效（缺少 floors 列表），拒绝按目录盲扫。")
+                floors = mf["floors"]
+                if mf.get("floor_count") is not None and int(mf["floor_count"]) != len(floors):
+                    raise ValueError(f"交接清单 {manifest.name} 楼层计数不一致（声明 {mf['floor_count']} vs 实际 {len(floors)}）。")
+                seen_fl: set[str] = set()
+                mf_paths: List[Path] = []
+                issues: List[str] = []
+                for entry in floors:
+                    fl = str(entry.get("floor") or "").strip()
+                    dxf_name = str(entry.get("dxf_name") or "").strip()
+                    state_name = str(entry.get("state_name") or "").strip()
+                    exp_rev = str(entry.get("revision") or "").strip()
+                    if not fl or fl in seen_fl:
+                        issues.append(f"楼层标识缺失或重复: {fl!r}")
+                        continue
+                    seen_fl.add(fl)
+                    dxf_p = (p / dxf_name).resolve() if dxf_name else None
+                    if not dxf_name or dxf_p is None or not dxf_p.exists():
+                        issues.append(f"楼层 {fl} 缺失清单指定的 DXF: {dxf_name or '<空>'}")
+                        continue
+                    if state_name:
+                        st_p = (p / state_name).resolve()
+                        if not st_p.exists():
+                            issues.append(f"楼层 {fl} 缺失配套状态文件: {state_name}")
                             continue
-                except Exception:
-                    pass
+                        st_data, st_status = _load_valid_sidecar_state(dxf_p)
+                        if st_status != "OK" or st_data is None:
+                            issues.append(f"楼层 {fl} 配套状态文件异常 ({st_status}): {state_name}")
+                            continue
+                        if exp_rev and str(st_data.get("revision") or "") != exp_rev:
+                            issues.append(f"楼层 {fl} 版本不匹配（清单 {exp_rev} vs 状态 {st_data.get('revision')}）")
+                            continue
+                    mf_paths.append(dxf_p)
+                if issues:
+                    if not allow_incomplete_manifest:
+                        raise FileNotFoundError("交接包校验失败（拒绝加载旧版或残缺目录）：" + "；".join(issues))
+                if not mf_paths:
+                    raise FileNotFoundError("交接清单中没有任何有效的 DXF 文件。")
+                found.extend(mf_paths)
+                continue
             cand = sorted(p.glob("*_edit_rooms.dxf"))
             if not cand:
                 cand = sorted(p.glob("*.dxf"))
@@ -3257,13 +3321,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="cad2ies offline 2D click-to-fill review workbench")
     ap.add_argument("edit_dxfs", nargs="+", help="一个或多个 *_edit_rooms.dxf，或包含多层编辑图的文件夹")
     ap.add_argument("--height", type=float, default=None, help="层高 (m)，默认沿用 DXF 内保存的层高")
-    ap.add_argument("--min-area", type=float, default=MIN_ROOM_AREA_M2, help="最小房间面积阈值 (m²，默认 1.0，与 cad2ies 一致)")
+    ap.add_argument("--min-area", type=float, default=None, help="最小房间面积阈值 (m²，默认沿用来源设置或 1.0)")
+    ap.add_argument("--allow-incomplete-manifest", action="store_true", help="交接清单缺图时仅以不完整草稿打开清单内有效楼层")
     ap.add_argument("--out", default="", help="工作台输出目录（默认在 DXF 旁新建 *_workbench）")
     ap.add_argument("--port", type=int, default=0, help="本地端口（默认随机可用端口）")
     ap.add_argument("--no-browser", action="store_true", help="只启动服务不自动弹浏览器")
     a = ap.parse_args(argv)
 
-    dxfs = _resolve_input_dxfs(a.edit_dxfs)
+    dxfs = _resolve_input_dxfs(a.edit_dxfs, allow_incomplete_manifest=a.allow_incomplete_manifest)
     if not dxfs:
         raise FileNotFoundError("未找到可用的 *_edit_rooms.dxf 文件。")
     if len(dxfs) == 1:

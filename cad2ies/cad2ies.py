@@ -476,7 +476,7 @@ def _iter_entities(msp, depth=0, inherited="0", symbols=None):
     """Resolve nested blocks, including ByBlock linework on layer 0."""
     for e in msp:
         layer = e.dxf.layer
-        if layer.upper() == "IES_REVIEW":
+        if layer.upper() in ("IES_REVIEW", "IES_FILTERED_SMALL"):
             continue
         if layer == "0" and inherited != "0":
             e.dxf.layer = layer = inherited
@@ -822,6 +822,7 @@ def _extract_mode_a(
     voids = []
     draft_names = {}
     auto_sigs: dict[Polygon, str] = {}
+    manual_sigs: dict[Polygon, str] = {}
     auto_ids: dict[Polygon, str] = {}
     for e in entities:
         layer = e.dxf.layer
@@ -851,6 +852,8 @@ def _extract_mode_a(
                                 draft_names[poly] = value
                             elif code == 1000 and value.startswith("AUTO:"):
                                 auto_sigs[poly] = value[5:]
+                            elif code == 1000 and value.startswith("MAN:"):
+                                manual_sigs[poly] = value[4:]
                             elif code == 1000 and value.startswith("ID:"):
                                 auto_ids[poly] = value[3:]
                 elif a_m2 >= 0.05:
@@ -861,13 +864,14 @@ def _extract_mode_a(
 
     labels_map = _split_labels_by_floor(entities, label_keys, sorted(floor_groups))
     results: List[RoomPoly] = []
-    # Keep track of (RoomPoly, saved_id) so we resolve ID ownership AFTER verifying geometry signature (#25)
-    candidates_with_id: List[Tuple[RoomPoly, str]] = []
+    # Keep track of (RoomPoly, saved_id, sig_matched) so we resolve ID ownership AFTER verifying geometry signature (#25/#37)
+    candidates_with_id: List[Tuple[RoomPoly, str, bool]] = []
     for fidx in sorted(floor_groups):
         floor_labels = labels_map.get(fidx, [])
         raw_polys = list(floor_groups[fidx])
-        # Track original auto signature & carried room_id per polygon before void subtraction
+        # Track original auto/manual signature & carried room_id per polygon before void subtraction
         poly_sig_map = {p: auto_sigs.get(p, "") for p in raw_polys}
+        poly_man_map = {p: manual_sigs.get(p, "") for p in raw_polys}
         poly_id_map = {p: auto_ids.get(p, "") for p in raw_polys}
         # A closed DXF polyline cannot itself encode an inner ring.
         for hole in voids:
@@ -881,6 +885,7 @@ def _extract_mode_a(
                 if old_p in draft_names:
                     draft_names[new_p] = draft_names[old_p]
                 poly_sig_map[new_p] = poly_sig_map.get(old_p, "")
+                poly_man_map[new_p] = poly_man_map.get(old_p, "")
                 poly_id_map[new_p] = poly_id_map.get(old_p, "")
         # sort deterministically: top-to-bottom, left-to-right
         raw_polys = sorted(raw_polys, key=lambda p: (-p.centroid.y, p.centroid.x))
@@ -900,7 +905,10 @@ def _extract_mode_a(
             fallback = draft_names.get(pd, f"Room_{i}")
             name, hits = _pick_room_name(pd, floor_labels, buf_draw, fallback, owned_label_indices=owned_label_indices)
             saved_sig = poly_sig_map.get(pd, "")
-            is_unmodified_auto = bool(saved_sig and isinstance(pm, Polygon) and _poly_sig(pm) == saved_sig)
+            saved_man = poly_man_map.get(pd, "")
+            cur_pm_sig = _poly_sig(pm) if isinstance(pm, Polygon) else ""
+            is_unmodified_auto = bool(saved_sig and cur_pm_sig == saved_sig)
+            is_unmodified_manual = bool(saved_man and cur_pm_sig == saved_man)
             saved_id = poly_id_map.get(pd, "")
             rp = RoomPoly(
                 floor=f"F{fidx}",
@@ -915,21 +923,20 @@ def _extract_mode_a(
             )
             results.append(rp)
             if saved_id:
-                candidates_with_id.append((rp, saved_id))
+                candidates_with_id.append((rp, saved_id, is_unmodified_auto or is_unmodified_manual))
 
-    # Resolve carried IDs (#25): group by saved_id; if exactly ONE frame still matches its
-    # original position/geometry signature, preserve the ID on that original frame and give
-    # copied/moved frames brand-new IDs. If ownership is ambiguous (0 or >1 unmodified matches),
-    # retire the old ID so no copied/new frame steals it.
-    by_saved_id: dict[str, List[RoomPoly]] = defaultdict(list)
-    for rp, sid in candidates_with_id:
-        by_saved_id[sid].append(rp)
+    # Resolve carried IDs (#25/#37): group by saved_id; if exactly ONE frame still matches its
+    # original position/geometry signature (AUTO or MAN), preserve the ID on that original frame
+    # and give copied/moved frames brand-new IDs. If ownership is ambiguous, retire the old ID.
+    by_saved_id: dict[str, List[Tuple[RoomPoly, bool]]] = defaultdict(list)
+    for rp, sid, ok in candidates_with_id:
+        by_saved_id[sid].append((rp, ok))
     for sid, grp in by_saved_id.items():
-        unmodified = [r for r in grp if r.auto_frame]
+        unmodified = [r for r, ok in grp if ok]
         if len(unmodified) == 1:
             unmodified[0].room_id = sid
         else:
-            for r in grp:
+            for r, _ in grp:
                 r.retired_room_id = sid
                 r.warnings.append(f"原编号 {sid} 无法唯一确认归属，已保留旧号不分配给副本/改框")
     return results
