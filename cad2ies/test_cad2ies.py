@@ -1820,6 +1820,172 @@ def test_22_workbench_multi_candidate_and_boundary_review():
     print(f"OK T22: #28 multi-candidate ({c1000['area_m2']} vs {c600['area_m2']} m2), boundary_verified persistence & tamper reset verified")
 
 
+def test_23_multifloor_cross_floor_batch_sync():
+    print("\n=== TEST 23: #22 M2 cross-floor batch sync (2-3F vs 4-6F grouping, 0 mis-sync, batch undo, shifted alignment) ===")
+    import json
+    import threading
+    import urllib.request
+    import zipfile
+    from shapely.affinity import translate
+    sys.path.insert(0, str(HERE))
+    import cad2ies
+    import project_hub
+    import review_workbench as rw
+
+    zip_path = HERE / "examples" / "shanghai-dajing" / "dajing-2f-6f.zip"
+    assert zip_path.exists(), f"Missing sample zip: {zip_path}"
+    d = OUT / "t23"
+    d.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(d / "raw")
+
+    edit_dxfs = []
+    ref_dxfs = {}
+    src_bytes_map = {}
+    init_csv_map = {}
+    for fl in ("2F", "3F", "4F", "5F", "6F"):
+        raw_dxf = next(p for p in (d / "raw").rglob(f"*{fl}*.dxf") if "clean" in p.name.lower() or "底图" in str(p))
+        out_f = d / f"init_{fl}"
+        assert cad2ies.main([str(raw_dxf), "--mode", "walls", "--height", "3.6", "--out", str(out_f)]) == 0
+        ed = next(out_f.glob("*_edit_rooms.dxf"))
+        edit_dxfs.append(ed)
+        src_bytes_map[fl] = ed.read_bytes()
+        init_csv_map[fl] = next(out_f.glob("*_rooms.csv"))
+        ref_dxfs[fl] = next(p for p in (d / "raw").rglob(f"*{fl}_edit_rooms.dxf") if "修改后" in str(p))
+
+    mwb = rw.MultiFloorWorkbench(edit_dxfs, out_dir=d / "wb_multi")
+    assert mwb.floor_order == ["2F", "3F", "4F", "5F", "6F"]
+
+    def _aligned_ref_poly(fl, name_sub):
+        s = mwb.sessions[fl]
+        rs = rw.WorkbenchSession(ref_dxfs[fl], out_dir=d / f"_ref_tmp_{fl}")
+        rm = next(r for r in rs.rooms if name_sub in r.name)
+        sl, rl = {}, {}
+        for t, p in s.labels: sl.setdefault(t, []).append(p)
+        for t, p in rs.labels: rl.setdefault(t, []).append(p)
+        dxs = sorted(sl[t][0].x - rl[t][0].x for t in sl if len(sl[t]) == 1 and len(rl.get(t, [])) == 1)
+        dys = sorted(sl[t][0].y - rl[t][0].y for t in sl if len(sl[t]) == 1 and len(rl.get(t, [])) == 1)
+        return translate(rm.polygon, xoff=dxs[len(dxs) // 2], yoff=dys[len(dys) // 2])
+
+    # 1. Unverified room MUST be blocked from cross-floor batch sync (#28 + #22 M2)!
+    p_3f_corr = _aligned_ref_poly("3F", "走道")
+    c_unv = mwb.sessions["3F"].confirm_candidate(
+        list(p_3f_corr.exterior.coords)[:-1],
+        holes=[list(r.coords)[:-1] for r in p_3f_corr.interiors],
+        name="走道",
+        run_export=False,
+        boundary_verified=False,
+    )
+    assert c_unv["status"] == "OK"
+    idx_3f_corr = len(mwb.sessions["3F"].rooms) - 1
+    blocked = mwb.preview_cross_floor_sync("3F", idx_3f_corr)
+    assert blocked["status"] == "NOT_BATCH_ELIGIBLE", blocked
+
+    # 2. Mark 3F corridor boundary verified -> preview MUST match ONLY 2F, skipping 4F/5F/6F (0 mis-sync)!
+    assert mwb.sessions["3F"].set_boundary_verified(idx_3f_corr, True, run_export=False)["status"] == "OK"
+    prev_3f = mwb.preview_cross_floor_sync("3F", idx_3f_corr)
+    assert prev_3f["status"] == "OK", prev_3f
+    assert prev_3f["eligible_floors"] == ["2F"], f"3F corridor (156.7m2) must match ONLY 2F: {prev_3f['eligible_floors']}"
+    assert prev_3f["skipped_floors"] == ["4F", "5F", "6F"], prev_3f["skipped_floors"]
+
+    # 3. 4F corridor (144.7m2) MUST match ONLY 5F & 6F, skipping 2F & 3F!
+    p_4f_corr = _aligned_ref_poly("4F", "走道")
+    assert mwb.sessions["4F"].confirm_candidate(
+        list(p_4f_corr.exterior.coords)[:-1],
+        holes=[list(r.coords)[:-1] for r in p_4f_corr.interiors],
+        name="走道",
+        run_export=False,
+        boundary_verified=True,
+    )["status"] == "OK"
+    idx_4f_corr = len(mwb.sessions["4F"].rooms) - 1
+    prev_4f = mwb.preview_cross_floor_sync("4F", idx_4f_corr)
+    assert prev_4f["eligible_floors"] == ["5F", "6F"], f"4F corridor (144.7m2) must match ONLY 5F/6F: {prev_4f}"
+    assert prev_4f["skipped_floors"] == ["2F", "3F"], prev_4f["skipped_floors"]
+
+    # 4. Single-floor special rooms (2F 住校生自习室 & 4F 宿管) MUST skip ALL other floors (0 mis-sync)!
+    p_2f_study = _aligned_ref_poly("2F", "住校生自习室")
+    assert mwb.sessions["2F"].confirm_candidate(
+        list(p_2f_study.exterior.coords)[:-1], name="住校生自习室", run_export=False, boundary_verified=True
+    )["status"] == "OK"
+    prev_2f_sp = mwb.preview_cross_floor_sync("2F", len(mwb.sessions["2F"].rooms) - 1)
+    assert prev_2f_sp["eligible_floors"] == [], f"2F 住校生自习室 must not match other floors: {prev_2f_sp}"
+
+    p_4f_mgr = _aligned_ref_poly("4F", "宿管")
+    assert mwb.sessions["4F"].confirm_candidate(
+        list(p_4f_mgr.exterior.coords)[:-1], name="宿管", run_export=False, boundary_verified=True
+    )["status"] == "OK"
+    prev_4f_sp = mwb.preview_cross_floor_sync("4F", len(mwb.sessions["4F"].rooms) - 1)
+    assert prev_4f_sp["eligible_floors"] == [], f"4F 宿管 must not match other floors: {prev_4f_sp}"
+
+    # 5. Batch apply 4F corridor to 5F & 6F (with full export) -> verify 5F/6F updated, 2F/3F untouched, RM IDs preserved!
+    v2_before, v3_before = mwb.sessions["2F"].version, mwb.sessions["3F"].version
+    b_res = mwb.apply_cross_floor_sync("4F", idx_4f_corr, ["5F", "6F"], run_export=True)
+    assert b_res["status"] == "OK" and b_res["applied_floors"] == ["5F", "6F"], b_res
+    assert mwb.sessions["2F"].version == v2_before and mwb.sessions["3F"].version == v3_before
+    for fl in ("5F", "6F"):
+        assert len(mwb.sessions[fl].rooms) == 28 and len(mwb.sessions[fl].review_items) == 6
+        exp_csv = next(Path(mwb.sessions[fl].last_export["export_dir"]).glob("*_rooms.csv"))
+        diff = project_hub.diff_revisions(init_csv_map[fl], exp_csv)
+        assert diff["counts"].get("UNCHANGED") == 27 and diff["counts"].get("ADDED") == 1, f"{fl} diff drifted: {diff}"
+
+    # 6. One-click Batch Undo -> restores BOTH 5F & 6F cleanly to 27 rooms, 7 review items & 100% UNCHANGED!
+    u_res = mwb.undo_batch(run_export=True)
+    assert u_res["status"] == "OK" and u_res["restored_floors"] == ["5F", "6F"], u_res
+    for fl in ("5F", "6F"):
+        assert len(mwb.sessions[fl].rooms) == 27 and len(mwb.sessions[fl].review_items) == 7
+        exp_csv = next(Path(mwb.sessions[fl].last_export["export_dir"]).glob("*_rooms.csv"))
+        diff = project_hub.diff_revisions(init_csv_map[fl], exp_csv)
+        assert diff["counts"] == {"UNCHANGED": 27}, f"{fl} undo did not restore parity: {diff}"
+    # All original source DXFs must remain byte-identical!
+    for fl, ed in zip(("2F", "3F", "4F", "5F", "6F"), edit_dxfs):
+        assert ed.read_bytes() == src_bytes_map[fl], f"Source DXF mutated on {fl}!"
+
+    # 7. Synthetic shifted-coordinate alignment check (2F shifted by +10m, -5m) + HTTP multi-floor API check
+    ds = d / "shifted"
+    ds.mkdir(parents=True, exist_ok=True)
+    sh_dxfs = []
+    for fl, dx, dy in [("1F", 0.0, 0.0), ("2F", 10.0, -5.0)]:
+        raw = ds / f"{fl}.dxf"
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        doc.layers.add("WALL"); doc.layers.add("TEXT")
+        msp = doc.modelspace()
+        _add_rect(msp, int(dx * 1000), int(dy * 1000), 5000, 4000, "WALL")
+        msp.add_lwpolyline([(int((dx + 5.2) * 1000), int(dy * 1000)), (int((dx + 10) * 1000), int(dy * 1000)),
+                            (int((dx + 10) * 1000), int((dy + 1.2) * 1000))], dxfattribs={"layer": "WALL"})
+        msp.add_lwpolyline([(int((dx + 10) * 1000), int((dy + 2.8) * 1000)), (int((dx + 10) * 1000), int((dy + 4) * 1000)),
+                            (int((dx + 5.2) * 1000), int((dy + 4) * 1000)), (int((dx + 5.2) * 1000), int(dy * 1000))], dxfattribs={"layer": "WALL"})
+        _add_text(msp, "办公室", int((dx + 2.5) * 1000), int((dy + 2.0) * 1000), "TEXT")
+        _add_text(msp, "走道", int((dx + 7.5) * 1000), int((dy + 2.0) * 1000), "TEXT")
+        doc.saveas(raw)
+        out_s = ds / f"init_{fl}"
+        assert cad2ies.main([str(raw), "--mode", "walls", "--height", "3.6", "--out", str(out_s)]) == 0
+        sh_dxfs.append(next(out_s.glob("*_edit_rooms.dxf")))
+
+    m_sh = rw.MultiFloorWorkbench(sh_dxfs, out_dir=ds / "wb")
+    c_sh = m_sh.sessions["1F"].propose_room(7.5, 2.0)
+    assert c_sh["status"] == "OK"
+    assert m_sh.sessions["1F"].confirm_candidate(c_sh["polygon"], holes=c_sh["holes"], name="走道", run_export=False, boundary_verified=True)["status"] == "OK"
+    p_sh = m_sh.preview_cross_floor_sync("1F", len(m_sh.sessions["1F"].rooms) - 1)
+    assert p_sh["eligible_floors"] == ["2F"], f"Shifted 2F should align & match: {p_sh}"
+    assert m_sh.apply_cross_floor_sync("1F", len(m_sh.sessions["1F"].rooms) - 1, ["2F"], run_export=False)["status"] == "OK"
+    assert len(m_sh.sessions["2F"].rooms) == 2 and len(m_sh.sessions["2F"].review_items) == 0
+
+    srv = rw.create_server(m_sh, port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["multi_floor"] is True and len(st["floors"]) == 2 and st["can_undo_batch"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print("OK T23: #22 M2 cross-floor sync (2-3F vs 4-6F 0 mis-sync, special rooms skipped, batch undo, shifted alignment) verified")
+
+
 if __name__ == "__main__":
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -1846,4 +2012,5 @@ if __name__ == "__main__":
     test_20_review_workbench()
     test_21_workbench_non_overwriting_sessions()
     test_22_workbench_multi_candidate_and_boundary_review()
+    test_23_multifloor_cross_floor_batch_sync()
     print("\nALL TESTS PASSED")

@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import ezdxf
 from shapely import set_precision
+from shapely.affinity import translate
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.ops import nearest_points, unary_union
 
@@ -1348,6 +1349,401 @@ class WorkbenchSession:
         }
 
 
+def _floor_sort_key(label: str) -> Tuple[int, str]:
+    m = re.match(r"^B(\d+)$", label, re.I)
+    if m:
+        return (-int(m.group(1)), label)
+    m = re.match(r"^(\d+)F$", label, re.I)
+    if m:
+        return (int(m.group(1)), label)
+    m = re.match(r"^F(\d+)$", label, re.I)
+    if m:
+        return (int(m.group(1)), label)
+    return (9999, label)
+
+
+def _support_geom(sess: WorkbenchSession, region: Polygon, exclude_index: Optional[int] = None):
+    parts = [g.intersection(region).buffer(0.32) for g in (sess.walls + sess.openings) if region.intersects(g)]
+    parts += [
+        r.polygon.intersection(region).buffer(0.32)
+        for i, r in enumerate(sess.rooms)
+        if i != exclude_index and region.intersects(r.polygon)
+    ]
+    return unary_union(parts) if parts else Polygon()
+
+
+class MultiFloorWorkbench:
+    """Multi-floor review workbench with wall-aligned cross-floor batch sync & atomic batch undo (#22 M2)."""
+
+    def __init__(
+        self,
+        edit_dxfs: Sequence[Path | str],
+        out_dir: Optional[Path | str] = None,
+        height_m: Optional[float] = None,
+    ) -> None:
+        paths = [Path(p).resolve() for p in edit_dxfs]
+        if not paths:
+            raise ValueError("At least one *_edit_rooms.dxf is required.")
+        self.out_dir = Path(out_dir).resolve() if out_dir else paths[0].parent / "workbench_multifloor"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+        temp_sessions: List[Tuple[str, WorkbenchSession]] = []
+        used_labels: Dict[str, int] = {}
+        for p in paths:
+            lbl = WorkbenchSession._guess_floor_label(p.stem)
+            if lbl in used_labels:
+                used_labels[lbl] += 1
+                lbl = f"{lbl}_{used_labels[lbl]}"
+            else:
+                used_labels[lbl] = 1
+            sess = WorkbenchSession(p, out_dir=self.out_dir / lbl, height_m=height_m, floor_label=lbl)
+            temp_sessions.append((lbl, sess))
+
+        temp_sessions.sort(key=lambda kv: _floor_sort_key(kv[0]))
+        self.floor_order: List[str] = [k for k, _ in temp_sessions]
+        self.sessions: Dict[str, WorkbenchSession] = {k: v for k, v in temp_sessions}
+        self.active_floor: str = self.floor_order[0]
+        self._wall_profiles: Dict[str, Any] = {
+            fl: cad2ies._wall_profile(s.walls) for fl, s in self.sessions.items()
+        }
+        self._shift_cache: Dict[Tuple[str, str], Optional[Tuple[float, float]]] = {}
+        self.batch_history: List[Dict[str, Any]] = []
+
+    @property
+    def current(self) -> WorkbenchSession:
+        return self.sessions[self.active_floor]
+
+    def switch_floor(self, floor: str) -> Dict[str, Any]:
+        if floor not in self.sessions:
+            return {"status": "NOT_FOUND", "message": f"未知楼层: {floor}"}
+        self.active_floor = floor
+        return {"status": "OK", "active_floor": self.active_floor}
+
+    def _get_floor_shift(self, src_floor: str, tgt_floor: str) -> Optional[Tuple[float, float]]:
+        """Return (dx, dy) such that translate(src_geom, xoff=-dx, yoff=-dy) aligns into tgt_floor."""
+        if src_floor == tgt_floor:
+            return (0.0, 0.0)
+        key = (src_floor, tgt_floor)
+        if key not in self._shift_cache:
+            self._shift_cache[key] = cad2ies._register(
+                self._wall_profiles[src_floor], self._wall_profiles[tgt_floor]
+            )
+        return self._shift_cache[key]
+
+    def _build_overlay(
+        self,
+        tgt_sess: WorkbenchSession,
+        proj_poly: Polygon,
+        overlap_names: Sequence[str],
+    ) -> Dict[str, Any]:
+        clip_box = proj_poly.buffer(3.0)
+        bx0, by0, bx1, by1 = clip_box.bounds
+        walls = []
+        for ls in tgt_sess.walls:
+            if clip_box.intersects(ls):
+                seg = ls.intersection(clip_box)
+                parts = list(seg.geoms) if hasattr(seg, "geoms") else [seg]
+                for g in parts:
+                    if isinstance(g, LineString) and len(g.coords) >= 2:
+                        walls.append([[round(float(x), 3), round(float(y), 3)] for x, y in g.coords])
+        existing_rooms = []
+        conflict_rooms = []
+        ov_set = set(overlap_names)
+        for r in tgt_sess.rooms:
+            if clip_box.intersects(r.polygon):
+                item = {"name": r.name, "coords": _coords_2d(r.polygon.exterior)}
+                if r.name in ov_set and proj_poly.intersection(r.polygon).area > 0.05:
+                    conflict_rooms.append(item)
+                else:
+                    existing_rooms.append(item)
+        return {
+            "bounds": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+            "walls": walls,
+            "existing_rooms": existing_rooms,
+            "conflict_rooms": conflict_rooms,
+            "projected_polygon": _coords_2d(proj_poly.exterior),
+            "projected_holes": [_coords_2d(ring) for ring in proj_poly.interiors],
+        }
+
+    def preview_cross_floor_sync(self, src_floor: str, room_index: int) -> Dict[str, Any]:
+        """Preview syncing a boundary-verified room from src_floor onto every other floor (#22 M2).
+
+        Strictly enforces:
+          - Source room must be boundary_verified & batch_eligible (#28)
+          - Floor alignment via shared walls (cad2ies._register)
+          - Overlap check against existing / manually modified rooms (never overwrites)
+          - New interior wall intrusion check (separates e.g. 2-3F vs 4-6F corridors)
+          - Unsupported source-wall-backed boundary run check (separates e.g. 4-6F vs 2-3F corridors)
+          - Local wall layout diff & room-label consistency check
+        """
+        if src_floor not in self.sessions:
+            return {"status": "NOT_FOUND", "message": f"未知来源楼层: {src_floor}"}
+        src_sess = self.sessions[src_floor]
+        if not (0 <= room_index < len(src_sess.rooms)):
+            return {"status": "OUT_OF_RANGE", "message": "房间索引无效。"}
+
+        src_room = src_sess.rooms[room_index]
+        if not src_room.is_boundary_verified or not src_room.is_batch_eligible:
+            return {
+                "status": "NOT_BATCH_ELIGIBLE",
+                "message": f"「{src_room.name}」尚未勾选「边界已核对」或存在未解决冲突，禁止跨层批量同步。",
+            }
+
+        poly = src_room.polygon
+        reg_src = poly.buffer(0.5)
+        sup_src = _support_geom(src_sess, reg_src, exclude_index=room_index)
+        backed_src = poly.boundary.intersection(sup_src) if not sup_src.is_empty else poly.boundary
+        near_src = poly.buffer(0.35)
+        a_edges = unary_union([g.intersection(near_src) for g in (src_sess.walls + src_sess.openings) if near_src.intersects(g)])
+        inner_src = poly.buffer(-0.20)
+        a_inner = (
+            unary_union([g.intersection(inner_src) for g in src_sess.walls if inner_src.intersects(g)])
+            if not inner_src.is_empty
+            else Polygon()
+        )
+        src_labels = sorted({t for t, p in src_sess.labels if poly.covers(p) or poly.distance(p) <= 0.15})
+
+        targets: List[Dict[str, Any]] = []
+        for tgt_floor in self.floor_order:
+            if tgt_floor == src_floor:
+                continue
+            tgt_sess = self.sessions[tgt_floor]
+            shift = self._get_floor_shift(src_floor, tgt_floor)
+            if shift is None:
+                targets.append({
+                    "floor": tgt_floor,
+                    "eligible": False,
+                    "default_checked": False,
+                    "can_force_check": False,
+                    "skip_reasons": ["与来源层共同墙线不足，无法可靠对齐"],
+                    "skip_reason": "与来源层共同墙线不足，无法可靠对齐",
+                    "shift_m": None,
+                    "area_m2": round(poly.area, 2),
+                    "wall_diff_pct": 100.0,
+                    "max_unsup_run_m": 0.0,
+                    "new_inner_wall_m": 0.0,
+                    "overlap_rooms": [],
+                    "target_labels": [],
+                    "overlay": None,
+                })
+                continue
+
+            dx, dy = shift
+            tp = translate(poly, xoff=-dx, yoff=-dy)
+            skip_reasons: List[str] = []
+
+            # 1. Existing room / manual modification overlap guard
+            overlap_rooms = []
+            for r in tgt_sess.rooms:
+                ov = tp.intersection(r.polygon).area
+                if ov > 0.05:
+                    overlap_rooms.append({"room": r.name, "overlap_m2": round(ov, 2), "status": r.status})
+            if overlap_rooms:
+                has_manual = any(o["status"] != "auto" for o in overlap_rooms)
+                desc = "、".join(f"{o['room']}({o['overlap_m2']}m²)" for o in overlap_rooms[:3])
+                if has_manual:
+                    skip_reasons.append(f"目标层该区域已人工修改或已存在房间（{desc}），默认跳过")
+                else:
+                    skip_reasons.append(f"与目标层已有房间重叠（{desc}），布局不同，默认跳过")
+
+            # 2. New interior wall intrusion check (catches e.g. 3F corridor projected onto 4-6F)
+            inner_t = tp.buffer(-0.20)
+            b_inner = (
+                unary_union([g.intersection(inner_t) for g in tgt_sess.walls if inner_t.intersects(g)])
+                if not inner_t.is_empty
+                else Polygon()
+            )
+            if not b_inner.is_empty:
+                if not a_inner.is_empty:
+                    new_inner = b_inner.difference(translate(a_inner, xoff=-dx, yoff=-dy).buffer(0.10)).length
+                else:
+                    new_inner = b_inner.length
+            else:
+                new_inner = 0.0
+            if new_inner >= 1.0:
+                skip_reasons.append(f"目标层轮廓内部存在新增隔墙（{new_inner:.1f} m），布局不同")
+
+            # 3. Unsupported source-wall-backed boundary run check (catches e.g. 4F corridor projected onto 2-3F)
+            reg_t = tp.buffer(0.5)
+            sup_tgt = _support_geom(tgt_sess, reg_t)
+            backed_t = translate(backed_src, xoff=-dx, yoff=-dy)
+            unsup = backed_t.difference(sup_tgt) if not sup_tgt.is_empty else backed_t
+            unsup_parts = list(unsup.geoms) if hasattr(unsup, "geoms") else ([unsup] if not unsup.is_empty else [])
+            max_unsup_run = max((g.length for g in unsup_parts), default=0.0)
+            unsup_tot = float(unsup.length) if not unsup.is_empty else 0.0
+            if max_unsup_run >= 0.85 or unsup_tot >= 2.5:
+                skip_reasons.append(
+                    f"目标层缺少对应边界墙体/邻室支撑（连续缺失 {max_unsup_run:.2f} m，累计 {unsup_tot:.2f} m），边界轮廓不同"
+                )
+
+            # 4. Local wall & opening layout diff
+            near_t = tp.buffer(0.35)
+            b_edges = unary_union([g.intersection(near_t) for g in (tgt_sess.walls + tgt_sess.openings) if near_t.intersects(g)])
+            denom = max((a_edges.length if not a_edges.is_empty else 0.0) + (b_edges.length if not b_edges.is_empty else 0.0), 1e-6)
+            a_shift = translate(a_edges, xoff=-dx, yoff=-dy) if not a_edges.is_empty else Polygon()
+            diff_a = a_shift.difference(b_edges.buffer(0.08)).length if (not a_shift.is_empty and not b_edges.is_empty) else (a_shift.length if not a_shift.is_empty else 0.0)
+            diff_b = b_edges.difference(a_shift.buffer(0.08)).length if (not b_edges.is_empty and not a_shift.is_empty) else (b_edges.length if not b_edges.is_empty else 0.0)
+            wall_diff_ratio = (diff_a + diff_b) / denom
+            if wall_diff_ratio > 0.16:
+                skip_reasons.append(f"目标层局部墙线差异过大（{wall_diff_ratio * 100:.1f}%）")
+
+            # 5. Room-label consistency check
+            tgt_labels = sorted({t for t, p in tgt_sess.labels if tp.covers(p) or tp.distance(p) <= 0.15})
+            foreign_labels = [t for t in tgt_labels if t not in set(src_labels)]
+            if foreign_labels:
+                skip_reasons.append(f"目标层该区域包含不同房名（{' / '.join(foreign_labels)}）")
+            elif src_labels and not tgt_labels:
+                skip_reasons.append(f"目标层对应位置缺少房名「{' / '.join(src_labels)}」（可能为单层专用空间）")
+
+            eligible = len(skip_reasons) == 0
+            overlay = self._build_overlay(tgt_sess, tp, [o["room"] for o in overlap_rooms])
+            targets.append({
+                "floor": tgt_floor,
+                "eligible": eligible,
+                "default_checked": eligible,
+                "can_force_check": len(overlap_rooms) == 0,
+                "skip_reasons": skip_reasons,
+                "skip_reason": "；".join(skip_reasons),
+                "shift_m": [round(dx, 3), round(dy, 3)],
+                "area_m2": round(tp.area, 2),
+                "wall_diff_pct": round(wall_diff_ratio * 100.0, 1),
+                "max_unsup_run_m": round(max_unsup_run, 2),
+                "new_inner_wall_m": round(new_inner, 2),
+                "overlap_rooms": overlap_rooms,
+                "target_labels": tgt_labels,
+                "projected_polygon": _coords_2d(tp.exterior),
+                "projected_holes": [_coords_2d(ring) for ring in tp.interiors],
+                "overlay": overlay,
+            })
+
+        return {
+            "status": "OK",
+            "source_floor": src_floor,
+            "room_index": room_index,
+            "room_name": src_room.name,
+            "area_m2": round(poly.area, 2),
+            "eligible_floors": [t["floor"] for t in targets if t["eligible"]],
+            "skipped_floors": [t["floor"] for t in targets if not t["eligible"]],
+            "targets": targets,
+        }
+
+    def apply_cross_floor_sync(
+        self,
+        src_floor: str,
+        room_index: int,
+        selected_floors: Sequence[str],
+        run_export: bool = True,
+    ) -> Dict[str, Any]:
+        """Apply a verified room contour to user-selected floors atomically (with all-or-nothing rollback, #22 M2)."""
+        prev = self.preview_cross_floor_sync(src_floor, room_index)
+        if prev.get("status") != "OK":
+            return prev
+
+        selected_set = list(dict.fromkeys(str(f) for f in selected_floors if str(f) != src_floor))
+        if not selected_set:
+            return {"status": "NO_SELECTION", "message": "未勾选任何目标楼层，未做修改。"}
+
+        tgt_map = {t["floor"]: t for t in prev["targets"]}
+        for fl in selected_set:
+            if fl not in tgt_map:
+                return {"status": "NOT_FOUND", "message": f"无效目标楼层: {fl}"}
+            if tgt_map[fl]["overlap_rooms"]:
+                return {
+                    "status": "OVERLAP_CONFLICT",
+                    "message": f"目标楼层 {fl} 存在已有房间重叠，拒绝跨层写入。",
+                }
+            if tgt_map[fl]["shift_m"] is None:
+                return {
+                    "status": "ALIGNMENT_FAILED",
+                    "message": f"目标楼层 {fl} 无法对齐，拒绝跨层写入。",
+                }
+
+        applied: List[Dict[str, Any]] = []
+        applied_floors: List[str] = []
+        for fl in selected_set:
+            tinfo = tgt_map[fl]
+            tsess = self.sessions[fl]
+            res = tsess.confirm_candidate(
+                tinfo["projected_polygon"],
+                holes=tinfo["projected_holes"],
+                name=prev["room_name"],
+                run_export=run_export,
+                boundary_verified=True,
+                review_reasons=(),
+            )
+            if res.get("status") != "OK":
+                # Roll back already-applied floors in this batch so batch stays atomic!
+                for prev_fl in reversed(applied_floors):
+                    self.sessions[prev_fl].undo(run_export=run_export)
+                return {
+                    "status": "BATCH_FAILED",
+                    "failed_floor": fl,
+                    "message": f"楼层 {fl} 写入失败（{res.get('message') or res.get('status')}），已自动回滚本批所有楼层。",
+                }
+            applied_floors.append(fl)
+            applied.append({
+                "floor": fl,
+                "room_name": res["room_name"],
+                "area_m2": res["area_m2"],
+                "export": res["export"],
+            })
+
+        batch_rec = {
+            "batch_id": f"batch_{len(self.batch_history) + 1:03d}",
+            "source_floor": src_floor,
+            "room_name": prev["room_name"],
+            "affected_floors": list(applied_floors),
+            "applied": applied,
+        }
+        self.batch_history.append(batch_rec)
+        return {
+            "status": "OK",
+            "batch_id": batch_rec["batch_id"],
+            "source_floor": src_floor,
+            "room_name": prev["room_name"],
+            "applied_floors": applied_floors,
+            "applied": applied,
+        }
+
+    def undo_batch(self, run_export: bool = True) -> Dict[str, Any]:
+        """Undo the entire most recent cross-floor batch sync in one operation (#22 M2)."""
+        if not self.batch_history:
+            return {"status": "EMPTY", "message": "没有可撤销的跨层批量操作。"}
+        rec = self.batch_history.pop()
+        restored: List[Dict[str, Any]] = []
+        for fl in rec["affected_floors"]:
+            u = self.sessions[fl].undo(run_export=run_export)
+            restored.append({"floor": fl, **u})
+        return {
+            "status": "OK",
+            "batch_id": rec["batch_id"],
+            "room_name": rec["room_name"],
+            "restored_floors": rec["affected_floors"],
+            "details": restored,
+        }
+
+    def get_state(self) -> Dict[str, Any]:
+        st = self.current.get_state()
+        st.update({
+            "multi_floor": True,
+            "active_floor": self.active_floor,
+            "can_undo_batch": len(self.batch_history) > 0,
+            "batch_history_depth": len(self.batch_history),
+            "floors": [
+                {
+                    "floor": fl,
+                    "rooms_count": len(self.sessions[fl].rooms),
+                    "review_count": len(self.sessions[fl].review_items),
+                    "boundary_review_count": len(self.sessions[fl]._compute_boundary_review_items()),
+                    "edit_total_area_m2": round(sum(r.polygon.area for r in self.sessions[fl].rooms), 2),
+                    "last_revision": self.sessions[fl].last_revision_tag,
+                }
+                for fl in self.floor_order
+            ],
+        })
+        return st
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1395,6 +1791,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tab { flex: 1; text-align: center; padding: 7px 4px; font-size: 11.5px; cursor: pointer; background: #19202d; color: #9fb0c8; border: none; border-radius: 0; }
   .tab.active { background: #263349; color: #fff; font-weight: 600; border-bottom: 2px solid #4d97f5; }
   .verify-row { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 11.5px; color: #dbeafe; cursor: pointer; }
+  #floor-bar { display: none; padding: 7px 10px; border-bottom: 1px solid #2b3648; background: #161d29; flex-wrap: wrap; gap: 5px; }
+  .fl-btn { padding: 3px 8px; font-size: 11px; border-radius: 4px; background: #222d3f; border: 1px solid #384963; color: #cbd6e6; cursor: pointer; }
+  .fl-btn.active { background: #2563eb; border-color: #60a5fa; color: #fff; font-weight: 600; }
+  #batch-modal { display: none; position: fixed; inset: 0; background: rgba(8,12,20,0.82); z-index: 99; align-items: center; justify-content: center; padding: 20px; }
+  #batch-card { background: #1c2432; border: 1px solid #3b5375; border-radius: 8px; width: 920px; max-width: 96vw; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
+  #batch-head { padding: 12px 16px; border-bottom: 1px solid #2b3648; display: flex; justify-content: space-between; align-items: center; }
+  #batch-grid { padding: 14px 16px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+  .b-tile { background: #141923; border: 1px solid #2b3648; border-radius: 6px; padding: 9px; font-size: 11.5px; }
+  .b-tile.ok { border-color: #1f8a52; }
+  .b-tile.skip { border-color: #7c4a12; opacity: 0.88; }
+  .b-svg { width: 100%; height: 150px; background: #0d121a; border-radius: 4px; margin: 6px 0; display: block; }
+  #batch-foot { padding: 10px 16px; border-top: 1px solid #2b3648; display: flex; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
 <body>
@@ -1403,6 +1811,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <h1>cad2ies 离线复核补框工作台</h1>
     <div id="stats">正在加载底图...</div>
   </div>
+  <div id="floor-bar"></div>
   <div class="panel">
     <div class="panel-title">操作模式</div>
     <div class="btn-row">
@@ -1412,6 +1821,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="btn-row">
       <button id="btn-undo" onclick="doUndo()" disabled>撤销上一步</button>
+      <button id="btn-undo-batch" class="warn-btn" onclick="doUndoBatch()" style="display:none;">撤销整批同步</button>
       <button onclick="clearBridges()">清封口边</button>
       <button id="btn-clear-seals" onclick="clearIgnoredSeals()" style="display:none;">恢复撤掉的封口</button>
     </div>
@@ -1464,6 +1874,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span class="lg"><span class="sw" style="background:#a855f7;"></span>候选独有差异</span>
     <span class="lg"><span class="sw" style="background:#fb923c;"></span>临时封门洞</span>
     <span class="lg"><span class="sw" style="background:#f87171;"></span>漏框红圈</span>
+  </div>
+</div>
+
+<div id="batch-modal">
+  <div id="batch-card">
+    <div id="batch-head">
+      <div id="batch-title" style="font-weight:600;font-size:14px;">跨层批量确认预览</div>
+      <button onclick="closeBatchModal()">关闭</button>
+    </div>
+    <div id="batch-grid"></div>
+    <div id="batch-foot">
+      <button onclick="closeBatchModal()">取消</button>
+      <button class="primary" onclick="applyBatchSync()">确认整批同步选中楼层</button>
+    </div>
   </div>
 </div>
 
@@ -1580,6 +2004,20 @@ function render() {
     `<br><span class="mode-pill">${modeLabel}${s.last_revision ? ' → 最新 ' + s.last_revision : ''}</span>`;
   document.getElementById('btn-undo').disabled = !s.can_undo;
   document.getElementById('btn-clear-seals').style.display = s.ignored_seal_count > 0 ? 'inline-block' : 'none';
+  const ubBtn = document.getElementById('btn-undo-batch');
+  if (ubBtn) ubBtn.style.display = s.can_undo_batch ? 'inline-block' : 'none';
+  const fb = document.getElementById('floor-bar');
+  if (fb) {
+    if (s.multi_floor && s.floors && s.floors.length > 1) {
+      fb.style.display = 'flex';
+      fb.innerHTML = s.floors.map(f =>
+        `<button class="fl-btn ${f.floor===s.active_floor?'active':''}" onclick="switchFloor('${f.floor}')">` +
+        `${f.floor} (${f.rooms_count}间${f.review_count?` · 漏${f.review_count}`:''})</button>`
+      ).join('');
+    } else {
+      fb.style.display = 'none';
+    }
+  }
   document.getElementById('cnt-rev').textContent = s.review_items.length;
   document.getElementById('cnt-bv').textContent = s.boundary_review_items.length;
   document.getElementById('cnt-rm').textContent = s.rooms.length;
@@ -1615,9 +2053,12 @@ function render() {
     const badgeCls = !r.boundary_verified ? 'amber' : (r.status === 'added' ? 'cyan' : 'green');
     const badgeTxt = !r.boundary_verified ? '待核对' : (r.status === 'added' ? '已核对' : '已有');
     const expStr = r.exported_area_m2 != null ? ` / 导${r.exported_area_m2}` : '';
+    const syncBtn = (s.multi_floor && r.batch_eligible)
+      ? `<button style="padding:1px 5px;font-size:10px;background:#1d4ed8;border-color:#60a5fa;" onclick="event.stopPropagation();openBatchPreview(${r.index})">跨层</button> `
+      : '';
     return `<div class="list-item" onclick="zoomTo(${r.cx},${r.cy},12)">` +
       `<span>${r.name} <span style="color:#9fb0c8;">${r.area_m2}${expStr}m²</span></span>` +
-      `<span><span class="badge ${badgeCls}">${badgeTxt}</span> ` +
+      `<span><span class="badge ${badgeCls}">${badgeTxt}</span> ${syncBtn}` +
       `<button style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();delRoom(${r.index},'${r.name.replace(/'/g,'')}')">删</button></span></div>`;
   }).join('');
 
@@ -1788,6 +2229,87 @@ async function reloadState(doReset=true) {
   render();
 }
 
+let BATCH_PREV = null;
+
+async function switchFloor(fl) {
+  PROPOSAL = null;
+  ACTIVE_IDX = 0;
+  showCandidateUI();
+  await api('/api/switch_floor', {floor: fl});
+  await reloadState(true);
+  setHud(`已切换到楼层 ${fl}。`);
+}
+
+function renderMiniOverlay(ov) {
+  if (!ov) return '<div class="b-svg" style="display:flex;align-items:center;justify-content:center;color:#94a3b8;">无法对齐</div>';
+  const [x0, y0, x1, y1] = ov.bounds;
+  const vb = `${x0} ${-y1} ${Math.max(x1-x0,1)} ${Math.max(y1-y0,1)}`;
+  let parts = [];
+  for (const w of ov.walls) {
+    parts.push(`<polyline points="${w.map(p=>`${p[0]},${-p[1]}`).join(' ')}" fill="none" stroke="#64748b" stroke-width="0.09"/>`);
+  }
+  for (const r of ov.existing_rooms) {
+    parts.push(`<path d="${polyPath(r.coords)}" fill="rgba(52,211,153,0.22)" stroke="#34d399" stroke-width="0.09"/>`);
+  }
+  for (const r of ov.conflict_rooms) {
+    parts.push(`<path d="${polyPath(r.coords)}" fill="rgba(248,113,113,0.42)" stroke="#f87171" stroke-width="0.14"/>`);
+  }
+  parts.push(`<path d="${polyPath(ov.projected_polygon, ov.projected_holes)}" fill="rgba(59,130,246,0.36)" fill-rule="evenodd" stroke="#60a5fa" stroke-width="0.16"/>`);
+  return `<svg class="b-svg" viewBox="${vb}">${parts.join('')}</svg>`;
+}
+
+async function openBatchPreview(roomIndex) {
+  setHud('正在按共同墙线对齐其他楼层并比对局部边界...');
+  const res = await api('/api/batch_preview', {room_index: roomIndex});
+  if (res.status !== 'OK') {
+    setHud(res.message || '无法发起跨层预览');
+    return;
+  }
+  BATCH_PREV = res;
+  document.getElementById('batch-title').textContent =
+    `跨层批量预览：来源 ${res.source_floor} 「${res.room_name}」(${res.area_m2} m²) · 推荐同步 ${res.eligible_floors.length} 层，默认跳过 ${res.skipped_floors.length} 层`;
+  document.getElementById('batch-grid').innerHTML = res.targets.map(t => {
+    const dis = t.can_force_check ? '' : 'disabled';
+    const chk = t.default_checked ? 'checked' : '';
+    const statusTxt = t.eligible
+      ? `<span class="badge green">推荐同步 · 墙差 ${t.wall_diff_pct}%</span>`
+      : `<span class="badge amber">默认跳过</span>`;
+    const reasonHtml = t.skip_reason ? `<div style="color:#fcd34d;margin-top:4px;line-height:1.4;">⚠ ${t.skip_reason}</div>` : `<div style="color:#86efac;margin-top:4px;">✓ 墙线吻合、无重叠、房名匹配</div>`;
+    return `<div class="b-tile ${t.eligible?'ok':'skip'}">` +
+      `<div style="display:flex;justify-content:space-between;align-items:center;">` +
+      `<label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;">` +
+      `<input type="checkbox" class="batch-fl-chk" value="${t.floor}" ${chk} ${dis}> ${t.floor} (${t.area_m2} m²)</label>${statusTxt}</div>` +
+      renderMiniOverlay(t.overlay) + reasonHtml + `</div>`;
+  }).join('');
+  document.getElementById('batch-modal').style.display = 'flex';
+}
+
+function closeBatchModal() {
+  document.getElementById('batch-modal').style.display = 'none';
+}
+
+async function applyBatchSync() {
+  if (!BATCH_PREV) return;
+  const selected = [...document.querySelectorAll('.batch-fl-chk:checked')].map(el => el.value);
+  if (!selected.length) { setHud('请至少勾选一个目标楼层。'); return; }
+  closeBatchModal();
+  setHud(`正在向 ${selected.join('、')} 批量同步「${BATCH_PREV.room_name}」并重导...`);
+  const res = await api('/api/batch_apply', {room_index: BATCH_PREV.room_index, selected_floors: selected});
+  await reloadState(false);
+  if (res.status === 'OK') {
+    setHud(`整批同步完成（${res.batch_id}）：已更新 ${res.applied_floors.join('、')}，未选楼层未改动，可随时点「撤销整批同步」恢复！`);
+  } else {
+    setHud('批量同步未执行：' + (res.message || res.status));
+  }
+}
+
+async function doUndoBatch() {
+  setHud('正在撤销整批跨层同步并恢复所有受影响楼层...');
+  const res = await api('/api/batch_undo', {});
+  await reloadState(false);
+  setHud(res.status === 'OK' ? `已整批撤销 ${res.batch_id}：已恢复 ${res.restored_floors.join('、')}。` : (res.message || '无可撤销批次'));
+}
+
 // #27: Exact CTM-based wheel zoom keeping pointer world position fixed under any aspect ratio
 svg.addEventListener('wheel', e => {
   e.preventDefault();
@@ -1906,7 +2428,12 @@ reloadState(true);
 """
 
 
-def create_server(session: WorkbenchSession, port: int = 0) -> socketserver.TCPServer:
+def create_server(session: WorkbenchSession | MultiFloorWorkbench, port: int = 0) -> socketserver.TCPServer:
+    is_multi = isinstance(session, MultiFloorWorkbench)
+
+    def _active() -> WorkbenchSession:
+        return session.current if is_multi else session  # type: ignore[return-value]
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
@@ -1937,10 +2464,23 @@ def create_server(session: WorkbenchSession, port: int = 0) -> socketserver.TCPS
             path = urllib.parse.urlparse(self.path).path
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
-            if path == "/api/propose":
-                res = session.propose_room(body["x"], body["y"], close_mm=body.get("close_mm"))
+            cur = _active()
+            if path == "/api/switch_floor" and is_multi:
+                res = session.switch_floor(str(body["floor"]))  # type: ignore[union-attr]
+            elif path == "/api/batch_preview" and is_multi:
+                res = session.preview_cross_floor_sync(session.active_floor, int(body["room_index"]))  # type: ignore[union-attr]
+            elif path == "/api/batch_apply" and is_multi:
+                res = session.apply_cross_floor_sync(
+                    session.active_floor,  # type: ignore[union-attr]
+                    int(body["room_index"]),
+                    body.get("selected_floors", ()),
+                )
+            elif path == "/api/batch_undo" and is_multi:
+                res = session.undo_batch()  # type: ignore[union-attr]
+            elif path == "/api/propose":
+                res = cur.propose_room(body["x"], body["y"], close_mm=body.get("close_mm"))
             elif path == "/api/append_segment":
-                res = session.append_segment(
+                res = cur.append_segment(
                     body["base_polygon"],
                     body.get("base_holes", ()),
                     body["x"],
@@ -1948,11 +2488,11 @@ def create_server(session: WorkbenchSession, port: int = 0) -> socketserver.TCPS
                     close_mm=body.get("close_mm"),
                 )
             elif path == "/api/ignore_seal":
-                res = session.ignore_seal(body["seal"])
+                res = cur.ignore_seal(body["seal"])
             elif path == "/api/clear_ignored_seals":
-                res = session.clear_ignored_seals()
+                res = cur.clear_ignored_seals()
             elif path == "/api/confirm":
-                res = session.confirm_candidate(
+                res = cur.confirm_candidate(
                     body["polygon"],
                     holes=body.get("holes", ()),
                     name=body.get("name", ""),
@@ -1960,19 +2500,19 @@ def create_server(session: WorkbenchSession, port: int = 0) -> socketserver.TCPS
                     review_reasons=body.get("review_reasons", ()),
                 )
             elif path == "/api/verify_boundary":
-                res = session.set_boundary_verified(
+                res = cur.set_boundary_verified(
                     int(body["index"]),
                     verified=bool(body.get("verified", True)),
                     run_export=bool(body.get("run_export", False)),
                 )
             elif path == "/api/undo":
-                res = session.undo()
+                res = cur.undo()
             elif path == "/api/delete":
-                res = session.delete_room(int(body["index"]))
+                res = cur.delete_room(int(body["index"]))
             elif path == "/api/bridge":
-                res = session.add_bridge(float(body["x1"]), float(body["y1"]), float(body["x2"]), float(body["y2"]))
+                res = cur.add_bridge(float(body["x1"]), float(body["y1"]), float(body["x2"]), float(body["y2"]))
             elif path == "/api/clear_bridges":
-                res = session.clear_bridges()
+                res = cur.clear_bridges()
             else:
                 self.send_error(404)
                 return
@@ -1982,22 +2522,46 @@ def create_server(session: WorkbenchSession, port: int = 0) -> socketserver.TCPS
     return socketserver.TCPServer(("127.0.0.1", port), Handler)
 
 
+def _resolve_input_dxfs(raw_inputs: Sequence[str]) -> List[Path]:
+    found: List[Path] = []
+    for item in raw_inputs:
+        p = Path(item).resolve()
+        if p.is_dir():
+            cand = sorted(p.glob("*_edit_rooms.dxf"))
+            if not cand:
+                cand = sorted(p.glob("*.dxf"))
+            found.extend(cand)
+        else:
+            found.append(p)
+    return list(dict.fromkeys(found))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="cad2ies offline 2D click-to-fill review workbench")
-    ap.add_argument("edit_dxf", help="cad2ies 生成的 *_edit_rooms.dxf")
+    ap.add_argument("edit_dxfs", nargs="+", help="一个或多个 *_edit_rooms.dxf，或包含多层编辑图的文件夹")
     ap.add_argument("--height", type=float, default=None, help="层高 (m)，默认沿用 DXF 内保存的层高")
     ap.add_argument("--out", default="", help="工作台输出目录（默认在 DXF 旁新建 *_workbench）")
     ap.add_argument("--port", type=int, default=0, help="本地端口（默认随机可用端口）")
     ap.add_argument("--no-browser", action="store_true", help="只启动服务不自动弹浏览器")
     a = ap.parse_args(argv)
 
-    session = WorkbenchSession(a.edit_dxf, out_dir=a.out or None, height_m=a.height)
-    srv = create_server(session, port=a.port)
+    dxfs = _resolve_input_dxfs(a.edit_dxfs)
+    if not dxfs:
+        raise FileNotFoundError("未找到可用的 *_edit_rooms.dxf 文件。")
+    if len(dxfs) == 1:
+        wb: WorkbenchSession | MultiFloorWorkbench = WorkbenchSession(dxfs[0], out_dir=a.out or None, height_m=a.height)
+    else:
+        wb = MultiFloorWorkbench(dxfs, out_dir=a.out or None, height_m=a.height)
+    srv = create_server(wb, port=a.port)
     actual_port = srv.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"[复核补框工作台] 仅本机离线运行: {url}")
-    print(f"  源图只读保留: {session.src_dxf} (模式: {session.session_mode})")
-    print(f"  输出目录: {session.out_dir} | 楼层 {session.floor_label} | 已有 {len(session.rooms)} 间 | 漏框 {len(session.review_items)} 处")
+    if isinstance(wb, MultiFloorWorkbench):
+        print(f"  多层跨层批量模式: {' / '.join(wb.floor_order)} ({len(wb.floor_order)} 层)")
+        print(f"  输出目录: {wb.out_dir}")
+    else:
+        print(f"  源图只读保留: {wb.src_dxf} (模式: {wb.session_mode})")
+        print(f"  输出目录: {wb.out_dir} | 楼层 {wb.floor_label} | 已有 {len(wb.rooms)} 间 | 漏框 {len(wb.review_items)} 处")
     print("  按 Ctrl+C 结束服务。")
     if not a.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
