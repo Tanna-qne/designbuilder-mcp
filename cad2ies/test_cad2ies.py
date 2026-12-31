@@ -2445,7 +2445,109 @@ def test_25_id_parity_small_room_and_handoff_bundle():
     rows37_re = {r["room_id"]: r for r in csv.DictReader(next(Path(r37_re["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
     assert rows37_re["RM000028"]["name"] == "走道" and rows37_re["RM000029"]["name"] == "弱电"
 
-    print("OK T25: #32-#37 RM ID stability, min-area inheritance/label isolation, strict manifest & handoff verified")
+    # --- 7. #35 follow-up: Standalone cad2ies.main inherits CAD2IES_MIN_AREA_M2 per DXF + explicit override + mixed floors ---
+    dxf35_3f = next(Path(f["dxf"]) for f in pkg35["files"] if f["floor"] == "3F")
+    # Default CLI (no --min-area) -> inherits 0.8 -> 28 rooms in CSV & gbXML, manifest records source=dxf_metadata!
+    out35_def = d / "cli35_inherit"
+    assert cad2ies.main([str(dxf35_3f), "--out", str(out35_def)]) == 0
+    rows35_def = {r["room_id"]: r for r in csv.DictReader(next(out35_def.glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows35_def) == 28 and rows35_def["RM000028"]["name"] == "小间复核", len(rows35_def)
+    xml35_def = next(out35_def.glob("*.xml")).read_text(encoding="utf-8")
+    assert xml35_def.count("<Space ") == 28
+    mf35_def = json.loads((out35_def / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf35_def["floor_thresholds"][0]["min_area_m2"] == 0.8 and mf35_def["floor_thresholds"][0]["source"] == "dxf_metadata", mf35_def["floor_thresholds"]
+
+    # Explicit CLI --min-area 1.0 overrides -> 27 rooms, filtered_small_count=1, RM000017 stays Room_17!
+    out35_ov = d / "cli35_override"
+    assert cad2ies.main([str(dxf35_3f), "--min-area", "1.0", "--out", str(out35_ov)]) == 0
+    rows35_ov = {r["room_id"]: r for r in csv.DictReader(next(out35_ov.glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert len(rows35_ov) == 27 and rows35_ov["RM000017"]["name"] == "Room_17"
+    mf35_ov = json.loads((out35_ov / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf35_ov["floor_thresholds"][0]["min_area_m2"] == 1.0 and mf35_ov["floor_thresholds"][0]["source"] == "cli" and mf35_ov["floor_thresholds"][0]["filtered_small_count"] == 1
+
+    # Mixed-floor standalone CLI: 2F (default 1.0) + 3F (0.8 metadata) -> each floor inherits its own threshold!
+    out35_mix = d / "cli35_mixed"
+    assert cad2ies.main([str(edit_by_fl["2F"]), str(dxf35_3f), "--out", str(out35_mix)]) == 0
+    mf35_mix = json.loads((out35_mix / "run_manifest.json").read_text(encoding="utf-8"))
+    assert mf35_mix["floor_thresholds"][0]["min_area_m2"] == 1.0 and mf35_mix["floor_thresholds"][1]["min_area_m2"] == 0.8, mf35_mix["floor_thresholds"]
+    rows35_mix = list(csv.DictReader(next(out35_mix.glob("*_rooms.csv")).open(encoding="utf-8-sig")))
+    assert any(r["name"] == "小间复核" for r in rows35_mix)
+
+    # --- 8. #36 follow-up: Two independent rev_001 bundles (A=verified BV, B=unverified BU) cross-paired ---
+    mwb_a = rw.MultiFloorWorkbench([edit_by_fl["2F"], edit_by_fl["3F"]], out_dir=d / "wb36_a")
+    mwb_b = rw.MultiFloorWorkbench([edit_by_fl["2F"], edit_by_fl["3F"]], out_dir=d / "wb36_b")
+    for mwb_x, is_ver in ((mwb_a, True), (mwb_b, False)):
+        s_x = mwb_x.sessions["3F"]
+        cx = next(c for c in s_x.propose_room(15.20, 20.96)["candidates"] if c["close_mm_used"] == 1000)
+        assert s_x.confirm_candidate(cx["polygon"], holes=cx["holes"], name="走道", run_export=True, boundary_verified=is_ver, review_reasons=cx["warnings"])["status"] == "OK"
+    pkg_a = mwb_a.export_handoff_bundle(d / "pkg36_a")
+    pkg_b = mwb_b.export_handoff_bundle(d / "pkg36_b")
+    assert pkg_a["status"] == "OK" and pkg_b["status"] == "OK"
+    dxf_a3 = next(Path(f["dxf"]) for f in pkg_a["files"] if f["floor"] == "3F")
+    dxf_b3 = next(Path(f["dxf"]) for f in pkg_b["files"] if f["floor"] == "3F")
+    assert dxf_a3.name == dxf_b3.name and dxf_a3.read_bytes() != dxf_b3.read_bytes()
+
+    # Cross-pair (modern bundle with SHA-256 digests): swapping B's 3F DXF into A's bundle MUST be rejected!
+    mix_modern = d / "pkg36_mix_modern"
+    shutil.copytree(pkg_a["dest_dir"], mix_modern)
+    shutil.copy2(dxf_b3, mix_modern / dxf_a3.name)
+    try:
+        rw._resolve_input_dxfs([str(mix_modern)])
+        raise AssertionError("Same-name rev_001 DXF swap must be rejected by SHA-256 digest check (#36)!")
+    except FileNotFoundError as exc:
+        assert "摘要" in str(exc) or "MISMATCH" in str(exc), str(exc)
+
+    # Cross-pair (legacy bundle without SHA-256 digests): BV/BU vs sidecar conflict MUST keep unverified & warn!
+    mix_legacy = d / "pkg36_mix_legacy"
+    shutil.copytree(mix_modern, mix_legacy)
+    mf_leg_p = mix_legacy / "handoff_manifest.json"
+    mf_leg = json.loads(mf_leg_p.read_text(encoding="utf-8"))
+    for fl_e in mf_leg["floors"]:
+        fl_e.pop("dxf_sha256", None)
+        fl_e.pop("state_sha256", None)
+    mf_leg_p.write_text(json.dumps(mf_leg, ensure_ascii=False, indent=2), encoding="utf-8")
+    st_leg_p = (mix_legacy / dxf_a3.name).with_suffix(".workbench_state.json")
+    st_leg = json.loads(st_leg_p.read_text(encoding="utf-8"))
+    st_leg.pop("edit_dxf_sha256", None)
+    st_leg_p.write_text(json.dumps(st_leg, ensure_ascii=False, indent=2), encoding="utf-8")
+    leg_dxfs = rw._resolve_input_dxfs([str(mix_legacy)])
+    mwb_leg = rw.MultiFloorWorkbench(leg_dxfs, out_dir=d / "wb36_leg")
+    s3_leg = mwb_leg.sessions["3F"]
+    corr_leg = next(r for r in s3_leg.rooms if r.name == "走道")
+    assert s3_leg.sidecar_state_status == "MISMATCH", s3_leg.sidecar_state_status
+    assert corr_leg.is_boundary_verified is False, "Legacy BV/BU conflict must stay unverified (#36)!"
+    assert any("冲突" in rk for rk in corr_leg.objective_risks), corr_leg.objective_risks
+
+    # --- 9. #37 follow-up: Standalone DXF without sidecar (MISSING) preserves manual RM000028/RM000029! ---
+    solo37_dir = d / "solo37_only"
+    solo37_dir.mkdir(parents=True, exist_ok=True)
+    dxf37_rev2 = Path(r37_2["export"]["edit_dxf"])
+    solo37_dxf = solo37_dir / dxf37_rev2.name
+    shutil.copy2(dxf37_rev2, solo37_dxf)
+
+    # Direct cad2ies.main on standalone DXF
+    out37_cli = d / "cli37_solo"
+    assert cad2ies.main([str(solo37_dxf), "--out", str(out37_cli)]) == 0
+    rows37_cli = {r["room_id"]: r for r in csv.DictReader(next(out37_cli.glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert rows37_cli["RM000028"]["name"] == "走道" and rows37_cli["RM000029"]["name"] == "弱电"
+
+    # WorkbenchSession on standalone DXF -> sidecar MISSING (keeps #31 warning) AND IDs stay RM000028 / RM000029!
+    s37_solo = rw.WorkbenchSession(solo37_dxf, out_dir=d / "wb37_solo")
+    assert s37_solo.sidecar_state_status == "MISSING"
+    solo_corr = next(r for r in s37_solo.rooms if r.name == "走道")
+    solo_weak = next(r for r in s37_solo.rooms if r.name == "弱电")
+    assert solo_corr.room_id == "RM000028" and solo_weak.room_id == "RM000029", (solo_corr.room_id, solo_weak.room_id)
+    assert any("workbench_state.json" in rk for rk in solo_corr.objective_risks), solo_corr.objective_risks
+
+    # Verify corridor + undo + re-export on standalone DXF -> CSV STILL has 走道=RM000028, 弱电=RM000029!
+    sc_idx = next(i for i, r in enumerate(s37_solo.rooms) if r.name == "走道")
+    assert s37_solo.set_boundary_verified(sc_idx, True, run_export=False)["status"] == "OK"
+    u37_solo = s37_solo.undo(run_export=True)
+    assert u37_solo["status"] == "OK"
+    rows37_solo = {r["room_id"]: r for r in csv.DictReader(next(Path(u37_solo["export"]["export_dir"]).glob("*_rooms.csv")).open(encoding="utf-8-sig"))}
+    assert rows37_solo["RM000028"]["name"] == "走道" and rows37_solo["RM000029"]["name"] == "弱电", (rows37_solo.get("RM000028"), rows37_solo.get("RM000029"))
+
+    print("OK T25: #32-#37 (+ follow-ups: standalone CLI min_area, rev_001 SHA-256/BV-BU conflict, standalone MAN ID) verified")
 
 
 if __name__ == "__main__":

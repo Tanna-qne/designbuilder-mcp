@@ -815,6 +815,7 @@ def _extract_mode_a(
     min_area_m2: float,
     snap_wall_mm: float,
     base_floor_idx: int,
+    stats_out: Optional[dict] = None,
 ) -> List[RoomPoly]:
     """Mode A: closed polylines on IES_ROOMS or multi-floor IES_F1 / IES_F2 ... layers."""
     floor_groups: dict[int, List[Polygon]] = {}
@@ -859,6 +860,8 @@ def _extract_mode_a(
                 elif a_m2 >= 0.05:
                     filtered_small_groups.setdefault(base_floor_idx, []).append(poly)
 
+    if stats_out is not None:
+        stats_out["filtered_small_count"] = sum(len(v) for v in filtered_small_groups.values())
     if not floor_groups:
         return []
 
@@ -1120,6 +1123,7 @@ def _write_editable(
     review_items: Sequence[dict] = (),
     snap_wall_mm: float = 0.0,
     origin_m: Tuple[float, float] = (0.0, 0.0),
+    min_area_m2: Optional[float] = None,
 ) -> Path:
     """Add independently editable room frames in metres, preserving original wall gaps, origin offset, and round-trip IDs."""
     path = underlay.with_name(underlay.stem.removesuffix("_clean_underlay") + "_edit_rooms.dxf")
@@ -1131,6 +1135,8 @@ def _write_editable(
     doc.ezdxf_metadata()["CAD2IES_HEIGHT_M"] = str(height_m)
     doc.ezdxf_metadata()["CAD2IES_SNAP_WALL_MM"] = f"{snap_wall_mm:g}"
     doc.ezdxf_metadata()["CAD2IES_ORIGIN_M"] = f"{origin_m[0]:.6f},{origin_m[1]:.6f}"
+    if min_area_m2 is not None:
+        doc.ezdxf_metadata()["CAD2IES_MIN_AREA_M2"] = f"{min_area_m2:g}"
     doc.layers.get("01_WALLS").color = 8
     doc.layers.get("02_OPENINGS").color = 4
     doc.layers.get("03_ROOM_NAMES").color = 2
@@ -1212,7 +1218,7 @@ def _near_plan(walls, openings, labels, scale):
             [(s,p) for s,p in labels if clip.covers(p)])
 
 
-def _extract_mode_b(walls, bridges, labels, scale, floor_idx, height_m, close_mm, min_area_m2, wall_max_mm=250.0):
+def _extract_mode_b(walls, bridges, labels, scale, floor_idx, height_m, close_mm, min_area_m2, wall_max_mm=250.0, stats_out: Optional[dict] = None):
     if not walls:
         return []
 
@@ -1226,12 +1232,19 @@ def _extract_mode_b(walls, bridges, labels, scale, floor_idx, height_m, close_mm
 
 
     holes: List[Polygon] = []
+    filtered_small = 0
     for g in geoms:
         for ring in g.interiors:
             p = Polygon(ring).difference(closed)
             bp = _to_largest_poly(p)
-            if bp is not None and bp.area * scale * scale >= min_area_m2:
-                holes.append(bp)
+            if bp is not None:
+                a_m2 = bp.area * scale * scale
+                if a_m2 >= min_area_m2:
+                    holes.append(bp)
+                elif a_m2 >= 0.05:
+                    filtered_small += 1
+    if stats_out is not None:
+        stats_out["filtered_small_count"] = filtered_small
 
     if not holes:
         return []
@@ -1859,7 +1872,8 @@ def _sheet_plans(entities, labels, scale, heights, wall_keys, bridge_keys, args,
                  if region.covers(Point(pt.x*scale, pt.y*scale))]
         height = _floor_height(heights, list(primary).index(k) if k in primary else 0)
         try:
-            rooms = _extract_mode_b(walls, openings, words, 1, k, height, args.close_mm, args.min_area)
+            sheet_min_area = args.min_area if args.min_area is not None else 1.0
+            rooms = _extract_mode_b(walls, openings, words, 1, k, height, args.close_mm, sheet_min_area)
         except (ValueError, ArithmeticError, GEOSException) as exc:
             print(f"[提示] {_level_name(k)} 自动围合失败，保留该层底图。{exc}")
             rooms = []
@@ -1902,7 +1916,14 @@ def _read_stack(first, args, heights):
         walls, openings, _ = _linework(entities, ["01_WALLS"], ["02_OPENINGS"])
         labels = _collect_labels(entities, [])
         height = _floor_height(heights, j) if args.height else _parse_heights(info["height"])[0]
-        rooms = _extract_mode_a(entities, ["IES_ROOMS"], [], 1, height, args.min_area, 0, k)
+        stack_min_area = args.min_area
+        if stack_min_area is None:
+            raw_ma = doc.ezdxf_metadata().get("CAD2IES_MIN_AREA_M2", "")
+            try:
+                stack_min_area = max(0.05, float(raw_ma)) if raw_ma and float(raw_ma) > 0 else 1.0
+            except ValueError:
+                stack_min_area = 1.0
+        rooms = _extract_mode_a(entities, ["IES_ROOMS"], [], 1, height, stack_min_area, 0, k)
         for room in rooms:
             room.floor = _level_name(k)
         plans[k] = _Plan(k, walls, openings, labels, rooms, height, [s[1:] for s in symbols])
@@ -2020,7 +2041,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--core-min-area", type=float, default=150.0, help="触发周边/核心区切分的最小面积 (m²)")
     ap.add_argument("--snap-wall-mm", type=float, help="模式 A 墙缝吸附上限 (mm)，默认 250，编辑图默认 0")
     ap.add_argument("--close-mm", type=float, default=500.0, help="模式 B 封门洞半径 (mm)")
-    ap.add_argument("--min-area", type=float, default=1.0, help="最小房间面积 (m²)")
+    ap.add_argument("--min-area", type=float, default=None, help="最小房间面积 (m²)，默认沿用编辑图保存的阈值或 1.0")
     ap.add_argument("--outdoor", default=r"DECK|PORCH|COVERED|BALCONY|TERRACE|阳台|露台|雨棚")
     ap.add_argument("--unconditioned", default=r"GARAGE|车库|机房|设备|配电|储藏|楼梯|STAIR")
     ap.add_argument("--clean-dxf", action="store_true", help=argparse.SUPPRESS)
@@ -2077,6 +2098,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     failed_inputs: List[dict] = []
     labels_by_floor: dict[int, List[Tuple[str, Point]]] = defaultdict(list)
     saved_snap_by_floor: dict[int, float] = {}
+    floor_thresholds: List[dict] = []
     used_modes: List[str] = []
     notes: List[str] = []
     stack = []
@@ -2097,6 +2119,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         saved_height = doc.ezdxf_metadata().get("CAD2IES_HEIGHT_M", "")
         saved_snap_raw = doc.ezdxf_metadata().get("CAD2IES_SNAP_WALL_MM", "")
         saved_origin_raw = doc.ezdxf_metadata().get("CAD2IES_ORIGIN_M", "")
+        saved_min_area_raw = doc.ezdxf_metadata().get("CAD2IES_MIN_AREA_M2", "")
+        if a.min_area is not None:
+            cur_min_area = max(0.05, float(a.min_area))
+            cur_min_area_src = "cli"
+        else:
+            cur_min_area = 1.0
+            cur_min_area_src = "default"
+            if saved_min_area_raw:
+                try:
+                    ma_val = float(saved_min_area_raw)
+                    if ma_val > 0:
+                        cur_min_area = max(0.05, ma_val)
+                        cur_min_area_src = "dxf_metadata"
+                except ValueError:
+                    pass
         saved_origin_m = (0.0, 0.0)
         if saved_origin_raw and "," in saved_origin_raw:
             try:
@@ -2178,11 +2215,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Never regenerate deleted rooms, even when the user deleted the last frame.
         mode = "rooms" if editing and a.mode == "auto" else a.mode
         floor_rooms = []
+        extract_stats: dict = {}
         if mode in ("auto", "rooms"):
             try:
                 snap = a.snap_wall_mm if a.snap_wall_mm is not None else (0 if editing else 250)
                 floor_rooms = _extract_mode_a(entities,room_keys,label_keys,scale,cur_height,
-                                              a.min_area,snap,fidx)
+                                              cur_min_area,snap,fidx,stats_out=extract_stats)
             except (GEOSException,ValueError,ArithmeticError) as ex:
                 print(f"[提示] 闭合线有误，保留底图。{ex}")
             if floor_rooms:
@@ -2196,7 +2234,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            if re.fullmatch(r"(?:A[-_])?(?:COLUMN|COL|柱|结构柱|构造柱)",e.dxf.layer,re.I)
                            for line in _entity_to_lines(e)]
                 floor_rooms = _extract_mode_b(walls + columns if walls else [], openings, labels, scale, fidx,
-                                               cur_height, a.close_mm, a.min_area)
+                                               cur_height, a.close_mm, cur_min_area, stats_out=extract_stats)
             except (ValueError,ArithmeticError,GEOSException) as ex:
                 print(f"[提示] 自动围合失败，已保留底图。{ex}")
         for room in floor_rooms:
@@ -2234,6 +2272,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Record valid room labels in the exact same meter coordinate system as room.polygon_m,
         # sharing the exact same IES_F<n> layer + text-prefix floor assignment as _extract_mode_a (#21).
         dxf_floors = sorted({r.floor_idx for r in all_rooms[start:]}) or [fidx]
+        floor_thresholds.append({
+            "input": dxf_path.name,
+            "floors": [f"F{dfi}" for dfi in dxf_floors],
+            "min_area_m2": round(cur_min_area, 4),
+            "source": cur_min_area_src,
+            "filtered_small_count": int(extract_stats.get("filtered_small_count", 0)),
+        })
         if editing and saved_snap_raw:
             try:
                 saved_snap_val = float(saved_snap_raw)
@@ -2269,6 +2314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     underlay_path, all_rooms[start:], cur_height, local_symbols,
                     review_items=draft_review, snap_wall_mm=model_snap_mm,
                     origin_m=(float(shared_origin[0]), float(shared_origin[1])),
+                    min_area_m2=cur_min_area,
                 )
                 rev_msg = f"，红圈待复核 {len(draft_review)} 处（IES_REVIEW 层可开关）" if draft_review else ""
                 print(f"[可编辑图] {draft} · {len(all_rooms)-start} 个绿框{rev_msg}")
@@ -2318,6 +2364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "failed_inputs": failed_inputs,
             "published_files": [p.name for p in published if p and p.exists()],
             "clean_underlays": [p.name for p in clean_files if p and p.exists()],
+            "floor_thresholds": floor_thresholds,
             "review_labels_count": review_count,
         }
         if review_csv and review_csv.exists():

@@ -165,6 +165,9 @@ def _load_valid_sidecar_state(dxf_path: Path) -> Tuple[Optional[Dict[str, Any]],
     recorded_name = str(data.get("edit_dxf_name") or (Path(recorded_dxf).name if recorded_dxf else ""))
     if recorded_name and recorded_name != dxf_path.name:
         return None, "MISMATCH"
+    recorded_sha = str(data.get("edit_dxf_sha256") or "").strip().lower()
+    if recorded_sha and recorded_sha != _file_sha256(dxf_path).lower():
+        return None, "MISMATCH"
     return data, "OK"
 
 
@@ -259,7 +262,7 @@ class WorkbenchSession:
         self.labels: List[Tuple[str, Point]] = []
         self.rooms: List[WorkbenchRoom] = []
 
-        raw_room_polys: List[Tuple[Polygon, str, str, str, str, str, str, List[str]]] = []
+        raw_room_polys: List[Tuple[Polygon, str, str, str, str, str, str, str, List[str]]] = []
         filtered_small_polys: List[Polygon] = []
         for e in msp:
             layer = e.dxf.layer
@@ -293,7 +296,7 @@ class WorkbenchSession:
                         if p.area >= 0.05:
                             filtered_small_polys.append(p)
                         continue
-                    auto_sig = auto_id = fallback_name = bv_tag = bv_sig = br_sig = ""
+                    auto_sig = man_sig = auto_id = fallback_name = bv_tag = bv_sig = br_sig = ""
                     xdata_risks: List[str] = []
                     if e.has_xdata("CAD2IES"):
                         for code, val in e.get_xdata("CAD2IES"):
@@ -301,6 +304,8 @@ class WorkbenchSession:
                                 continue
                             if val.startswith("AUTO:"):
                                 auto_sig = val[5:]
+                            elif val.startswith("MAN:"):
+                                man_sig = val[4:]
                             elif val.startswith("ID:"):
                                 auto_id = val[3:]
                             elif val.startswith("BV:"):
@@ -313,18 +318,18 @@ class WorkbenchSession:
                                 xdata_risks.append(val[3:])
                             elif val.startswith("Room_"):
                                 fallback_name = val
-                    raw_room_polys.append((p, auto_sig, auto_id, fallback_name, bv_tag, bv_sig, br_sig, xdata_risks))
+                    raw_room_polys.append((p, auto_sig, man_sig, auto_id, fallback_name, bv_tag, bv_sig, br_sig, xdata_risks))
 
         # Apply interior voids to parent room polygons
         for hole in self.voids:
             parents = [
-                i for i, (p, _, _, _, _, _, _, _) in enumerate(raw_room_polys)
+                i for i, (p, _, _, _, _, _, _, _, _) in enumerate(raw_room_polys)
                 if p.area > hole.area and p.contains(hole) and p.boundary.disjoint(hole)
             ]
             if parents:
                 i = min(parents, key=lambda j: raw_room_polys[j][0].area)
-                p, sig, aid, fb, bvt, bvs, brs, xrk = raw_room_polys[i]
-                raw_room_polys[i] = (p.difference(hole), sig, aid, fb, bvt, bvs, brs, xrk)
+                p, sig, msig, aid, fb, bvt, bvs, brs, xrk = raw_room_polys[i]
+                raw_room_polys[i] = (p.difference(hole), sig, msig, aid, fb, bvt, bvs, brs, xrk)
 
         raw_room_polys.sort(key=lambda t: (-t[0].centroid.y, t[0].centroid.x))
         self._filtered_small_polys: List[Polygon] = list(filtered_small_polys)
@@ -335,24 +340,48 @@ class WorkbenchSession:
         }
 
         claimed_ids: List[str] = []
+        retired_seen_ids: List[str] = []
         pending_rooms: List[Tuple[WorkbenchRoom, str]] = []
-        for idx, (poly, sig, aid, fb, bvt, bvs, brs, xrk) in enumerate(raw_room_polys, start=1):
+        sidecar_bv_conflict = False
+        for idx, (poly, sig, msig, aid, fb, bvt, bvs, brs, xrk) in enumerate(raw_room_polys, start=1):
             nm, hits = cad2ies._pick_room_name(poly, self.labels, 0.15, fb or f"Room_{idx}", owned_label_indices=owned_label_indices)
             cur_sig = cad2ies._poly_sig(poly)
             pr = prior_by_sig.get(cur_sig)
+            is_unmodified_auto = bool(sig and cur_sig == sig)
+            is_unmodified_manual = bool(msig and cur_sig == msig)
+            sig_matched_id = aid if (aid and (is_unmodified_auto or is_unmodified_manual)) else ""
+            if aid and not sig_matched_id:
+                retired_seen_ids.append(aid)
             preferred_id = ""
             if pr is not None:
-                status = str(pr.get("status") or ("auto" if sig else "modified"))
-                b_ver = bool(pr.get("boundary_verified", False)) and str(pr.get("verified_sig") or "") == cur_sig
-                v_sig = cur_sig if b_ver else ""
+                status = str(pr.get("status") or ("auto" if is_unmodified_auto else ("added" if is_unmodified_manual else "modified")))
+                pr_b_ver = bool(pr.get("boundary_verified", False)) and str(pr.get("verified_sig") or "") == cur_sig
                 reasons = list(pr.get("review_reasons") or [])
                 obj_risks = list(dict.fromkeys(list(pr.get("objective_risks") or []) + list(xrk)))
+                # #36: Legacy bundles without SHA-256 digest may still pair a swapped DXF (BU) with an old verified state (BV).
+                # On any BV/BU vs sidecar conflict, conservatively stay unverified and warn clearly.
+                bv_conflict = (
+                    (bvt == "BU" and pr_b_ver)
+                    or (bvt == "BV" and bvs == cur_sig and not pr_b_ver)
+                )
+                if bv_conflict:
+                    sidecar_bv_conflict = True
+                    b_ver, v_sig = False, ""
+                    c_reason = "DXF 与配套状态文件的边界核对标记冲突，已保守重置为待核对"
+                    c_risk = "DXF 内 BV/BU 标记与配套 workbench_state.json 冲突（疑似同名同版本文件混用），已保留待核对并禁止自动跨层推荐"
+                    if c_reason not in reasons:
+                        reasons.append(c_reason)
+                    if c_risk not in obj_risks:
+                        obj_risks.append(c_risk)
+                else:
+                    b_ver = pr_b_ver
+                    v_sig = cur_sig if b_ver else ""
                 exp_area = pr.get("exported_area_m2")
                 exp_adj = pr.get("exported_adjacent_count")
                 exp_sw = pr.get("exported_shared_wall_m2")
-                preferred_id = str(pr.get("room_id") or "") or (aid if (sig and cur_sig == sig) else "")
+                preferred_id = str(pr.get("room_id") or "") or sig_matched_id
             elif bvt == "BV":
-                status = "auto" if sig else "added"
+                status = "auto" if is_unmodified_auto else "added"
                 obj_risks = list(dict.fromkeys(xrk))
                 if bvs == cur_sig:
                     b_ver, v_sig, reasons = True, cur_sig, []
@@ -370,20 +399,23 @@ class WorkbenchSession:
                 else:
                     b_ver, v_sig, reasons = False, "", ["轮廓已变更，需重新核对边界"]
                 exp_area = exp_adj = exp_sw = None
-                preferred_id = aid if (sig and cur_sig == sig) else ""
+                preferred_id = sig_matched_id
             elif bvt == "BU":
-                status = "auto" if sig else "added"
+                status = "auto" if is_unmodified_auto else "added"
                 b_ver, v_sig = False, ""
                 reasons = ["轮廓已变更，需重新核对边界"] if (bvs and bvs != cur_sig) else ["边界待人工核对"]
                 obj_risks = list(dict.fromkeys(xrk))
                 if brs == cur_sig and not obj_risks:
                     obj_risks.append("DXF 携带风险标记：该轮廓存在未修正的客观风险")
                 exp_area = exp_adj = exp_sw = None
-                preferred_id = aid if (sig and cur_sig == sig) else ""
+                preferred_id = sig_matched_id
             else:
                 # Fresh _edit_rooms.dxf: unmodified auto frames keep verified=True; externally edited frames need review
-                if sig and cur_sig == sig:
+                if is_unmodified_auto:
                     status, b_ver, v_sig, reasons = "auto", True, cur_sig, []
+                    preferred_id = aid
+                elif is_unmodified_manual:
+                    status, b_ver, v_sig, reasons = "added", False, "", ["手工框边界待核对"]
                     preferred_id = aid
                 elif sig:
                     status, b_ver, v_sig, reasons = "modified", False, "", ["自动框轮廓已变动，需核对边界"]
@@ -396,8 +428,8 @@ class WorkbenchSession:
                 name=nm,
                 polygon=poly,
                 room_id="",
-                auto_sig=sig if (sig and cur_sig == sig) else "",
-                auto_id=aid if (sig and cur_sig == sig) else "",
+                auto_sig=sig if is_unmodified_auto else "",
+                auto_id=aid if is_unmodified_auto else "",
                 status=status,
                 labels=hits,
                 poly_sig=cur_sig,
@@ -413,13 +445,16 @@ class WorkbenchSession:
             if preferred_id:
                 claimed_ids.append(preferred_id)
 
-        # #32: Preserve every uniquely claimed room_id first, then assign fresh non-colliding RM IDs to any remaining rooms!
+        if sidecar_bv_conflict:
+            self.sidecar_state_status = "MISMATCH"
+
+        # #32/#37: Preserve every uniquely claimed room_id first, then assign fresh non-colliding RM IDs to any remaining rooms!
         id_counts: Dict[str, int] = {}
         for cid in claimed_ids:
             id_counts[cid] = id_counts.get(cid, 0) + 1
         used_ids: set[str] = set()
         max_rm_num = 0
-        for cid in claimed_ids:
+        for cid in claimed_ids + retired_seen_ids:
             m_rm = re.fullmatch(r"RM(\d+)", cid)
             if m_rm:
                 max_rm_num = max(max_rm_num, int(m_rm.group(1)))
@@ -1394,6 +1429,7 @@ class WorkbenchSession:
                 "min_area_m2": self.min_area_m2,
                 "edit_dxf": str(final_dxf),
                 "edit_dxf_name": final_dxf.name,
+                "edit_dxf_sha256": _file_sha256(final_dxf),
                 "edit_total_area_m2": round(sum(r.polygon.area for r in self.rooms), 2),
                 "exported_total_area_m2": self.exported_total_area_m2,
                 "rooms": [
@@ -2178,17 +2214,22 @@ class MultiFloorWorkbench:
                         for r in s.rooms
                     ],
                 }
-            # Always sync sidecar edit_dxf / edit_dxf_name / min_area_m2 to the unique exported filename (#34/#35)
+            # Always sync sidecar edit_dxf / edit_dxf_name / edit_dxf_sha256 / min_area_m2 (#34/#35/#36)
+            dxf_sha = _file_sha256(dst_dxf)
             rec["floor"] = fl
             rec["min_area_m2"] = s.min_area_m2
             rec["edit_dxf"] = str(dst_dxf)
             rec["edit_dxf_name"] = dst_dxf.name
+            rec["edit_dxf_sha256"] = dxf_sha
             dst_state.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            state_sha = _file_sha256(dst_state)
             bundled.append({"floor": fl, "dxf": str(dst_dxf), "state": str(dst_state)})
             manifest_floors.append({
                 "floor": fl,
                 "dxf_name": dst_dxf.name,
+                "dxf_sha256": dxf_sha,
                 "state_name": dst_state.name,
+                "state_sha256": state_sha,
                 "revision": str(rec.get("revision") or ""),
                 "min_area_m2": s.min_area_m2,
             })
@@ -3278,7 +3319,9 @@ def _resolve_input_dxfs(
                 for entry in floors:
                     fl = str(entry.get("floor") or "").strip()
                     dxf_name = str(entry.get("dxf_name") or "").strip()
+                    exp_dxf_sha = str(entry.get("dxf_sha256") or "").strip().lower()
                     state_name = str(entry.get("state_name") or "").strip()
+                    exp_state_sha = str(entry.get("state_sha256") or "").strip().lower()
                     exp_rev = str(entry.get("revision") or "").strip()
                     if not fl or fl in seen_fl:
                         issues.append(f"楼层标识缺失或重复: {fl!r}")
@@ -3288,10 +3331,16 @@ def _resolve_input_dxfs(
                     if not dxf_name or dxf_p is None or not dxf_p.exists():
                         issues.append(f"楼层 {fl} 缺失清单指定的 DXF: {dxf_name or '<空>'}")
                         continue
+                    if exp_dxf_sha and _file_sha256(dxf_p).lower() != exp_dxf_sha:
+                        issues.append(f"楼层 {fl} DXF 内容摘要不匹配（疑似混入其他同名同版本文件）: {dxf_name}")
+                        continue
                     if state_name:
                         st_p = (p / state_name).resolve()
                         if not st_p.exists():
                             issues.append(f"楼层 {fl} 缺失配套状态文件: {state_name}")
+                            continue
+                        if exp_state_sha and _file_sha256(st_p).lower() != exp_state_sha:
+                            issues.append(f"楼层 {fl} 状态文件内容摘要不匹配: {state_name}")
                             continue
                         st_data, st_status = _load_valid_sidecar_state(dxf_p)
                         if st_status != "OK" or st_data is None:
